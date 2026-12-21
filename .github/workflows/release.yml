@@ -28,7 +28,7 @@ env:
   APP_NAME: khmer-dub-studio
   CARGO_TERM_COLOR: always
   CARGO_PROFILE_RELEASE_STRIP: symbols
-  GST_WINDOWS_VERSION: '1.28.10'
+  GST_VERSION: '1.28.10'
 
 jobs:
   prepare:
@@ -90,6 +90,7 @@ jobs:
     name: Build (${{ matrix.platform }})
     needs: prepare
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -175,14 +176,46 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          brew install gstreamer pkg-config
-          BREW_PREFIX="$(brew --prefix)"
-          GST_PREFIX="$(brew --prefix gstreamer)"
-          PKG_CFG="${GST_PREFIX}/lib/pkgconfig:${BREW_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
-          DYLD_FALLBACK="${GST_PREFIX}/lib:${BREW_PREFIX}/lib:${DYLD_FALLBACK_LIBRARY_PATH:-}"
+          GST_VER="${GST_VERSION}"
+          BASE_URL="https://gstreamer.freedesktop.org/data/pkg/osx/${GST_VER}"
+          RUNTIME_PKG="${RUNNER_TEMP}/gstreamer-1.0-${GST_VER}-universal.pkg"
+          DEVEL_PKG="${RUNNER_TEMP}/gstreamer-1.0-devel-${GST_VER}-universal.pkg"
+
+          echo "Downloading GStreamer ${GST_VER} universal macOS packages..."
+          curl --retry 3 --retry-delay 5 -fsSL "${BASE_URL}/gstreamer-1.0-${GST_VER}-universal.pkg" -o "${RUNTIME_PKG}"
+          curl --retry 3 --retry-delay 5 -fsSL "${BASE_URL}/gstreamer-1.0-devel-${GST_VER}-universal.pkg" -o "${DEVEL_PKG}"
+
+          sudo installer -pkg "${RUNTIME_PKG}" -target /
+          sudo installer -pkg "${DEVEL_PKG}" -target /
+
+          GST_ROOT="/Library/Frameworks/GStreamer.framework/Versions/1.0"
+          PKG_CFG="${GST_ROOT}/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          DYLD_FALLBACK="${GST_ROOT}/lib:${DYLD_FALLBACK_LIBRARY_PATH:-}"
+
+          PKG_CONFIG_BIN=""
+          for candidate in \
+            "${GST_ROOT}/bin/pkg-config" \
+            "${GST_ROOT}/bin/pkgconf" \
+            "$(command -v pkg-config 2>/dev/null || true)" \
+            "$(command -v pkgconf 2>/dev/null || true)"; do
+            if [[ -n "$candidate" && -x "$candidate" ]]; then
+              PKG_CONFIG_BIN="$candidate"
+              break
+            fi
+          done
+          if [[ -z "$PKG_CONFIG_BIN" ]]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install pkg-config
+            PKG_CONFIG_BIN="$(command -v pkg-config)"
+          fi
+
+          echo "${GST_ROOT}/bin" >> "$GITHUB_PATH"
+          echo "PKG_CONFIG=${PKG_CONFIG_BIN}" >> "$GITHUB_ENV"
           echo "PKG_CONFIG_PATH=${PKG_CFG}" >> "$GITHUB_ENV"
           echo "DYLD_FALLBACK_LIBRARY_PATH=${DYLD_FALLBACK}" >> "$GITHUB_ENV"
-          PKG_CONFIG_PATH="${PKG_CFG}" pkg-config --modversion gstreamer-1.0 gstreamer-base-1.0 gstreamer-app-1.0 gstreamer-video-1.0
+          echo "RUSTFLAGS=${RUSTFLAGS:-} -C link-arg=-Wl,-rpath,${GST_ROOT} -C link-arg=-Wl,-rpath,${GST_ROOT}/lib" >> "$GITHUB_ENV"
+
+          echo "Using pkg-config: ${PKG_CONFIG_BIN}"
+          PKG_CONFIG_PATH="${PKG_CFG}" "${PKG_CONFIG_BIN}" --modversion gstreamer-1.0 gstreamer-base-1.0 gstreamer-app-1.0 gstreamer-video-1.0
 
       - name: Install system dependencies (Windows)
         if: runner.os == 'Windows'
@@ -191,7 +224,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $ProgressPreference = 'SilentlyContinue'
 
-          $gstVer = $env:GST_WINDOWS_VERSION
+          $gstVer = $env:GST_VERSION
           $gstArch = "${{ matrix.gst_arch }}"
           $installerName = "gstreamer-1.0-msvc-${gstArch}-${gstVer}.exe"
           $downloadUrl = "https://gstreamer.freedesktop.org/data/pkg/windows/${gstVer}/msvc/${installerName}"

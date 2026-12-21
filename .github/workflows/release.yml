@@ -1,0 +1,371 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+      - '[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.2.0). Leave empty to use v<Cargo.toml version>.'
+        required: false
+        default: ''
+      draft:
+        description: 'Create as a draft release'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  APP_NAME: khmer-dub-studio
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+  GST_WINDOWS_VERSION: '1.28.10'
+
+jobs:
+  prepare:
+    name: Prepare release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve tag and version metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cargo_version="$(awk -F'"' '/^version *= *"/{print $2; exit}' Cargo.toml)"
+
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            input_tag="${{ inputs.tag }}"
+            if [[ -n "$input_tag" ]]; then
+              tag="$input_tag"
+            else
+              tag="v${cargo_version}"
+            fi
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+
+          version="${tag#v}"
+          version="${version#V}"
+
+          if [[ "$version" == *-* ]]; then
+            is_prerelease="true"
+          else
+            is_prerelease="false"
+          fi
+
+          if [[ -n "$cargo_version" && "$version" != "$cargo_version" ]]; then
+            echo "::warning::Release tag version (${version}) differs from Cargo.toml version (${cargo_version})."
+          fi
+
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${is_prerelease}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Release Metadata"
+            echo "- **Tag**: \`${tag}\`"
+            echo "- **Version**: \`${version}\`"
+            echo "- **Cargo.toml version**: \`${cargo_version}\`"
+            echo "- **Prerelease**: \`${is_prerelease}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            binary: khmer-dub-studio
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            binary: khmer-dub-studio
+          - platform: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            binary: khmer-dub-studio
+          - platform: macos-x86_64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            binary: khmer-dub-studio
+          - platform: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            binary: khmer-dub-studio.exe
+            gst_arch: x86_64
+          - platform: windows-arm64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            archive: zip
+            binary: khmer-dub-studio.exe
+            gst_arch: arm64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform }}
+
+      - name: Install system dependencies (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libssl-dev \
+            libglib2.0-dev \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libwayland-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libvulkan-dev \
+            libegl1-mesa-dev \
+            libasound2-dev
+          pkg-config --modversion gstreamer-1.0 gstreamer-base-1.0 gstreamer-app-1.0 gstreamer-video-1.0
+
+      - name: Install system dependencies (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install gstreamer pkg-config
+          BREW_PREFIX="$(brew --prefix)"
+          GST_PREFIX="$(brew --prefix gstreamer)"
+          PKG_CFG="${GST_PREFIX}/lib/pkgconfig:${BREW_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          DYLD_FALLBACK="${GST_PREFIX}/lib:${BREW_PREFIX}/lib:${DYLD_FALLBACK_LIBRARY_PATH:-}"
+          echo "PKG_CONFIG_PATH=${PKG_CFG}" >> "$GITHUB_ENV"
+          echo "DYLD_FALLBACK_LIBRARY_PATH=${DYLD_FALLBACK}" >> "$GITHUB_ENV"
+          PKG_CONFIG_PATH="${PKG_CFG}" pkg-config --modversion gstreamer-1.0 gstreamer-base-1.0 gstreamer-app-1.0 gstreamer-video-1.0
+
+      - name: Install system dependencies (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+
+          $gstVer = $env:GST_WINDOWS_VERSION
+          $gstArch = "${{ matrix.gst_arch }}"
+          $installerName = "gstreamer-1.0-msvc-${gstArch}-${gstVer}.exe"
+          $downloadUrl = "https://gstreamer.freedesktop.org/data/pkg/windows/${gstVer}/msvc/${installerName}"
+          $installerPath = Join-Path $env:RUNNER_TEMP $installerName
+          $installDir = "C:\gstreamer\1.0"
+
+          Write-Host "Downloading GStreamer ${gstVer} (${gstArch}) from ${downloadUrl}..."
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+              Invoke-WebRequest -Uri $downloadUrl -OutFile $installerPath -UseBasicParsing
+              break
+            } catch {
+              if ($attempt -eq 3) { throw }
+              Write-Warning "Download attempt ${attempt} failed; retrying in 5s..."
+              Start-Sleep -Seconds 5
+            }
+          }
+
+          Write-Host "Installing GStreamer silently to ${installDir}..."
+          $proc = Start-Process -FilePath $installerPath `
+            -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/ALLUSERS', '/TYPE=devel', "/DIR=${installDir}" `
+            -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "GStreamer installer exited with code $($proc.ExitCode)"
+          }
+
+          $pcFile = Get-ChildItem -Path "C:\gstreamer" -Filter "gstreamer-1.0.pc" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $pcFile) {
+            throw "Could not find gstreamer-1.0.pc under C:\gstreamer after installation."
+          }
+
+          $pkgConfigDir = $pcFile.Directory.FullName
+          $libDir = Split-Path -Parent $pkgConfigDir
+          $gstRoot = Split-Path -Parent $libDir
+          $gstBin = Join-Path $gstRoot "bin"
+
+          Write-Host "Detected GStreamer root: ${gstRoot}"
+          Write-Host "Detected pkgconfig dir:  ${pkgConfigDir}"
+
+          $rootEnvVar = if ($gstArch -eq "arm64") { "GSTREAMER_1_0_ROOT_MSVC_ARM64" } else { "GSTREAMER_1_0_ROOT_MSVC_X86_64" }
+          "${rootEnvVar}=${gstRoot}" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "PKG_CONFIG_PATH=${pkgConfigDir}" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "${gstBin}" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+          $env:PATH = "${gstBin};$env:PATH"
+          $env:PKG_CONFIG_PATH = $pkgConfigDir
+
+          $pkgConfigExe = $null
+          foreach ($candidate in @((Join-Path $gstBin "pkg-config.exe"), (Join-Path $gstBin "pkgconf.exe"))) {
+            if (Test-Path $candidate) {
+              $pkgConfigExe = $candidate
+              break
+            }
+          }
+
+          if (-not $pkgConfigExe) {
+            $cmd = Get-Command pkg-config -ErrorAction SilentlyContinue
+            if (-not $cmd) { $cmd = Get-Command pkgconf -ErrorAction SilentlyContinue }
+            if ($cmd) {
+              $pkgConfigExe = $cmd.Source
+            } else {
+              Write-Host "Installing pkgconfiglite via Chocolatey..."
+              choco install pkgconfiglite -y --no-progress
+              $pkgConfigExe = (Get-Command pkg-config).Source
+            }
+          }
+
+          "PKG_CONFIG=${pkgConfigExe}" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Using pkg-config: ${pkgConfigExe}"
+          & $pkgConfigExe --modversion gstreamer-1.0 gstreamer-base-1.0 gstreamer-app-1.0 gstreamer-video-1.0
+          if ($LASTEXITCODE -ne 0) {
+            throw "pkg-config verification failed with exit code ${LASTEXITCODE}"
+          }
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Run Rust unit tests
+        run: cargo test --release --locked --target ${{ matrix.target }}
+
+      - name: Package release archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          asset_name="${APP_NAME}-${{ needs.prepare.outputs.tag }}-${{ matrix.platform }}"
+          stage_dir="staging/${asset_name}"
+
+          mkdir -p "${stage_dir}" dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "${stage_dir}/${{ matrix.binary }}"
+          chmod +x "${stage_dir}/${{ matrix.binary }}"
+          cp -R pipeline "${stage_dir}/pipeline"
+          find "${stage_dir}/pipeline" -type d -name '__pycache__' -exec rm -rf {} +
+          find "${stage_dir}/pipeline" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
+          cp requirements.txt README.md "${stage_dir}/"
+
+          tar -czf "dist/${asset_name}.tar.gz" -C staging "${asset_name}"
+          ls -lh "dist/${asset_name}.tar.gz"
+
+      - name: Package release archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $assetName = "$env:APP_NAME-${{ needs.prepare.outputs.tag }}-${{ matrix.platform }}"
+          $stageDir = Join-Path "staging" $assetName
+
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+
+          Copy-Item -Path "target\${{ matrix.target }}\release\${{ matrix.binary }}" -Destination (Join-Path $stageDir "${{ matrix.binary }}") -Force
+          Copy-Item -Path "pipeline" -Destination (Join-Path $stageDir "pipeline") -Recurse -Force
+          Get-ChildItem -Path (Join-Path $stageDir "pipeline") -Include "__pycache__" -Recurse -Directory | Remove-Item -Recurse -Force
+          Get-ChildItem -Path (Join-Path $stageDir "pipeline") -Include "*.pyc", "*.pyo" -Recurse -File | Remove-Item -Force
+          Copy-Item -Path "requirements.txt", "README.md" -Destination $stageDir -Force
+
+          $zipPath = Join-Path "dist" "${assetName}.zip"
+          Compress-Archive -Path $stageDir -DestinationPath $zipPath -Force
+          Get-Item $zipPath | Format-Table Name, Length
+
+      - name: Upload platform artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          LC_ALL=C sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: Khmer Dub Studio ${{ needs.prepare.outputs.tag }}
+          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft == true }}
+          prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          files: release-assets/*
+          body: |
+            ## Khmer Dub Studio ${{ needs.prepare.outputs.tag }}
+
+            ### Downloads
+            | Platform | Architecture | Archive |
+            | --- | --- | --- |
+            | Linux | x86_64 | `khmer-dub-studio-${{ needs.prepare.outputs.tag }}-linux-x86_64.tar.gz` |
+            | Linux | ARM64 | `khmer-dub-studio-${{ needs.prepare.outputs.tag }}-linux-arm64.tar.gz` |
+            | macOS | Apple Silicon (ARM64) | `khmer-dub-studio-${{ needs.prepare.outputs.tag }}-macos-arm64.tar.gz` |
+            | macOS | Intel (x86_64) | `khmer-dub-studio-${{ needs.prepare.outputs.tag }}-macos-x86_64.tar.gz` |
+            | Windows | x86_64 | `khmer-dub-studio-${{ needs.prepare.outputs.tag }}-windows-x86_64.zip` |
+            | Windows | ARM64 | `khmer-dub-studio-${{ needs.prepare.outputs.tag }}-windows-arm64.zip` |
+
+            Checksums are provided in `SHA256SUMS.txt`.
+
+            ### Runtime Prerequisites
+            - **GStreamer 1.0** runtime & plugins (`base`, `good`, `bad` / `libav`)
+            - **FFmpeg** (`ffmpeg` and `ffprobe`) on `PATH`
+            - **Python 3.11–3.13** (packages can be installed automatically via the in-app **Setup Wizard** or `pip install -r requirements.txt`)

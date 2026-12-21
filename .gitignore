@@ -10,8 +10,8 @@ __pycache__/
 *.egg-info/
 
 # Local media / models / runtime bundles
-models/
-runtime/
+/models/
+/runtime/
 samples/*.mp4
 samples/*.mov
 samples/*.mkv

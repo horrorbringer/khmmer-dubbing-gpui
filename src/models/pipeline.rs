@@ -1,0 +1,380 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+use crate::models::segment::Segment;
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy)]
+pub struct StageDef {
+    pub step: u32,
+    pub id: &'static str,
+    pub name: &'static str,
+}
+
+pub const STAGES: [StageDef; 4] = [
+    StageDef {
+        step: 1,
+        id: "m1",
+        name: "Transcribe",
+    },
+    StageDef {
+        step: 2,
+        id: "m2",
+        name: "Translate",
+    },
+    StageDef {
+        step: 3,
+        id: "m3",
+        name: "Khmer TTS",
+    },
+    StageDef {
+        step: 4,
+        id: "m4",
+        name: "Merge",
+    },
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DubbingOptions {
+    pub video_path: String,
+    pub output_path: Option<String>,
+    pub mode: Option<String>,
+    pub translated_json_path: Option<String>,
+    pub asr_backend: String,
+    pub asr_model: String,
+    pub asr_base_url: Option<String>,
+    pub asr_config: Option<serde_json::Value>,
+    pub source_lang: Option<String>,
+    pub diarize: bool,
+    pub num_speakers: Option<u32>,
+    pub translate_backend: String,
+    pub glossary: Option<serde_json::Value>,
+    pub llm_config: Option<serde_json::Value>,
+    pub tts_backend: String,
+    pub voice: String,
+    pub speaker_voices: Option<serde_json::Value>,
+    pub bg_volume: f64,
+    pub duck: bool,
+    pub remove_vocals: bool,
+    pub dub_volume: f64,
+    pub normalize_dub: bool,
+    pub subtitle_format: Option<String>,
+    pub dual_subtitles: bool,
+    pub burn_subtitles: bool,
+    pub subtitle_font_size: u32,
+    pub subtitle_margin_v: u32,
+    pub subtitle_box: bool,
+    pub subtitle_position: String,
+    pub subtitle_style: Option<String>,
+    pub blur_region: Option<serde_json::Value>,
+    pub fit_gaps: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MixPreviewOptions {
+    pub video_path: String,
+    pub translated_json: String,
+    pub tts_backend: String,
+    pub voice: String,
+    pub speaker_voices: Option<serde_json::Value>,
+    pub bg_volume: f64,
+    pub duck: bool,
+    pub remove_vocals: bool,
+    pub dub_volume: f64,
+    pub normalize_dub: bool,
+    pub fit_gaps: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderQcCheck {
+    pub id: String,
+    pub label: String,
+    pub status: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderQc {
+    pub status: String,
+    pub summary: String,
+    #[serde(default)]
+    pub checks: Vec<RenderQcCheck>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PipelineResult {
+    pub output_video: Option<String>,
+    pub translated_json: Option<String>,
+    pub subtitles_path: Option<String>,
+    pub segments: Option<Vec<Segment>>,
+    pub speaker_genders: Option<HashMap<String, String>>,
+    pub speaker_pitches: Option<HashMap<String, f64>>,
+    pub qc: Option<RenderQc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewResult {
+    pub wav_path: String,
+    pub duration: f64,
+    pub tempo: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchPreviewItemResult {
+    pub index: usize,
+    pub duration: f64,
+    pub tempo: f64,
+    pub cached: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetranslateResult {
+    pub translated_json: String,
+    pub backend: String,
+    pub source_language: String,
+    pub target_language: String,
+    pub segments: Vec<Segment>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbeddedSubtitleStream {
+    pub stream_index: usize,
+    pub codec_name: String,
+    pub language: String,
+    pub title: String,
+    pub is_text: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleImportResult {
+    pub translated_json: String,
+    pub mode: String,
+    pub backend: String,
+    pub source_language: String,
+    pub target_language: String,
+    pub segments: Vec<Segment>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaveformResult {
+    pub media: String,
+    pub duration: f64,
+    pub bins: usize,
+    pub peaks: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MixPreviewResult {
+    pub output_wav: String,
+    pub duration: f64,
+    pub segment_count: u32,
+    pub cache_hits: u32,
+    pub max_drift_sec: f64,
+    pub tts_backend: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CutVideoResult {
+    pub output_video: String,
+    pub output_json: Option<String>,
+    pub segments: Option<Vec<Segment>>,
+    pub kept_duration: f64,
+    pub removed_duration: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInfo {
+    pub update_available: bool,
+    pub current_version: String,
+    pub latest_version: String,
+    pub tag_name: String,
+    pub release_url: String,
+    pub download_url: String,
+    pub asset_name: String,
+    pub asset_size: u64,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StagePayload {
+    pub step: u32,
+    pub total: u32,
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvStatus {
+    pub python_ok: bool,
+    pub python_found: bool,
+    pub python_path: String,
+    pub runtime_mode: String,
+    pub ffmpeg_ok: bool,
+    pub ffprobe_ok: bool,
+    pub pipeline_ok: bool,
+    pub project_root: String,
+    pub missing_packages: Vec<String>,
+    pub setup_hint: String,
+    pub gpu_name: String,
+    pub cuda_ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupEvent {
+    pub step: String,
+    pub message: String,
+    pub done: bool,
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum PipelineEvent {
+    Log(String),
+    Stage(StagePayload),
+}
+
+pub fn parse_realtime_pipeline_log(log_line: &str) -> (Option<String>, Option<f64>) {
+    let line = log_line.trim();
+    if line.is_empty() {
+        return (None, None);
+    }
+
+    // Strip leading "[1/4] " stage banner if present
+    let without_stage = if line.starts_with('[') && line.len() >= 6 && line.as_bytes()[2] == b'/' && line.as_bytes()[4] == b']' {
+        line[5..].trim_start()
+    } else {
+        line
+    };
+
+    // Extract first "done/total" ratio if present
+    let mut sub_fraction: Option<f64> = None;
+    let mut counter_text = String::new();
+    for token in without_stage.split_whitespace() {
+        let clean = token.trim_matches(|c: char| !c.is_ascii_digit() && c != '/');
+        if let Some((a, b)) = clean.split_once('/') {
+            if let (Ok(done), Ok(total)) = (a.parse::<u64>(), b.parse::<u64>()) {
+                if total > 0 && done <= total {
+                    sub_fraction = Some(done as f64 / total as f64);
+                    counter_text = format!("{done}/{total}");
+                    break;
+                }
+            }
+        }
+    }
+
+    let low = without_stage.to_ascii_lowercase();
+    if low.contains("isolating clean vocals") || low.contains("audio_separator") {
+        return (Some("Isolating vocals…".into()), Some(sub_fraction.unwrap_or(0.25)));
+    }
+    if low.contains("speaker diarization") || low.contains("gender-aware refinement") {
+        return (
+            Some("Detecting speakers & gender…".into()),
+            Some(sub_fraction.unwrap_or(0.8)),
+        );
+    }
+    if low.contains("loading whisper") || (low.contains("starting") && low.contains("transcription")) {
+        return (
+            Some("Transcribing speech…".into()),
+            Some(sub_fraction.unwrap_or(0.45)),
+        );
+    }
+    if low.contains("translat") || low.contains("re-translat") || low.contains("batch") {
+        let label = if counter_text.is_empty() {
+            "Translating to Khmer…".to_string()
+        } else {
+            format!("Translating {counter_text}…")
+        };
+        return (Some(label), sub_fraction);
+    }
+    if low.contains("synthesiz") || low.contains("edge") || low.contains("tts") {
+        let label = if counter_text.is_empty() {
+            "Generating Khmer voice…".to_string()
+        } else {
+            format!("Voicing {counter_text}…")
+        };
+        return (Some(label), sub_fraction);
+    }
+    if low.contains("merg") || low.contains("mux") || low.contains("burning") {
+        return (
+            Some("Muxing video & audio…".into()),
+            Some(sub_fraction.unwrap_or(0.65)),
+        );
+    }
+    if !counter_text.is_empty() {
+        return (Some(format!("Progress {counter_text}")), sub_fraction);
+    }
+    (None, None)
+}
+
+pub fn compute_pipeline_progress_pct(
+    current_step: u32,
+    total_steps: u32,
+    sub_fraction: Option<f64>,
+) -> u32 {
+    let safe_total = total_steps.max(1) as f64;
+    if current_step == 0 {
+        return 10;
+    }
+    let completed = (current_step - 1).min(total_steps.saturating_sub(1)) as f64;
+    let within = sub_fraction
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.08, 0.95))
+        .unwrap_or(0.35);
+    let pct = (((completed + within) / safe_total) * 100.0).round() as u32;
+    pct.clamp(8, 97)
+}
+
+pub fn format_update_bytes(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0 B".into();
+    }
+    if bytes >= 1024 * 1024 * 1024 {
+        return format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+    }
+    if bytes >= 1024 * 1024 {
+        return format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0));
+    }
+    if bytes >= 1024 {
+        return format!("{} KB", (bytes as f64 / 1024.0).round() as u64);
+    }
+    format!("{bytes} B")
+}
+
+pub fn should_prompt_update_modal(info: Option<&UpdateInfo>, skipped_version: &str) -> bool {
+    let Some(info) = info else { return false };
+    if !info.update_available {
+        return false;
+    }
+    let latest = info.latest_version.trim().trim_start_matches(['v', 'V']);
+    let skipped = skipped_version.trim().trim_start_matches(['v', 'V']);
+    !latest.is_empty() && latest != skipped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_realtime_pipeline_logs() {
+        let (detail, frac) = parse_realtime_pipeline_log("[3/4] Synthesizing TTS 4/10 segments");
+        assert_eq!(detail.as_deref(), Some("Voicing 4/10…"));
+        assert!((frac.unwrap() - 0.4).abs() < 1e-6);
+        assert_eq!(compute_pipeline_progress_pct(3, 4, frac), 60);
+    }
+}

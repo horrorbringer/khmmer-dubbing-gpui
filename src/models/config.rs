@@ -1,0 +1,595 @@
+use serde::{Deserialize, Serialize};
+
+use crate::models::speaker::EDGE_VOICES;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    Dark,
+    Light,
+}
+
+impl Default for ThemeMode {
+    fn default() -> Self {
+        Self::Dark
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AsrBackend {
+    Local,
+    Groq,
+    Openai,
+    Gemini,
+}
+
+impl Default for AsrBackend {
+    fn default() -> Self {
+        Self::Local
+    }
+}
+
+impl AsrBackend {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Groq => "groq",
+            Self::Openai => "openai",
+            Self::Gemini => "gemini",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Local => "Local Whisper (Offline)",
+            Self::Groq => "Groq Whisper (Cloud)",
+            Self::Openai => "OpenAI Whisper (Cloud)",
+            Self::Gemini => "Google Gemini (Cloud)",
+        }
+    }
+
+    pub const ALL: [Self; 4] = [Self::Local, Self::Groq, Self::Openai, Self::Gemini];
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsrProviderConfig {
+    pub model: String,
+    pub base_url: String,
+    pub api_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsrCloudConfigs {
+    pub groq: AsrProviderConfig,
+    pub openai: AsrProviderConfig,
+    pub gemini: AsrProviderConfig,
+}
+
+impl Default for AsrCloudConfigs {
+    fn default() -> Self {
+        Self {
+            groq: AsrProviderConfig {
+                model: "whisper-large-v3-turbo".into(),
+                base_url: "https://api.groq.com/openai/v1".into(),
+                api_key: String::new(),
+            },
+            openai: AsrProviderConfig {
+                model: "whisper-1".into(),
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: String::new(),
+            },
+            gemini: AsrProviderConfig {
+                model: "gemini-2.5-flash".into(),
+                base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
+                api_key: String::new(),
+            },
+        }
+    }
+}
+
+impl AsrCloudConfigs {
+    pub fn get(&self, backend: AsrBackend) -> Option<&AsrProviderConfig> {
+        match backend {
+            AsrBackend::Local => None,
+            AsrBackend::Groq => Some(&self.groq),
+            AsrBackend::Openai => Some(&self.openai),
+            AsrBackend::Gemini => Some(&self.gemini),
+        }
+    }
+
+    pub fn get_mut(&mut self, backend: AsrBackend) -> Option<&mut AsrProviderConfig> {
+        match backend {
+            AsrBackend::Local => None,
+            AsrBackend::Groq => Some(&mut self.groq),
+            AsrBackend::Openai => Some(&mut self.openai),
+            AsrBackend::Gemini => Some(&mut self.gemini),
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub struct AsrLocalModelInfo {
+    pub value: &'static str,
+    pub label: &'static str,
+    pub hint: &'static str,
+}
+
+pub const ASR_LOCAL_MODELS: &[AsrLocalModelInfo] = &[
+    AsrLocalModelInfo {
+        value: "tiny",
+        label: "Tiny · fastest (75 MB)",
+        hint: "≈8× realtime on 4 CPU threads. Rough accuracy — quick drafts only.",
+    },
+    AsrLocalModelInfo {
+        value: "base",
+        label: "Base · balanced (145 MB)",
+        hint: "≈4× realtime. Fast, but weak on Khmer speech.",
+    },
+    AsrLocalModelInfo {
+        value: "small",
+        label: "Small · accurate (480 MB)",
+        hint: "≈2× realtime. Best local accuracy that comfortably fits a laptop.",
+    },
+    AsrLocalModelInfo {
+        value: "medium",
+        label: "Medium · slow (1.5 GB)",
+        hint: "≈4× slower than Small. Better Khmer accuracy, long waits on CPU.",
+    },
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LlmProvider {
+    Gemini,
+    Openai,
+    Ollama,
+}
+
+impl Default for LlmProvider {
+    fn default() -> Self {
+        Self::Gemini
+    }
+}
+
+impl LlmProvider {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Gemini => "gemini",
+            Self::Openai => "openai",
+            Self::Ollama => "ollama",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Gemini => "Google Gemini",
+            Self::Openai => "OpenAI / Compatible API",
+            Self::Ollama => "Ollama (Local)",
+        }
+    }
+
+    pub fn default_base_url(&self) -> &'static str {
+        match self {
+            Self::Gemini => "https://generativelanguage.googleapis.com/v1beta",
+            Self::Openai => "https://api.openai.com/v1",
+            Self::Ollama => "http://localhost:11434/v1",
+        }
+    }
+
+    pub fn default_model(&self) -> &'static str {
+        match self {
+            Self::Gemini => "gemini-2.5-flash",
+            Self::Openai => "gpt-4o-mini",
+            Self::Ollama => "gemma3:4b",
+        }
+    }
+
+    pub fn needs_key(&self) -> bool {
+        !matches!(self, Self::Ollama)
+    }
+
+    pub const ALL: [Self; 3] = [Self::Gemini, Self::Openai, Self::Ollama];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LlmTone {
+    Conversational,
+    Casual,
+    Formal,
+    Concise,
+}
+
+impl Default for LlmTone {
+    fn default() -> Self {
+        Self::Conversational
+    }
+}
+
+impl LlmTone {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Conversational => "conversational",
+            Self::Casual => "casual",
+            Self::Formal => "formal",
+            Self::Concise => "concise",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Conversational => "Conversational (Natural Khmer)",
+            Self::Casual => "Casual / Vlog",
+            Self::Formal => "Formal / Documentary",
+            Self::Concise => "Concise (Tight Dub Timing)",
+        }
+    }
+
+    pub const ALL: [Self; 4] = [Self::Conversational, Self::Casual, Self::Formal, Self::Concise];
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmConfig {
+    pub provider: LlmProvider,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+    pub tone: LlmTone,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            provider: LlmProvider::Gemini,
+            base_url: LlmProvider::Gemini.default_base_url().into(),
+            model: LlmProvider::Gemini.default_model().into(),
+            api_key: String::new(),
+            tone: LlmTone::Conversational,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubtitleStyle {
+    Classic,
+    Capcut,
+    Karaoke,
+}
+
+impl Default for SubtitleStyle {
+    fn default() -> Self {
+        Self::Classic
+    }
+}
+
+impl SubtitleStyle {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::Capcut => "capcut",
+            Self::Karaoke => "karaoke",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubtitlePosition {
+    Bottom,
+    Top,
+}
+
+impl Default for SubtitlePosition {
+    fn default() -> Self {
+        Self::Bottom
+    }
+}
+
+impl SubtitlePosition {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Bottom => "bottom",
+            Self::Top => "top",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BlurMode {
+    Blur,
+    Solid,
+}
+
+impl Default for BlurMode {
+    fn default() -> Self {
+        Self::Blur
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BlurRegion {
+    pub enabled: bool,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub mode: BlurMode,
+    pub strength: u32,
+}
+
+impl Default for BlurRegion {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            x: 0.0,
+            y: 0.8,
+            w: 1.0,
+            h: 0.16,
+            mode: BlurMode::Blur,
+            strength: 16,
+        }
+    }
+}
+
+pub struct BlurRegionPreset {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+pub const BLUR_REGION_PRESETS: &[BlurRegionPreset] = &[
+    BlurRegionPreset {
+        key: "bottom-sub",
+        label: "Bottom Sub",
+        x: 0.0,
+        y: 0.8,
+        w: 1.0,
+        h: 0.16,
+    },
+    BlurRegionPreset {
+        key: "top-left",
+        label: "Top Logo",
+        x: 0.02,
+        y: 0.02,
+        w: 0.24,
+        h: 0.1,
+    },
+    BlurRegionPreset {
+        key: "top-right",
+        label: "Top Right",
+        x: 0.74,
+        y: 0.02,
+        w: 0.24,
+        h: 0.1,
+    },
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CutRange {
+    pub start: f64,
+    pub end: f64,
+}
+
+pub fn merge_cut_ranges(ranges: &[CutRange], duration: f64) -> Vec<CutRange> {
+    let max_dur = if duration.is_finite() && duration > 0.0 {
+        duration
+    } else {
+        f64::INFINITY
+    };
+    let mut cleaned: Vec<CutRange> = ranges
+        .iter()
+        .map(|r| CutRange {
+            start: r.start.clamp(0.0, max_dur),
+            end: r.end.clamp(0.0, max_dur),
+        })
+        .filter(|r| r.end - r.start >= 0.05)
+        .collect();
+    cleaned.sort_by(|a, b| a.start.total_cmp(&b.start).then_with(|| a.end.total_cmp(&b.end)));
+
+    if cleaned.is_empty() {
+        return Vec::new();
+    }
+    let mut merged = vec![cleaned[0]];
+    for cur in cleaned.into_iter().skip(1) {
+        let prev = merged.last_mut().unwrap();
+        if cur.start <= prev.end + 0.02 {
+            prev.end = prev.end.max(cur.end);
+        } else {
+            merged.push(cur);
+        }
+    }
+    merged
+        .into_iter()
+        .map(|r| CutRange {
+            start: (r.start * 100.0).round() / 100.0,
+            end: (r.end * 100.0).round() / 100.0,
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GlossaryEntry {
+    pub id: String,
+    pub source: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioToolDefaults {
+    #[serde(default)]
+    pub asr_backend: AsrBackend,
+    #[serde(default = "default_asr_model")]
+    pub asr_model: String,
+    #[serde(default = "default_source_lang")]
+    pub source_lang: String,
+    #[serde(default)]
+    pub diarize: bool,
+    #[serde(default)]
+    pub num_speakers: String,
+    #[serde(default = "default_translate_backend")]
+    pub translate_backend: String,
+    #[serde(default = "default_tts_backend")]
+    pub tts_backend: String,
+    #[serde(default = "default_tts_voice")]
+    pub tts_voice: String,
+    #[serde(default)]
+    pub bg_volume: f64,
+    #[serde(default)]
+    pub duck: bool,
+    #[serde(default)]
+    pub remove_vocals: bool,
+    #[serde(default = "default_dub_volume")]
+    pub dub_volume: f64,
+    #[serde(default)]
+    pub normalize_dub: bool,
+    #[serde(default = "default_true")]
+    pub fit_gaps: bool,
+    #[serde(default = "default_subtitle_format")]
+    pub subtitle_format: String,
+    #[serde(default)]
+    pub dual_subtitles: bool,
+    #[serde(default)]
+    pub burn_subtitles: bool,
+    #[serde(default = "default_sub_font_size")]
+    pub subtitle_font_size: u32,
+    #[serde(default = "default_sub_margin_v")]
+    pub subtitle_margin_v: u32,
+    #[serde(default)]
+    pub subtitle_box: bool,
+    #[serde(default)]
+    pub subtitle_position: SubtitlePosition,
+    #[serde(default)]
+    pub subtitle_style: SubtitleStyle,
+    #[serde(default = "default_true")]
+    pub show_subtitle_overlay: bool,
+    #[serde(default)]
+    pub dock_collapsed: bool,
+}
+
+fn default_asr_model() -> String {
+    "base".into()
+}
+fn default_source_lang() -> String {
+    "zh".into()
+}
+fn default_translate_backend() -> String {
+    "nllb".into()
+}
+fn default_tts_backend() -> String {
+    "edge".into()
+}
+fn default_tts_voice() -> String {
+    EDGE_VOICES[0].id.into()
+}
+fn default_dub_volume() -> f64 {
+    1.0
+}
+fn default_true() -> bool {
+    true
+}
+fn default_subtitle_format() -> String {
+    "none".into()
+}
+fn default_sub_font_size() -> u32 {
+    20
+}
+fn default_sub_margin_v() -> u32 {
+    28
+}
+
+impl Default for StudioToolDefaults {
+    fn default() -> Self {
+        Self {
+            asr_backend: AsrBackend::Local,
+            asr_model: default_asr_model(),
+            source_lang: default_source_lang(),
+            diarize: false,
+            num_speakers: String::new(),
+            translate_backend: default_translate_backend(),
+            tts_backend: default_tts_backend(),
+            tts_voice: default_tts_voice(),
+            bg_volume: 0.0,
+            duck: false,
+            remove_vocals: false,
+            dub_volume: 1.0,
+            normalize_dub: false,
+            fit_gaps: true,
+            subtitle_format: default_subtitle_format(),
+            dual_subtitles: false,
+            burn_subtitles: false,
+            subtitle_font_size: 20,
+            subtitle_margin_v: 28,
+            subtitle_box: false,
+            subtitle_position: SubtitlePosition::Bottom,
+            subtitle_style: SubtitleStyle::Classic,
+            show_subtitle_overlay: true,
+            dock_collapsed: false,
+        }
+    }
+}
+
+pub const SOURCE_LANGUAGES: &[(&str, &str)] = &[
+    ("auto", "Auto-detect"),
+    ("en", "English (en)"),
+    ("zh", "Chinese (zh)"),
+    ("km", "Khmer (km)"),
+    ("th", "Thai (th)"),
+    ("ja", "Japanese (ja)"),
+    ("ko", "Korean (ko)"),
+    ("vi", "Vietnamese (vi)"),
+    ("id", "Indonesian (id)"),
+    ("ms", "Malay (ms)"),
+    ("hi", "Hindi (hi)"),
+    ("fr", "French (fr)"),
+    ("de", "German (de)"),
+    ("es", "Spanish (es)"),
+    ("ru", "Russian (ru)"),
+    ("ar", "Arabic (ar)"),
+];
+
+pub const TRANSLATE_BACKENDS: &[(&str, &str)] = &[
+    ("nllb", "NLLB-200 (Offline)"),
+    ("google", "Google Translate (Online)"),
+    ("llm", "LLM Context (AI)"),
+    ("mymemory", "MyMemory (Online)"),
+];
+
+pub const TTS_BACKENDS: &[(&str, &str)] = &[
+    ("edge", "Edge Neural TTS"),
+    ("gtts", "gTTS (Online)"),
+    ("mms", "MMS-TTS (Offline)"),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_overlapping_cut_ranges() {
+        let merged = merge_cut_ranges(
+            &[
+                CutRange { start: 5.0, end: 8.0 },
+                CutRange { start: 0.0, end: 2.0 },
+                CutRange { start: 1.99, end: 3.5 },
+            ],
+            10.0,
+        );
+        assert_eq!(
+            merged,
+            vec![
+                CutRange { start: 0.0, end: 3.5 },
+                CutRange { start: 5.0, end: 8.0 },
+            ]
+        );
+    }
+}

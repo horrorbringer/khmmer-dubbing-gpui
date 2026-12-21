@@ -2075,6 +2075,36 @@ impl StudioApp {
         }
     }
 
+    fn push_pipeline_log(&mut self, raw: String) {
+        let is_prog = is_tqdm_progress_line(&raw);
+        let (detail, frac) = parse_realtime_pipeline_log(&raw);
+        if let Some(d) = detail {
+            self.live_stage_detail = Some(d);
+        }
+        if let Some(f) = frac {
+            self.live_sub_fraction = Some(f);
+        }
+        let cleaned = sanitize_pipeline_log_line(&raw);
+        if cleaned.is_empty() {
+            return;
+        }
+        if is_prog {
+            let formatted = format!("[progress] {cleaned}");
+            if let Some(last) = self.logs.last_mut() {
+                if last.starts_with("[progress] ") {
+                    *last = formatted;
+                    return;
+                }
+            }
+            self.logs.push(formatted);
+        } else {
+            self.logs.push(cleaned);
+        }
+        if self.logs.len() > 2000 {
+            self.logs.drain(0..500);
+        }
+    }
+
     pub fn run_pipeline(&mut self, mode: &str, cx: &mut Context<Self>) {
         if self.running || self.video_path.trim().is_empty() {
             return;
@@ -2122,17 +2152,7 @@ impl StudioApp {
                     let _ = this.update(cx, |app, cx| {
                         match ev {
                             PipelineEvent::Log(line) => {
-                                let (detail, frac) = parse_realtime_pipeline_log(&line);
-                                if let Some(d) = detail {
-                                    app.live_stage_detail = Some(d);
-                                }
-                                if let Some(f) = frac {
-                                    app.live_sub_fraction = Some(f);
-                                }
-                                app.logs.push(line);
-                                if app.logs.len() > 2000 {
-                                    app.logs.drain(0..500);
-                                }
+                                app.push_pipeline_log(line);
                             }
                             PipelineEvent::Stage(st) => {
                                 app.current_step = st.step;
@@ -2157,10 +2177,12 @@ impl StudioApp {
                     Ok(ev) => {
                         let _ = this.update(cx, |app, cx| {
                             match ev {
-                                PipelineEvent::Log(line) => app.logs.push(line),
+                                PipelineEvent::Log(line) => app.push_pipeline_log(line),
                                 PipelineEvent::Stage(st) => {
                                     app.current_step = st.step;
                                     app.status_label = st.label;
+                                    app.live_stage_detail = None;
+                                    app.live_sub_fraction = None;
                                 }
                             }
                             cx.notify();

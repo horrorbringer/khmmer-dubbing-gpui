@@ -665,6 +665,11 @@ impl StudioApp {
                         .gap(px(10.0))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.primary)
@@ -1058,6 +1063,8 @@ impl StudioApp {
             return div()
                 .flex_1()
                 .min_h_0()
+                .w_full()
+                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .items_center()
@@ -1066,8 +1073,18 @@ impl StudioApp {
                 .p(px(24.0))
                 .when(self.running, |d| {
                     let pct = self.live_progress_pct();
+                    let last_log = self
+                        .logs
+                        .last()
+                        .map(|s| sanitize_pipeline_log_line(s))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "Running Python pipeline…".into());
                     d.child(
                         div()
+                            .max_w(px(520.0))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
                             .text_size(px(15.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.primary)
@@ -1082,19 +1099,34 @@ impl StudioApp {
                     )
                     .child(
                         div()
-                            .w(px(280.0))
-                            .child(studio_bar(pct as f32 / 100.0, p.primary, p.border_bright, 6.0)),
+                            .w(px(300.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(studio_bar(pct as f32 / 100.0, p.primary, p.border_bright, 6.0)),
+                            )
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.primary)
+                                    .child(format!("{pct}%")),
+                            ),
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .max_w(px(540.0))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(11.0))
                             .text_color(p.text_dim)
-                            .child(
-                                self.logs
-                                    .last()
-                                    .cloned()
-                                    .unwrap_or_else(|| "Running Python pipeline…".into()),
-                            ),
+                            .child(last_log),
                     )
                     .child(
                         studio_btn("empty-open-logs", "View Live Logs", PillVariant::Default, false, p)

@@ -2662,9 +2662,11 @@ impl StudioApp {
                                 })),
                                 "Collapse timeline dock",
                             ))
-                            // Premiere-style blue timecode + total duration
+                            // Premiere-style blue timecode + total duration (fixed width prevents playback jitter)
                             .child(
                                 div()
+                                    .w(px(134.0))
+                                    .flex_shrink_0()
                                     .px(px(6.0))
                                     .py(px(2.0))
                                     .rounded(px(4.0))
@@ -2673,20 +2675,28 @@ impl StudioApp {
                                     .border_color(p.border)
                                     .flex()
                                     .items_center()
+                                    .justify_center()
                                     .gap(px(4.0))
                                     .child(
                                         div()
+                                            .w(px(52.0))
+                                            .flex_shrink_0()
+                                            .text_right()
                                             .font_family(MONO_FONT_FAMILY)
                                             .text_size(px(11.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(p.primary)
+                                            .whitespace_nowrap()
                                             .child(format_timecode(self.current_time)),
                                     )
                                     .child(
                                         div()
+                                            .w(px(62.0))
+                                            .flex_shrink_0()
                                             .font_family(MONO_FONT_FAMILY)
                                             .text_size(px(10.0))
                                             .text_color(p.text_dim)
+                                            .whitespace_nowrap()
                                             .child(format!("/ {}", format_timecode(total_dur))),
                                     ),
                             )

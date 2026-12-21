@@ -234,11 +234,16 @@ impl StudioApp {
                             .gap(px(6.0))
                             .child(
                                 div()
+                                    .w(px(118.0))
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .gap(px(4.0))
                                     .child(
                                         div()
+                                            .w(px(52.0))
+                                            .flex_shrink_0()
+                                            .text_right()
                                             .font_family(MONO_FONT_FAMILY)
                                             .text_size(px(11.0))
                                             .font_weight(FontWeight::SEMIBOLD)
@@ -248,6 +253,8 @@ impl StudioApp {
                                     )
                                     .child(
                                         div()
+                                            .w(px(62.0))
+                                            .flex_shrink_0()
                                             .font_family(MONO_FONT_FAMILY)
                                             .text_size(px(10.5))
                                             .text_color(p.text_dim)
@@ -325,8 +332,11 @@ impl StudioApp {
                             )
                             .child(
                                 div()
+                                    .w(px(72.0))
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
+                                    .justify_end()
                                     .gap(px(3.0))
                                     .child(with_tooltip(
                                         studio_icon_btn(
@@ -340,6 +350,7 @@ impl StudioApp {
                                             !has_video,
                                             p,
                                         )
+                                        .min_w(px(36.0))
                                         .font_family(MONO_FONT_FAMILY)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             let next = if this.playback_rate < 0.9 {

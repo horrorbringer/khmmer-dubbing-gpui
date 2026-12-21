@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -18,6 +18,44 @@ use crate::models::{
 use crate::backend::runtime::CREATE_NO_WINDOW;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
+
+/// Stream a subprocess pipe splitting on BOTH `\n` and `\r` so `tqdm` carriage-return
+/// progress updates arrive immediately instead of concatenating into one giant line.
+fn stream_pipe_lines<R: Read>(mut reader: R, mut on_line: impl FnMut(String)) {
+    let mut buf = [0u8; 4096];
+    let mut cur: Vec<u8> = Vec::with_capacity(256);
+    while let Ok(n) = reader.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            if b == b'\n' || b == b'\r' {
+                if !cur.is_empty() {
+                    let s = String::from_utf8_lossy(&cur).into_owned();
+                    cur.clear();
+                    if !s.trim().is_empty() {
+                        on_line(s);
+                    }
+                }
+            } else {
+                cur.push(b);
+                if cur.len() > 8192 {
+                    let s = String::from_utf8_lossy(&cur).into_owned();
+                    cur.clear();
+                    if !s.trim().is_empty() {
+                        on_line(s);
+                    }
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        let s = String::from_utf8_lossy(&cur).into_owned();
+        if !s.trim().is_empty() {
+            on_line(s);
+        }
+    }
+}
 
 pub fn build_pipeline_args(options: &DubbingOptions) -> Vec<String> {
     let mode = options.mode.as_deref().unwrap_or("full");
@@ -205,10 +243,10 @@ where
     let on_err_event = on_event.clone();
     let stderr_handle = std::thread::spawn(move || -> Vec<String> {
         let mut lines = Vec::new();
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+        stream_pipe_lines(stderr, |line| {
             on_err_event(PipelineEvent::Log(line.clone()));
             lines.push(line);
-        }
+        });
         lines
     });
 
@@ -972,10 +1010,10 @@ where
     let err_log = on_log.clone();
     let stderr_handle = std::thread::spawn(move || -> Vec<String> {
         let mut lines = Vec::new();
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+        stream_pipe_lines(stderr, |line| {
             err_log(line.clone());
             lines.push(line);
-        }
+        });
         lines
     });
 

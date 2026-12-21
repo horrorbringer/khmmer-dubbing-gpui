@@ -249,8 +249,60 @@ pub enum PipelineEvent {
     Stage(StagePayload),
 }
 
+/// Return true if a stderr line looks like a `tqdm` progress-bar tick.
+pub fn is_tqdm_progress_line(raw: &str) -> bool {
+    raw.contains("%|")
+        || raw.contains("s/it]")
+        || raw.contains("it/s]")
+        || raw.chars().any(|c| ('\u{2588}'..='\u{258F}').contains(&c))
+}
+
+/// Strip carriage-return history, ANSI escapes, and tqdm block-bar glyphs so a log
+/// line is always a clean, compact single-line string safe to render in the UI.
+pub fn sanitize_pipeline_log_line(raw: &str) -> String {
+    let last_segment = raw
+        .rsplit('\r')
+        .find(|seg| !seg.trim().is_empty())
+        .unwrap_or(raw);
+
+    // Strip ANSI escape sequences (ESC [ ... letter) and Unicode block progress glyphs
+    let mut cleaned = String::with_capacity(last_segment.len().min(256));
+    let mut chars = last_segment.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for esc in chars.by_ref() {
+                    if esc.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if ('\u{2588}'..='\u{258F}').contains(&ch) || ch == '|' {
+            cleaned.push(' ');
+            continue;
+        }
+        if ch == '\n' || ch == '\r' || ch == '\t' {
+            cleaned.push(' ');
+            continue;
+        }
+        cleaned.push(ch);
+    }
+
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() > 160 {
+        let truncated: String = collapsed.chars().take(157).collect();
+        format!("{truncated}…")
+    } else {
+        collapsed
+    }
+}
+
 pub fn parse_realtime_pipeline_log(log_line: &str) -> (Option<String>, Option<f64>) {
-    let line = log_line.trim();
+    let sanitized = sanitize_pipeline_log_line(log_line);
+    let line = sanitized.trim();
     if line.is_empty() {
         return (None, None);
     }
@@ -278,7 +330,35 @@ pub fn parse_realtime_pipeline_log(log_line: &str) -> (Option<String>, Option<f6
         }
     }
 
+    // Also parse explicit percentage (e.g. tqdm "89% 142/161 [21:37<03:12, 10.12s/it]")
+    if sub_fraction.is_none() {
+        for token in without_stage.split_whitespace() {
+            if let Some(num) = token.strip_suffix('%') {
+                if let Ok(pct) = num.parse::<u64>() {
+                    if pct <= 100 {
+                        sub_fraction = Some(pct as f64 / 100.0);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     let low = without_stage.to_ascii_lowercase();
+    if is_tqdm_progress_line(log_line) {
+        let pct_suffix = sub_fraction
+            .map(|f| format!(" ({}%)", (f * 100.0).round() as u32))
+            .unwrap_or_default();
+        if !counter_text.is_empty() {
+            return (
+                Some(format!("Processing {counter_text}{pct_suffix}…")),
+                sub_fraction,
+            );
+        }
+        if sub_fraction.is_some() {
+            return (Some(format!("Processing{pct_suffix}…")), sub_fraction);
+        }
+    }
     if low.contains("isolating clean vocals") || low.contains("audio_separator") {
         return (Some("Isolating vocals…".into()), Some(sub_fraction.unwrap_or(0.25)));
     }
@@ -376,5 +456,14 @@ mod tests {
         assert_eq!(detail.as_deref(), Some("Voicing 4/10…"));
         assert!((frac.unwrap() - 0.4).abs() < 1e-6);
         assert_eq!(compute_pipeline_progress_pct(3, 4, frac), 60);
+
+        let tqdm_spam = "  7%|██        | 10/161 [01:00<18:20, 7.28s/it]\r 89%|████████▉ | 142/161 [21:37<03:12, 10.12s/it]";
+        let clean = sanitize_pipeline_log_line(tqdm_spam);
+        assert!(!clean.contains('█'));
+        assert!(clean.contains("142/161"));
+        assert!(!clean.contains("10/161"));
+        let (td, tf) = parse_realtime_pipeline_log(tqdm_spam);
+        assert_eq!(td.as_deref(), Some("Processing 142/161 (88%)…"));
+        assert!((tf.unwrap() - (142.0 / 161.0)).abs() < 1e-3);
     }
 }

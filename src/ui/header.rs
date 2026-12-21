@@ -41,21 +41,21 @@ impl StudioApp {
             (p.success, p.success_bg, p.success_border)
         };
 
+        let pill_elapsed: Option<String> = if (self.running && self.current_step > 0) || self.retranslating {
+            Some(format_elapsed_sec(self.run_elapsed_sec))
+        } else {
+            None
+        };
         let pill_text = if self.running && self.current_step > 0 {
             format!(
-                "M{} · {} · {}",
+                "M{} · {}",
                 self.current_step,
                 self.live_stage_detail
                     .as_deref()
                     .unwrap_or(&self.status_label),
-                format_elapsed_sec(self.run_elapsed_sec)
             )
         } else if self.retranslating {
-            format!(
-                "{} · {}",
-                self.status_label,
-                format_elapsed_sec(self.run_elapsed_sec)
-            )
+            self.status_label.clone()
         } else if has_err {
             "Error — view logs".to_string()
         } else {
@@ -128,7 +128,7 @@ impl StudioApp {
                             .cursor_pointer()
                             .h(px(22.0))
                             .px(px(8.0))
-                            .max_w(px(290.0))
+                            .max_w(px(320.0))
                             .rounded(px(StudioTokens::RADIUS_SM))
                             .border_1()
                             .border_color(if is_busy || has_err {
@@ -149,8 +149,6 @@ impl StudioApp {
                             .text_size(px(11.0))
                             .font_weight(FontWeight::MEDIUM)
                             .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
                             .flex()
                             .items_center()
                             .gap(px(6.0))
@@ -166,7 +164,24 @@ impl StudioApp {
                                     .bg(pill_fg)
                                     .flex_shrink_0(),
                             )
-                            .child(pill_text),
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(pill_text),
+                            )
+                            .when_some(pill_elapsed, |d, elapsed| {
+                                d.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(MONO_FONT_FAMILY)
+                                        .text_size(px(10.5))
+                                        .opacity(0.85)
+                                        .child(elapsed),
+                                )
+                            }),
                         "Toggle live pipeline logs",
                     ))
                     .when_some(active_ep, |d, ep_idx| {

@@ -4,6 +4,9 @@ use gpui_kit::component::{Theme, ThemeMode as KitThemeMode};
 use crate::models::ThemeMode;
 
 pub const KHMER_FONT_FAMILY: &str = "Kantumruy Pro";
+#[cfg(target_os = "linux")]
+pub const MONO_FONT_FAMILY: &str = "Noto Sans Mono";
+#[cfg(not(target_os = "linux"))]
 pub const MONO_FONT_FAMILY: &str = "monospace";
 
 /// Shared layout & sizing scale for all studio surfaces and controls.

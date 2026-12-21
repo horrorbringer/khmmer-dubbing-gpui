@@ -238,29 +238,6 @@ impl StudioApp {
                                     })),
                                 )
                             })
-                            .when(has_segments && translated_count == 0, |d| {
-                                d.child(
-                                    studio_btn_icon(
-                                        "eng-translate-m2",
-                                        if self.retranslating {
-                                            IconName::LoaderCircle
-                                        } else {
-                                            IconName::Languages
-                                        },
-                                        if self.retranslating {
-                                            "Translating…"
-                                        } else {
-                                            "Translate"
-                                        },
-                                        PillVariant::Primary,
-                                        self.running || self.retranslating,
-                                        p,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.retranslate(None, None, cx);
-                                    })),
-                                )
-                            })
                             .when(has_video, |d| {
                                 d.child(
                                     studio_btn(
@@ -668,9 +645,14 @@ impl StudioApp {
                         ),
                 )
             })
-            // 6. LIVE PIPELINE PROGRESS BANNER
-            .when(self.running && has_segments, |d| {
+            // 6. LIVE PIPELINE / TRANSLATION PROGRESS BANNER
+            .when((self.running || self.retranslating) && has_segments, |d| {
                 let pct = self.live_progress_pct();
+                let step = if self.retranslating {
+                    2
+                } else {
+                    self.current_step.max(1)
+                };
                 let detail = self
                     .live_stage_detail
                     .as_deref()
@@ -698,7 +680,7 @@ impl StudioApp {
                                 .text_color(p.primary)
                                 .child(format!(
                                     "Stage {}/{} · {} · {}",
-                                    self.current_step.max(1),
+                                    step,
                                     STAGES.len(),
                                     detail,
                                     format_elapsed_sec(self.run_elapsed_sec)

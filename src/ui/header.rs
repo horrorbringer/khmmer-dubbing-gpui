@@ -55,7 +55,9 @@ impl StudioApp {
                     .unwrap_or(&self.status_label),
             )
         } else if self.retranslating {
-            self.status_label.clone()
+            self.live_stage_detail
+                .clone()
+                .unwrap_or_else(|| self.status_label.clone())
         } else if has_err {
             "Error — view logs".to_string()
         } else {

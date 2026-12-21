@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -42,6 +44,28 @@ pub fn studio_svg(icon: IconName, size_px: f32) -> Svg {
         .path(icon.path())
         .size(px(size_px))
         .flex_shrink_0()
+}
+
+/// Render a Lucide icon tinted with `color`, smoothly spinning `IconName::LoaderCircle` on GPU.
+fn studio_svg_tinted(
+    parent_id: &ElementId,
+    icon: IconName,
+    size_px: f32,
+    color: Hsla,
+) -> AnyElement {
+    let icon_svg = studio_svg(icon, size_px).text_color(color);
+    if matches!(icon, IconName::LoaderCircle) {
+        let spin_id = ElementId::Name(format!("{parent_id:?}-spin").into());
+        icon_svg
+            .with_animation(
+                spin_id,
+                Animation::new(Duration::from_millis(850)).repeat(),
+                |el, delta| el.with_transformation(Transformation::rotate(percentage(delta))),
+            )
+            .into_any_element()
+    } else {
+        icon_svg.into_any_element()
+    }
 }
 
 /// Attach a themed `gpui-kit` tooltip to any stateful element.
@@ -116,9 +140,11 @@ pub fn studio_btn_icon(
     p: &StudioPalette,
 ) -> Stateful<Div> {
     let (bg, hover_bg, border, text) = variant_colors(variant, p);
+    let elem_id: ElementId = id.into();
+    let icon_el = studio_svg_tinted(&elem_id, icon, StudioTokens::ICON_SM, text);
 
     let mut el = div()
-        .id(id)
+        .id(elem_id)
         .h(px(StudioTokens::CONTROL_H_MD))
         .px(px(9.0))
         .rounded(px(StudioTokens::RADIUS_SM))
@@ -133,7 +159,7 @@ pub fn studio_btn_icon(
         .justify_center()
         .gap(px(5.0))
         .whitespace_nowrap()
-        .child(studio_svg(icon, StudioTokens::ICON_SM).text_color(text))
+        .child(icon_el)
         .child(label.into());
 
     if disabled {
@@ -166,9 +192,11 @@ pub fn studio_icon_btn_svg(
     p: &StudioPalette,
 ) -> Stateful<Div> {
     let (bg, hover_bg, border, text) = variant_colors(variant, p);
+    let elem_id: ElementId = id.into();
+    let icon_el = studio_svg_tinted(&elem_id, icon, StudioTokens::ICON_SM, text);
 
     let mut el = div()
-        .id(id)
+        .id(elem_id)
         .h(px(StudioTokens::CONTROL_H_MD))
         .min_w(px(StudioTokens::CONTROL_H_MD))
         .px(px(6.0))
@@ -180,7 +208,7 @@ pub fn studio_icon_btn_svg(
         .flex()
         .items_center()
         .justify_center()
-        .child(studio_svg(icon, StudioTokens::ICON_SM).text_color(text));
+        .child(icon_el);
 
     if disabled {
         el = el.opacity(0.45);
@@ -452,6 +480,7 @@ pub fn menu_row_icon(
         p.text_muted
     };
 
+    let elem_id: ElementId = id.into();
     let mut left = div()
         .flex()
         .items_center()
@@ -460,7 +489,7 @@ pub fn menu_row_icon(
         .flex_1();
 
     if let Some(ic) = icon {
-        left = left.child(studio_svg(ic, StudioTokens::ICON_SM).text_color(icon_fg));
+        left = left.child(studio_svg_tinted(&elem_id, ic, StudioTokens::ICON_SM, icon_fg));
     }
 
     left = left.child(
@@ -473,7 +502,7 @@ pub fn menu_row_icon(
     );
 
     let mut el = div()
-        .id(id)
+        .id(elem_id)
         .w_full()
         .flex_shrink_0()
         .px(px(9.0))

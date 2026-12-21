@@ -2877,6 +2877,11 @@ impl StudioApp {
                             }),
                     )
                     .when(has_segments, |d| {
+                        let has_khmer = self
+                            .segments
+                            .iter()
+                            .any(|s| !s.km_text.trim().is_empty());
+                        let tl_busy = self.running || self.retranslating;
                         let check_label = if self.preview_meta.is_empty() {
                             "Check All".to_string()
                         } else {
@@ -2906,7 +2911,7 @@ impl StudioApp {
                                         "tl-prev-all",
                                         check_label,
                                         PillVariant::Subtle,
-                                        self.running,
+                                        tl_busy || !has_khmer,
                                         p,
                                     )
                                     .h(px(23.0))
@@ -2936,8 +2941,9 @@ impl StudioApp {
                                         } else {
                                             PillVariant::Default
                                         },
-                                        self.running
+                                        tl_busy
                                             || !has_video
+                                            || !has_khmer
                                             || self.translated_json_path.is_empty(),
                                         p,
                                     )
@@ -2951,8 +2957,8 @@ impl StudioApp {
                                         "tl-render-dub",
                                         IconName::Download,
                                         "Render Dub",
-                                        PillVariant::Primary,
-                                        self.running || !has_video,
+                                        PillVariant::Default,
+                                        tl_busy || !has_video || !has_khmer,
                                         p,
                                     )
                                     .h(px(23.0))

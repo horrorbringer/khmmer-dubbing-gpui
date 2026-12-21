@@ -939,6 +939,13 @@ impl StudioApp {
     }
 
     pub fn live_progress_pct(&self) -> u32 {
+        if self.retranslating {
+            return self
+                .live_sub_fraction
+                .filter(|v| v.is_finite())
+                .map(|v| ((v.clamp(0.08, 0.97)) * 100.0).round() as u32)
+                .unwrap_or(12);
+        }
         let total = match self.running_mode.as_deref() {
             Some("transcribe") => 1,
             Some("prepare") => 2,
@@ -2532,6 +2539,8 @@ impl StudioApp {
         self.retranslating_idx = indices.as_ref().and_then(|v| if v.len() == 1 { Some(v[0]) } else { None });
         self.run_started_at = Some(Instant::now());
         self.run_elapsed_sec = 0;
+        self.live_stage_detail = None;
+        self.live_sub_fraction = None;
         self.error_msg.clear();
         self.status_label = if had_khmer {
             "Re-translating to Khmer…".to_string()
@@ -2554,42 +2563,77 @@ impl StudioApp {
             None
         };
 
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let bg_task = cx.background_executor().spawn(async move {
+            backend::retranslate_segments(
+                &tj,
+                &backend_name,
+                src_lang.as_deref(),
+                glossary.as_ref(),
+                llm.as_ref(),
+                indices.as_deref(),
+                move |line| {
+                    let _ = tx.send(line);
+                },
+            )
+        });
+
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    backend::retranslate_segments(
-                        &tj,
-                        &backend_name,
-                        src_lang.as_deref(),
-                        glossary.as_ref(),
-                        llm.as_ref(),
-                        indices.as_deref(),
-                        |_| {},
-                    )
-                })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                app.retranslating = false;
-                app.retranslating_idx = None;
-                app.run_started_at = None;
-                match res {
-                    Ok(rt) => {
-                        app.push_undo_snapshot();
-                        app.segments = rt.segments;
-                        app.preview_meta.clear();
-                        app.mark_script_dirty();
-                        app.current_step = app.current_step.max(2);
-                        app.status_label = if had_khmer {
-                            format!("Re-translated via {}", rt.backend)
-                        } else {
-                            format!("Translated {} lines via {}", app.segments.len(), rt.backend)
-                        };
-                    }
-                    Err(e) => app.error_msg = e,
+            let mut bg = Some(bg_task);
+            loop {
+                while let Ok(line) = rx.try_recv() {
+                    let _ = this.update(cx, |app, cx| {
+                        app.push_pipeline_log(line);
+                        cx.notify();
+                    });
                 }
-                cx.notify();
-            });
+                if bg.is_none() {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                match rx.try_recv() {
+                    Ok(line) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.push_pipeline_log(line);
+                            cx.notify();
+                        });
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let res = bg.take().unwrap().await;
+                        let _ = this.update(cx, |app, cx| {
+                            app.retranslating = false;
+                            app.retranslating_idx = None;
+                            app.run_started_at = None;
+                            app.live_stage_detail = None;
+                            app.live_sub_fraction = None;
+                            match res {
+                                Ok(rt) => {
+                                    app.push_undo_snapshot();
+                                    app.segments = rt.segments;
+                                    app.preview_meta.clear();
+                                    app.mark_script_dirty();
+                                    app.current_step = app.current_step.max(2);
+                                    app.status_label = if had_khmer {
+                                        format!("Re-translated via {}", rt.backend)
+                                    } else {
+                                        format!(
+                                            "Translated {} lines via {}",
+                                            app.segments.len(),
+                                            rt.backend
+                                        )
+                                    };
+                                }
+                                Err(e) => app.error_msg = e,
+                            }
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            }
         })
         .detach();
     }

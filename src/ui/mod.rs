@@ -46,6 +46,13 @@ pub enum SettingsTab {
     Runtime,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolsTab {
+    Audio,
+    Subtitles,
+    Video,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveMenu {
@@ -93,6 +100,8 @@ pub enum TimelineDragKind {
         recorded_undo: bool,
     },
     Scrub,
+    BgVolumeSlider,
+    DubVolumeSlider,
 }
 
 pub struct StudioApp {
@@ -200,6 +209,7 @@ pub struct StudioApp {
     pub show_glossary_modal: bool,
     pub show_settings_modal: bool,
     pub settings_tab: SettingsTab,
+    pub tools_tab: ToolsTab,
     pub show_setup_wizard: bool,
     pub show_save_profile_modal: bool,
     pub show_update_modal: bool,
@@ -239,6 +249,8 @@ pub struct StudioApp {
     pub snap_guide_time: Option<f64>,
     pub timeline_bounds: Bounds<Pixels>,
     pub scrubber_bounds: Bounds<Pixels>,
+    pub bg_slider_bounds: Bounds<Pixels>,
+    pub dub_slider_bounds: Bounds<Pixels>,
 
     // Resizable panel states
     pub outer_split: Entity<ResizableState>,
@@ -546,6 +558,7 @@ impl StudioApp {
             show_glossary_modal: false,
             show_settings_modal: false,
             settings_tab: SettingsTab::General,
+            tools_tab: ToolsTab::Audio,
             show_setup_wizard: false,
             show_save_profile_modal: false,
             show_update_modal: false,
@@ -577,6 +590,8 @@ impl StudioApp {
             snap_guide_time: None,
             timeline_bounds: Bounds::default(),
             scrubber_bounds: Bounds::default(),
+            bg_slider_bounds: Bounds::default(),
+            dub_slider_bounds: Bounds::default(),
             outer_split,
             top_split,
             dock_split,

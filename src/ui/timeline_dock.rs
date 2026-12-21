@@ -7,9 +7,10 @@ use gpui_kit::*;
 use crate::models::*;
 use crate::theme::{color_with_alpha, StudioPalette};
 use crate::ui::widgets::{
-    studio_btn, studio_card, studio_icon_btn, studio_tag, studio_toggle, PillVariant,
+    studio_btn, studio_icon_btn, studio_segment_item, studio_select, studio_tag, studio_toggle,
+    toolbar_sep, PillVariant,
 };
-use crate::ui::{ActiveMenu, StudioApp, TimelineDragKind};
+use crate::ui::{ActiveMenu, StudioApp, TimelineDragKind, ToolsTab};
 
 impl StudioApp {
     pub fn total_timeline_duration(&self) -> f64 {
@@ -111,6 +112,26 @@ impl StudioApp {
                     });
                 }
                 self.update_segment_timing(idx, initial_start, safe_end, !recorded_undo, cx);
+            }
+            TimelineDragKind::BgVolumeSlider => {
+                let b = self.bg_slider_bounds;
+                let w = f32::from(b.size.width).max(1.0);
+                let rel = ((f32::from(ev.position.x - b.origin.x)) / w).clamp(0.0, 1.0) as f64;
+                let next = ((rel * 0.50) * 100.0).round() / 100.0;
+                if (self.bg_volume - next).abs() > 0.0001 {
+                    self.bg_volume = next;
+                    cx.notify();
+                }
+            }
+            TimelineDragKind::DubVolumeSlider => {
+                let b = self.dub_slider_bounds;
+                let w = f32::from(b.size.width).max(1.0);
+                let rel = ((f32::from(ev.position.x - b.origin.x)) / w).clamp(0.0, 1.0) as f64;
+                let next = ((0.5 + rel * 1.5) * 20.0).round() / 20.0;
+                if (self.dub_volume - next).abs() > 0.0001 {
+                    self.dub_volume = next;
+                    cx.notify();
+                }
             }
         }
     }
@@ -239,18 +260,9 @@ impl StudioApp {
         p: &StudioPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let active_tools_count = (self.bg_volume > 0.0) as u32
-            + (self.bg_volume > 0.0 && self.duck) as u32
-            + (self.bg_volume > 0.0 && self.remove_vocals) as u32
-            + ((self.dub_volume - 1.0).abs() > 0.01 || self.normalize_dub) as u32
-            + (self.diarize) as u32
-            + (self.subtitle_format != "none" || self.dual_subtitles || self.burn_subtitles) as u32;
-        let has_video = !self.video_path.trim().is_empty();
-        let total_cut_sec: f64 = self
-            .cut_ranges
-            .iter()
-            .map(|r| (r.end - r.start).max(0.0))
-            .sum();
+        let subs_active =
+            self.subtitle_format != "none" || self.dual_subtitles || self.burn_subtitles;
+        let video_active = !self.cut_ranges.is_empty() || self.blur_region.enabled;
 
         div()
             .size_full()
@@ -261,792 +273,1133 @@ impl StudioApp {
             .overflow_hidden()
             .flex()
             .flex_col()
-            // Header
+            // Clean Header
             .child(
                 div()
                     .h(px(36.0))
-                    .px(px(10.0))
+                    .px(px(12.0))
                     .flex_shrink_0()
                     .border_b_1()
                     .border_color(p.border)
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(4.0))
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_dim)
-                                    .child("STUDIO MIX & TOOLS"),
-                            )
-                            .when(active_tools_count > 0, |d| {
-                                d.child(studio_tag(
-                                    format!("{active_tools_count} on"),
-                                    p.info,
-                                    p.info_bg,
-                                    p.info_border,
-                                ))
-                            }),
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_dim)
+                            .child("STUDIO MIX"),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(3.0))
+                            .gap(px(2.0))
                             .child(
-                                studio_icon_btn(
-                                    "tools-save-def",
-                                    "💾",
-                                    PillVariant::Subtle,
-                                    self.running,
-                                    p,
-                                )
-                                .h(px(22.0))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.save_studio_defaults(cx);
-                                })),
+                                studio_btn("tools-save-def", "Save", PillVariant::Subtle, self.running, p)
+                                    .h(px(22.0))
+                                    .px(px(7.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_studio_defaults(cx);
+                                    })),
                             )
                             .child(
-                                studio_icon_btn(
-                                    "tools-reset-def",
-                                    "↺",
-                                    PillVariant::Subtle,
-                                    self.running,
-                                    p,
-                                )
-                                .h(px(22.0))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.reset_studio_defaults(cx);
-                                })),
-                            )
-                            .child(
-                                studio_icon_btn(
-                                    "tools-presets-menu",
-                                    "⋮",
-                                    PillVariant::Subtle,
-                                    self.running,
-                                    p,
-                                )
-                                .h(px(22.0))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_menu(ActiveMenu::MixPresets, cx);
-                                })),
+                                studio_btn("tools-reset-def", "Reset", PillVariant::Subtle, self.running, p)
+                                    .h(px(22.0))
+                                    .px(px(7.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.reset_studio_defaults(cx);
+                                    })),
                             ),
                     ),
             )
-            // Scrollable tool cards grid
+            // Segmented Inspector Tabs (Audio | Subtitles | Video)
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(2.0))
+                            .rounded(px(7.0))
+                            .bg(p.bg_segmented)
+                            .border_1()
+                            .border_color(p.border)
+                            .grid()
+                            .grid_cols(3)
+                            .gap(px(2.0))
+                            .child(inspector_tab_btn(
+                                "tab-tools-audio",
+                                "Audio",
+                                self.tools_tab == ToolsTab::Audio,
+                                false,
+                                p,
+                            ).on_click(cx.listener(|this, _, _, cx| {
+                                this.tools_tab = ToolsTab::Audio;
+                                cx.notify();
+                            })))
+                            .child(inspector_tab_btn(
+                                "tab-tools-subs",
+                                "Subtitles",
+                                self.tools_tab == ToolsTab::Subtitles,
+                                subs_active,
+                                p,
+                            ).on_click(cx.listener(|this, _, _, cx| {
+                                this.tools_tab = ToolsTab::Subtitles;
+                                cx.notify();
+                            })))
+                            .child(inspector_tab_btn(
+                                "tab-tools-video",
+                                "Video",
+                                self.tools_tab == ToolsTab::Video,
+                                video_active,
+                                p,
+                            ).on_click(cx.listener(|this, _, _, cx| {
+                                this.tools_tab = ToolsTab::Video;
+                                cx.notify();
+                            }))),
+                    ),
+            )
+            // Inspector Content Area
             .child(
                 div()
                     .id("tools-scroll")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(px(8.0))
                     .flex()
                     .flex_col()
-                    .gap(px(7.0))
-                    // 1. Original Audio & Dub Boost row
+                    .child(match self.tools_tab {
+                        ToolsTab::Audio => self.render_audio_tools_tab(p, cx).into_any_element(),
+                        ToolsTab::Subtitles => {
+                            self.render_subtitles_tools_tab(p, cx).into_any_element()
+                        }
+                        ToolsTab::Video => self.render_video_tools_tab(p, cx).into_any_element(),
+                    }),
+            )
+    }
+
+    fn render_audio_tools_tab(
+        &self,
+        p: &StudioPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_voice_only = self.bg_volume <= 0.001;
+        let is_music_bed = self.bg_volume > 0.001 && self.remove_vocals;
+        let is_balanced = self.bg_volume > 0.001 && !self.remove_vocals && self.duck;
+
+        let bg_pct = (self.bg_volume / 0.50).clamp(0.0, 1.0) as f32;
+        let dub_pct = ((self.dub_volume - 0.5) / 1.5).clamp(0.0, 1.0) as f32;
+        let dub_is_default = (self.dub_volume - 1.0).abs() < 0.01;
+
+        div()
+            .flex()
+            .flex_col()
+            // 1. Quick Mix Preset
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .border_b_1()
+                    .border_color(p.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(inspector_section_label("MIX PRESET", p))
                     .child(
                         div()
+                            .w_full()
+                            .p(px(2.0))
+                            .rounded(px(7.0))
+                            .bg(p.bg_segmented)
+                            .border_1()
+                            .border_color(p.border)
                             .grid()
-                            .grid_cols(2)
-                            .gap(px(6.0))
+                            .grid_cols(3)
+                            .gap(px(2.0))
                             .child(
-                                studio_card(p)
-                                    .when(self.bg_volume > 0.0, |d| d.border_color(p.primary_border))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(5.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .child("Original"),
-                                            )
-                                            .child(studio_tag(
-                                                format!("{}%", (self.bg_volume * 100.0).round() as u32),
-                                                if self.bg_volume > 0.0 { p.primary } else { p.text_dim },
-                                                if self.bg_volume > 0.0 { p.primary_bg } else { p.bg_panel },
-                                                p.border,
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .child(
-                                                studio_icon_btn("bg-dec", "−", PillVariant::Default, self.running || self.bg_volume <= 0.0, p)
-                                                    .h(px(20.0))
-                                                    .min_w(px(20.0))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.bg_volume = ((this.bg_volume - 0.05).max(0.0) * 100.0).round() / 100.0;
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .h(px(5.0))
-                                                    .rounded(px(999.0))
-                                                    .bg(p.border_bright)
-                                                    .overflow_hidden()
-                                                    .child(
-                                                        div()
-                                                            .h_full()
-                                                            .w(relative((self.bg_volume / 0.5).clamp(0.0, 1.0) as f32))
-                                                            .bg(p.primary),
-                                                    ),
-                                            )
-                                            .child(
-                                                studio_icon_btn("bg-inc", "+", PillVariant::Default, self.running || self.bg_volume >= 0.5, p)
-                                                    .h(px(20.0))
-                                                    .min_w(px(20.0))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.bg_volume = ((this.bg_volume + 0.05).min(0.5) * 100.0).round() / 100.0;
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    ),
+                                studio_segment_item(
+                                    "preset-voice-only",
+                                    "Voice Only",
+                                    is_voice_only,
+                                    self.running,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if !this.running {
+                                        this.bg_volume = 0.0;
+                                        this.duck = false;
+                                        this.remove_vocals = false;
+                                        cx.notify();
+                                    }
+                                })),
                             )
                             .child(
-                                studio_card(p)
-                                    .when((self.dub_volume - 1.0).abs() > 0.01 || self.normalize_dub, |d| {
-                                        d.border_color(p.primary_border)
-                                    })
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(5.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .child("Dub Boost"),
-                                            )
-                                            .child(studio_tag(
-                                                format!("{:.1}x", self.dub_volume),
-                                                if (self.dub_volume - 1.0).abs() > 0.01 {
-                                                    p.primary
-                                                } else {
-                                                    p.text_dim
-                                                },
-                                                p.bg_panel,
-                                                p.border,
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .child(
-                                                studio_icon_btn("dub-dec", "−", PillVariant::Default, self.running || self.dub_volume <= 0.5, p)
-                                                    .h(px(20.0))
-                                                    .min_w(px(20.0))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.dub_volume = ((this.dub_volume - 0.1).max(0.5) * 10.0).round() / 10.0;
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .h(px(5.0))
-                                                    .rounded(px(999.0))
-                                                    .bg(p.border_bright)
-                                                    .overflow_hidden()
-                                                    .child(
-                                                        div()
-                                                            .h_full()
-                                                            .w(relative(((self.dub_volume - 0.5) / 1.5).clamp(0.0, 1.0) as f32))
-                                                            .bg(p.primary),
-                                                    ),
-                                            )
-                                            .child(
-                                                studio_icon_btn("dub-inc", "+", PillVariant::Default, self.running || self.dub_volume >= 2.0, p)
-                                                    .h(px(20.0))
-                                                    .min_w(px(20.0))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.dub_volume = ((this.dub_volume + 0.1).min(2.0) * 10.0).round() / 10.0;
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(div().text_size(px(10.5)).text_color(p.text_muted).child("Normalize"))
-                                            .child(
-                                                studio_toggle("tog-norm", self.normalize_dub, self.running, p).on_click(
-                                                    cx.listener(|this, _, _, cx| {
-                                                        if !this.running {
-                                                            this.normalize_dub = !this.normalize_dub;
-                                                            cx.notify();
-                                                        }
-                                                    }),
-                                                ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(div().text_size(px(10.5)).text_color(p.text_muted).child("Fit Gaps"))
-                                            .child(
-                                                studio_toggle("tog-gaps", self.fit_gaps, self.running, p).on_click(
-                                                    cx.listener(|this, _, _, cx| {
-                                                        if !this.running {
-                                                            this.fit_gaps = !this.fit_gaps;
-                                                            cx.notify();
-                                                        }
-                                                    }),
-                                                ),
-                                            ),
-                                    ),
+                                studio_segment_item(
+                                    "preset-balanced",
+                                    "Balanced",
+                                    is_balanced,
+                                    self.running,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if !this.running {
+                                        this.bg_volume = 0.15;
+                                        this.remove_vocals = false;
+                                        this.duck = true;
+                                        cx.notify();
+                                    }
+                                })),
+                            )
+                            .child(
+                                studio_segment_item(
+                                    "preset-music-bed",
+                                    "Music Bed",
+                                    is_music_bed,
+                                    self.running,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if !this.running {
+                                        this.bg_volume = 0.25;
+                                        this.remove_vocals = true;
+                                        this.duck = true;
+                                        cx.notify();
+                                    }
+                                })),
                             ),
-                    )
-                    // 2. Auto-Duck & Mute Speech toggles
+                    ),
+            )
+            // 2. Precision Levels (Interactive click-and-drag faders)
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .border_b_1()
+                    .border_color(p.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(inspector_section_label("LEVELS", p))
+                    // Original Audio fader
                     .child(
                         div()
-                            .grid()
-                            .grid_cols(2)
-                            .gap(px(6.0))
-                            .child(
-                                studio_card(p)
-                                    .when(self.bg_volume > 0.0 && self.duck, |d| d.border_color(p.cyan))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(div().text_size(px(11.0)).child("Auto-Duck"))
-                                    .child(
-                                        studio_toggle("tog-duck", self.bg_volume > 0.0 && self.duck, self.running, p)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if !this.running {
-                                                    let next = !(this.bg_volume > 0.0 && this.duck);
-                                                    if next && this.bg_volume == 0.0 {
-                                                        this.bg_volume = 0.15;
-                                                    }
-                                                    this.duck = next;
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                studio_card(p)
-                                    .when(self.bg_volume > 0.0 && self.remove_vocals, |d| d.border_color(p.cyan))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(div().text_size(px(11.0)).child("Mute Speech"))
-                                    .child(
-                                        studio_toggle("tog-vocals", self.bg_volume > 0.0 && self.remove_vocals, self.running, p)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if !this.running {
-                                                    let next = !(this.bg_volume > 0.0 && this.remove_vocals);
-                                                    if next && this.bg_volume == 0.0 {
-                                                        this.bg_volume = 0.25;
-                                                    }
-                                                    this.remove_vocals = next;
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    ),
-                            ),
-                    )
-                    // 3. Diarize card
-                    .child(
-                        studio_card(p)
-                            .when(self.diarize, |d| d.border_color(p.purple))
                             .flex()
                             .flex_col()
-                            .gap(px(5.0))
+                            .gap(px(4.0))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .child(div().text_size(px(11.0)).font_weight(FontWeight::MEDIUM).child("Speaker Detection (Diarize)"))
                                     .child(
-                                        studio_toggle("tog-diarize", self.diarize, self.running, p).on_click(
-                                            cx.listener(|this, _, _, cx| {
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_main)
+                                            .child("Original Audio"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("bg-vol-reset")
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if self.bg_volume > 0.001 {
+                                                p.primary
+                                            } else {
+                                                p.text_dim
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
                                                 if !this.running {
-                                                    this.diarize = !this.diarize;
+                                                    this.bg_volume = 0.0;
                                                     cx.notify();
                                                 }
-                                            }),
-                                        ),
+                                            }))
+                                            .child(format!(
+                                                "{}%",
+                                                (self.bg_volume * 100.0).round() as u32
+                                            )),
                                     ),
                             )
-                            .when(self.diarize, |d| {
-                                let mut row = div().flex().items_center().gap(px(4.0));
-                                for (val, lbl) in [("", "Auto"), ("2", "2 spk"), ("3", "3 spk"), ("4", "4 spk")] {
-                                    let active = self.num_speakers == val;
-                                    let v_str = val.to_string();
-                                    row = row.child(
-                                        studio_btn(
-                                            SharedString::from(format!("diar-{lbl}")),
-                                            lbl,
-                                            if active { PillVariant::PrimaryGhost } else { PillVariant::Default },
+                            .child(
+                                div()
+                                    .id("bg-vol-slider")
+                                    .h(px(18.0))
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .when(!self.running, |d| d.cursor_pointer())
+                                    .when(self.running, |d| d.opacity(0.45))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                            if this.running {
+                                                return;
+                                            }
+                                            let b = this.bg_slider_bounds;
+                                            let w = f32::from(b.size.width).max(1.0);
+                                            let rel = ((f32::from(ev.position.x - b.origin.x)) / w)
+                                                .clamp(0.0, 1.0)
+                                                as f64;
+                                            this.bg_volume = ((rel * 0.50) * 100.0).round() / 100.0;
+                                            this.timeline_drag =
+                                                Some(TimelineDragKind::BgVolumeSlider);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w_full()
+                                            .h(px(4.0))
+                                            .rounded(px(999.0))
+                                            .bg(p.border_bright)
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(relative(bg_pct))
+                                                    .rounded(px(999.0))
+                                                    .bg(p.primary),
+                                            )
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(-4.0))
+                                                    .left(relative(bg_pct))
+                                                    .ml(px(-6.0))
+                                                    .size(px(12.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(p.text_main)
+                                                    .border_1()
+                                                    .border_color(p.bg_root),
+                                            )
+                                            .child(
+                                                canvas(
+                                                    {
+                                                        let entity = cx.entity().downgrade();
+                                                        move |bounds, _window, cx| {
+                                                            if let Some(app) = entity.upgrade() {
+                                                                app.update(cx, |this, _| {
+                                                                    this.bg_slider_bounds = bounds;
+                                                                });
+                                                            }
+                                                        }
+                                                    },
+                                                    |_, _, _, _| {},
+                                                )
+                                                .absolute()
+                                                .inset_0(),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    // Khmer Dub Gain fader
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_main)
+                                            .child("Khmer Dub Gain"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("dub-vol-reset")
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if !dub_is_default {
+                                                p.primary
+                                            } else {
+                                                p.text_dim
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if !this.running {
+                                                    this.dub_volume = 1.0;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(format!("{:.2}x", self.dub_volume)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("dub-vol-slider")
+                                    .h(px(18.0))
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .when(!self.running, |d| d.cursor_pointer())
+                                    .when(self.running, |d| d.opacity(0.45))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                            if this.running {
+                                                return;
+                                            }
+                                            let b = this.dub_slider_bounds;
+                                            let w = f32::from(b.size.width).max(1.0);
+                                            let rel = ((f32::from(ev.position.x - b.origin.x)) / w)
+                                                .clamp(0.0, 1.0)
+                                                as f64;
+                                            this.dub_volume =
+                                                ((0.5 + rel * 1.5) * 20.0).round() / 20.0;
+                                            this.timeline_drag =
+                                                Some(TimelineDragKind::DubVolumeSlider);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w_full()
+                                            .h(px(4.0))
+                                            .rounded(px(999.0))
+                                            .bg(p.border_bright)
+                                            // Unity 1.0x reference tick at 33.3%
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(-2.0))
+                                                    .left(relative(1.0 / 3.0))
+                                                    .w(px(1.5))
+                                                    .h(px(8.0))
+                                                    .bg(p.text_dim),
+                                            )
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(relative(dub_pct))
+                                                    .rounded(px(999.0))
+                                                    .bg(p.primary),
+                                            )
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(-4.0))
+                                                    .left(relative(dub_pct))
+                                                    .ml(px(-6.0))
+                                                    .size(px(12.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(p.text_main)
+                                                    .border_1()
+                                                    .border_color(p.bg_root),
+                                            )
+                                            .child(
+                                                canvas(
+                                                    {
+                                                        let entity = cx.entity().downgrade();
+                                                        move |bounds, _window, cx| {
+                                                            if let Some(app) = entity.upgrade() {
+                                                                app.update(cx, |this, _| {
+                                                                    this.dub_slider_bounds = bounds;
+                                                                });
+                                                            }
+                                                        }
+                                                    },
+                                                    |_, _, _, _| {},
+                                                )
+                                                .absolute()
+                                                .inset_0(),
+                                            ),
+                                    ),
+                            ),
+                    ),
+            )
+            // 3. Audio Processing Toggles
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .border_b_1()
+                    .border_color(p.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(inspector_section_label("PROCESSING", p))
+                    .child(inspector_toggle_row(
+                        "Auto-Duck",
+                        "Lower original during Khmer speech",
+                        studio_toggle("tog-duck", self.bg_volume > 0.0 && self.duck, self.running, p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.running {
+                                    let next = !(this.bg_volume > 0.0 && this.duck);
+                                    if next && this.bg_volume == 0.0 {
+                                        this.bg_volume = 0.15;
+                                    }
+                                    this.duck = next;
+                                    cx.notify();
+                                }
+                            })),
+                        p,
+                    ))
+                    .child(inspector_toggle_row(
+                        "Mute Source Vocals",
+                        "Keep background music & SFX bed",
+                        studio_toggle(
+                            "tog-vocals",
+                            self.bg_volume > 0.0 && self.remove_vocals,
+                            self.running,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.running {
+                                let next = !(this.bg_volume > 0.0 && this.remove_vocals);
+                                if next && this.bg_volume == 0.0 {
+                                    this.bg_volume = 0.25;
+                                }
+                                this.remove_vocals = next;
+                                cx.notify();
+                            }
+                        })),
+                        p,
+                    ))
+                    .child(inspector_toggle_row(
+                        "Normalize Loudness",
+                        "Even out voice volume levels",
+                        studio_toggle("tog-norm", self.normalize_dub, self.running, p).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if !this.running {
+                                    this.normalize_dub = !this.normalize_dub;
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                        p,
+                    ))
+                    .child(inspector_toggle_row(
+                        "Fit Tight Gaps",
+                        "Borrow trailing silence to keep natural pace",
+                        studio_toggle("tog-gaps", self.fit_gaps, self.running, p).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if !this.running {
+                                    this.fit_gaps = !this.fit_gaps;
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                        p,
+                    )),
+            )
+            // 4. Speaker Detection
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(inspector_section_label("SPEAKERS", p))
+                    .child(inspector_toggle_row(
+                        "Detect Speakers",
+                        "Separate voices during transcription",
+                        studio_toggle("tog-diarize", self.diarize, self.running, p).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if !this.running {
+                                    this.diarize = !this.diarize;
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                        p,
+                    ))
+                    .when(self.diarize, |d| {
+                        let mut seg = div()
+                            .w_full()
+                            .p(px(2.0))
+                            .rounded(px(7.0))
+                            .bg(p.bg_segmented)
+                            .border_1()
+                            .border_color(p.border)
+                            .grid()
+                            .grid_cols(4)
+                            .gap(px(2.0));
+                        for (val, lbl) in [("", "Auto"), ("2", "2"), ("3", "3"), ("4", "4")] {
+                            let active = self.num_speakers == val;
+                            let v_str = val.to_string();
+                            seg = seg.child(
+                                studio_segment_item(
+                                    SharedString::from(format!("diar-{lbl}")),
+                                    lbl,
+                                    active,
+                                    self.running,
+                                    p,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.running {
+                                        this.num_speakers = v_str.clone();
+                                        cx.notify();
+                                    }
+                                })),
+                            );
+                        }
+                        d.child(seg)
+                    }),
+            )
+    }
+
+    fn render_subtitles_tools_tab(
+        &self,
+        p: &StudioPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            // 1. Export file format
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .border_b_1()
+                    .border_color(p.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(inspector_section_label("SUBTITLE FILE", p))
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(2.0))
+                            .rounded(px(7.0))
+                            .bg(p.bg_segmented)
+                            .border_1()
+                            .border_color(p.border)
+                            .grid()
+                            .grid_cols(3)
+                            .gap(px(2.0))
+                            .child(
+                                studio_segment_item(
+                                    "sub-fmt-none",
+                                    "Off",
+                                    self.subtitle_format == "none",
+                                    self.running,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if !this.running {
+                                        this.subtitle_format = "none".into();
+                                        cx.notify();
+                                    }
+                                })),
+                            )
+                            .child(
+                                studio_segment_item(
+                                    "sub-fmt-srt",
+                                    ".SRT",
+                                    self.subtitle_format == "srt",
+                                    self.running,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if !this.running {
+                                        this.subtitle_format = "srt".into();
+                                        cx.notify();
+                                    }
+                                })),
+                            )
+                            .child(
+                                studio_segment_item(
+                                    "sub-fmt-vtt",
+                                    ".VTT",
+                                    self.subtitle_format == "vtt",
+                                    self.running,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if !this.running {
+                                        this.subtitle_format = "vtt".into();
+                                        cx.notify();
+                                    }
+                                })),
+                            ),
+                    )
+                    .child(inspector_toggle_row(
+                        "Dual Language",
+                        "Include source text alongside Khmer",
+                        studio_toggle("sub-dual-btn", self.dual_subtitles, self.running, p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.running {
+                                    this.dual_subtitles = !this.dual_subtitles;
+                                    cx.notify();
+                                }
+                            })),
+                        p,
+                    )),
+            )
+            // 2. Burn-in Styling
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(inspector_section_label("BURN-IN OVERLAY", p))
+                    .child(inspector_toggle_row(
+                        "Burn into Video",
+                        "Hardcode styled Khmer captions on export",
+                        studio_toggle("tog-burn", self.burn_subtitles, self.running, p).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if !this.running {
+                                    this.burn_subtitles = !this.burn_subtitles;
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                        p,
+                    ))
+                    .when(self.burn_subtitles, |d| {
+                        let presets = [
+                            ("Cinema", 20u32, 28u32, SubtitlePosition::Bottom, false, SubtitleStyle::Classic),
+                            ("Mask", 20, 28, SubtitlePosition::Bottom, true, SubtitleStyle::Classic),
+                            ("Top", 20, 16, SubtitlePosition::Top, true, SubtitleStyle::Classic),
+                            ("CapCut", 24, 36, SubtitlePosition::Bottom, false, SubtitleStyle::Capcut),
+                            ("Karaoke", 24, 36, SubtitlePosition::Bottom, true, SubtitleStyle::Karaoke),
+                        ];
+                        let mut prow = div().flex().flex_wrap().gap(px(4.0));
+                        for (lbl, sz, mg, pos, bx, st) in presets {
+                            let active = self.subtitle_style == st
+                                && (st != SubtitleStyle::Classic
+                                    || (self.subtitle_font_size == sz
+                                        && self.subtitle_margin_v == mg
+                                        && self.subtitle_position == pos
+                                        && self.subtitle_box == bx));
+                            prow = prow.child(
+                                studio_btn(
+                                    SharedString::from(format!("sub-pre-{lbl}")),
+                                    lbl,
+                                    if active {
+                                        PillVariant::PrimaryGhost
+                                    } else {
+                                        PillVariant::Default
+                                    },
+                                    self.running,
+                                    p,
+                                )
+                                .h(px(23.0))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.running {
+                                        this.subtitle_font_size = sz;
+                                        this.subtitle_margin_v = mg;
+                                        this.subtitle_position = pos;
+                                        this.subtitle_box = bx;
+                                        this.subtitle_style = st;
+                                        cx.notify();
+                                    }
+                                })),
+                            );
+                        }
+                        d.child(prow)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(p.text_muted)
+                                                    .child("Size"),
+                                            )
+                                            .child(
+                                                studio_select(
+                                                    "sub-sz-btn",
+                                                    format!("{} px", self.subtitle_font_size),
+                                                    self.active_menu == Some(ActiveMenu::SubFontSize),
+                                                    self.running,
+                                                    p,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_menu(ActiveMenu::SubFontSize, cx);
+                                                })),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(p.text_muted)
+                                                    .child("Margin"),
+                                            )
+                                            .child(
+                                                studio_select(
+                                                    "sub-mg-btn",
+                                                    format!("{} px", self.subtitle_margin_v),
+                                                    self.active_menu == Some(ActiveMenu::SubMargin),
+                                                    self.running,
+                                                    p,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_menu(ActiveMenu::SubMargin, cx);
+                                                })),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .p(px(2.0))
+                                    .rounded(px(7.0))
+                                    .bg(p.bg_segmented)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .grid()
+                                    .grid_cols(2)
+                                    .gap(px(2.0))
+                                    .child(
+                                        studio_segment_item(
+                                            "sub-pos-bottom",
+                                            "Bottom",
+                                            self.subtitle_position == SubtitlePosition::Bottom,
                                             self.running,
                                             p,
                                         )
-                                        .flex_1()
-                                        .h(px(21.0))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.num_speakers = v_str.clone();
-                                            cx.notify();
-                                        })),
-                                    );
-                                }
-                                d.child(row)
-                            }),
-                    )
-                    // 4. Cut Parts card
-                    .child(
-                        studio_card(p)
-                            .when(!self.cut_ranges.is_empty() || self.pending_cut_start.is_some(), |d| {
-                                d.border_color(p.error_border)
-                            })
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(div().text_size(px(11.0)).font_weight(FontWeight::MEDIUM).child("✂ Cut Parts"))
-                                    .when(!self.cut_ranges.is_empty(), |d| {
-                                        d.child(studio_tag(
-                                            format!("-{total_cut_sec:.1}s"),
-                                            p.error,
-                                            p.error_bg,
-                                            p.error_border,
-                                        ))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .grid()
-                                    .grid_cols(2)
-                                    .gap(px(4.0))
-                                    .child(
-                                        studio_btn(
-                                            "cut-in",
-                                            match self.pending_cut_start {
-                                                Some(s) => format!("In {}", format_timecode(s)),
-                                                None => "Cut In".to_string(),
-                                            },
-                                            if self.pending_cut_start.is_some() {
-                                                PillVariant::PrimaryGhost
-                                            } else {
-                                                PillVariant::Default
-                                            },
-                                            self.running || self.cutting_video || !has_video,
-                                            p,
-                                        )
-                                        .h(px(22.0))
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.mark_cut_start(cx);
-                                        })),
-                                    )
-                                    .child(
-                                        studio_btn(
-                                            "cut-out",
-                                            "Cut Out",
-                                            PillVariant::Default,
-                                            self.running
-                                                || self.cutting_video
-                                                || !has_video
-                                                || self.pending_cut_start.is_none(),
-                                            p,
-                                        )
-                                        .h(px(22.0))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.mark_cut_end(cx);
-                                        })),
-                                    )
-                                    .child(
-                                        studio_btn(
-                                            "cut-intro",
-                                            "Cut Intro",
-                                            PillVariant::Default,
-                                            self.running || self.cutting_video || !has_video || self.current_time < 0.2,
-                                            p,
-                                        )
-                                        .h(px(22.0))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.cut_intro(cx);
-                                        })),
-                                    )
-                                    .child(
-                                        studio_btn(
-                                            "cut-outro",
-                                            "Cut Outro",
-                                            PillVariant::Default,
-                                            self.running
-                                                || self.cutting_video
-                                                || !has_video
-                                                || self.video_duration.max(self.waveform_duration) - self.current_time < 0.2,
-                                            p,
-                                        )
-                                        .h(px(22.0))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.cut_outro(cx);
-                                        })),
-                                    ),
-                            )
-                            .when(!self.cut_ranges.is_empty(), |d| {
-                                let mut chips = div().flex().flex_wrap().gap(px(4.0));
-                                for (i, r) in self.cut_ranges.iter().enumerate() {
-                                    chips = chips.child(
-                                        studio_btn(
-                                            SharedString::from(format!("rm-cut-{i}")),
-                                            format!("{}–{} ✕", format_timecode(r.start), format_timecode(r.end)),
-                                            PillVariant::DangerGhost,
-                                            self.running || self.cutting_video,
-                                            p,
-                                        )
-                                        .h(px(20.0))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if i < this.cut_ranges.len() {
-                                                this.cut_ranges.remove(i);
+                                            if !this.running {
+                                                this.subtitle_position = SubtitlePosition::Bottom;
                                                 cx.notify();
                                             }
                                         })),
-                                    );
-                                }
-                                d.child(chips).child(
-                                    div()
-                                        .flex()
-                                        .gap(px(4.0))
-                                        .child(
-                                            studio_btn(
-                                                "apply-cuts",
-                                                if self.cutting_video {
-                                                    "Cutting…".to_string()
-                                                } else {
-                                                    format!("Apply Cuts ({})", self.cut_ranges.len())
-                                                },
-                                                PillVariant::Danger,
-                                                self.running || self.cutting_video || !has_video,
-                                                p,
-                                            )
-                                            .flex_1()
-                                            .h(px(23.0))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.apply_cuts(cx);
-                                            })),
-                                        )
-                                        .child(
-                                            studio_btn(
-                                                "clear-cuts",
-                                                "Clear",
-                                                PillVariant::Default,
-                                                self.running || self.cutting_video,
-                                                p,
-                                            )
-                                            .h(px(23.0))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.cut_ranges.clear();
-                                                this.pending_cut_start = None;
-                                                cx.notify();
-                                            })),
-                                        ),
-                                )
-                            }),
-                    )
-                    // 5. Subtitles card
-                    .child(
-                        studio_card(p)
-                            .when(self.subtitle_format != "none" || self.burn_subtitles, |d| {
-                                d.border_color(p.primary_border)
-                            })
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(div().text_size(px(11.0)).font_weight(FontWeight::MEDIUM).child("Subtitles & Burn-in"))
-                                    .child(
-                                        studio_toggle("tog-burn", self.burn_subtitles, self.running, p).on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                if !this.running {
-                                                    this.burn_subtitles = !this.burn_subtitles;
-                                                    cx.notify();
-                                                }
-                                            }),
-                                        ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(
-                                        studio_btn(
-                                            "sub-fmt-btn",
-                                            format!(
-                                                "Export: {} ▾",
-                                                match self.subtitle_format.as_str() {
-                                                    "srt" => ".SRT",
-                                                    "vtt" => ".VTT",
-                                                    _ => "None",
-                                                }
-                                            ),
-                                            PillVariant::Default,
-                                            self.running,
-                                            p,
-                                        )
-                                        .flex_1()
-                                        .h(px(22.0))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.toggle_menu(ActiveMenu::SubFormat, cx);
-                                        })),
                                     )
                                     .child(
-                                        studio_btn(
-                                            "sub-dual-btn",
-                                            if self.dual_subtitles { "Dual ✓" } else { "Dual" },
-                                            if self.dual_subtitles {
-                                                PillVariant::PrimaryGhost
-                                            } else {
-                                                PillVariant::Default
-                                            },
+                                        studio_segment_item(
+                                            "sub-pos-top",
+                                            "Top",
+                                            self.subtitle_position == SubtitlePosition::Top,
                                             self.running,
                                             p,
                                         )
-                                        .h(px(22.0))
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.dual_subtitles = !this.dual_subtitles;
-                                            cx.notify();
+                                            if !this.running {
+                                                this.subtitle_position = SubtitlePosition::Top;
+                                                cx.notify();
+                                            }
                                         })),
                                     ),
                             )
-                            .when(self.burn_subtitles, |d| {
-                                let presets = [
-                                    ("Cinema", 20u32, 28u32, SubtitlePosition::Bottom, false, SubtitleStyle::Classic),
-                                    ("Mask", 20, 28, SubtitlePosition::Bottom, true, SubtitleStyle::Classic),
-                                    ("Top", 20, 16, SubtitlePosition::Top, true, SubtitleStyle::Classic),
-                                    ("CapCut", 24, 36, SubtitlePosition::Bottom, false, SubtitleStyle::Capcut),
-                                    ("Karaoke", 24, 36, SubtitlePosition::Bottom, true, SubtitleStyle::Karaoke),
-                                ];
-                                let mut prow = div().flex().flex_wrap().gap(px(4.0));
-                                for (lbl, sz, mg, pos, bx, st) in presets {
-                                    let active = self.subtitle_style == st
-                                        && (st != SubtitleStyle::Classic
-                                            || (self.subtitle_font_size == sz
-                                                && self.subtitle_margin_v == mg
-                                                && self.subtitle_position == pos
-                                                && self.subtitle_box == bx));
-                                    prow = prow.child(
-                                        studio_btn(
-                                            SharedString::from(format!("sub-pre-{lbl}")),
-                                            lbl,
-                                            if active { PillVariant::PrimaryGhost } else { PillVariant::Default },
-                                            self.running,
-                                            p,
-                                        )
-                                        .h(px(21.0))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.subtitle_font_size = sz;
-                                            this.subtitle_margin_v = mg;
-                                            this.subtitle_position = pos;
-                                            this.subtitle_box = bx;
-                                            this.subtitle_style = st;
+                            .child(inspector_toggle_row(
+                                "Opaque Backdrop",
+                                "Dark box behind caption text",
+                                studio_toggle("sub-box-btn", self.subtitle_box, self.running, p)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.running {
+                                            this.subtitle_box = !this.subtitle_box;
                                             cx.notify();
-                                        })),
-                                    );
-                                }
-                                d.child(prow).child(
-                                    div()
-                                        .grid()
-                                        .grid_cols(2)
-                                        .gap(px(4.0))
-                                        .child(
-                                            studio_btn(
-                                                "sub-sz-btn",
-                                                format!("{}px ▾", self.subtitle_font_size),
-                                                PillVariant::Default,
-                                                self.running,
-                                                p,
-                                            )
-                                            .h(px(21.0))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_menu(ActiveMenu::SubFontSize, cx);
-                                            })),
-                                        )
-                                        .child(
-                                            studio_btn(
-                                                "sub-mg-btn",
-                                                format!("Margin {} ▾", self.subtitle_margin_v),
-                                                PillVariant::Default,
-                                                self.running,
-                                                p,
-                                            )
-                                            .h(px(21.0))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_menu(ActiveMenu::SubMargin, cx);
-                                            })),
-                                        )
-                                        .child(
-                                            studio_btn(
-                                                "sub-pos-btn",
-                                                if self.subtitle_position == SubtitlePosition::Top {
-                                                    "Pos: Top"
-                                                } else {
-                                                    "Pos: Bottom"
-                                                },
-                                                PillVariant::Default,
-                                                self.running,
-                                                p,
-                                            )
-                                            .h(px(21.0))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.subtitle_position = match this.subtitle_position {
-                                                    SubtitlePosition::Bottom => SubtitlePosition::Top,
-                                                    SubtitlePosition::Top => SubtitlePosition::Bottom,
-                                                };
-                                                cx.notify();
-                                            })),
-                                        )
-                                        .child(
-                                            studio_btn(
-                                                "sub-box-btn",
-                                                if self.subtitle_box { "Box ✓" } else { "Mask Box" },
-                                                if self.subtitle_box {
-                                                    PillVariant::PrimaryGhost
-                                                } else {
-                                                    PillVariant::Default
-                                                },
-                                                self.running,
-                                                p,
-                                            )
-                                            .h(px(21.0))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.subtitle_box = !this.subtitle_box;
-                                                cx.notify();
-                                            })),
-                                        ),
-                                )
+                                        }
+                                    })),
+                                p,
+                            ))
+                    }),
+            )
+    }
+
+    fn render_video_tools_tab(
+        &self,
+        p: &StudioPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let has_video = !self.video_path.trim().is_empty();
+        let total_cut_sec: f64 = self
+            .cut_ranges
+            .iter()
+            .map(|r| (r.end - r.start).max(0.0))
+            .sum();
+
+        div()
+            .flex()
+            .flex_col()
+            // 1. Trim & Cut
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .border_b_1()
+                    .border_color(p.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(inspector_section_label("TRIM & CUT", p))
+                            .when(!self.cut_ranges.is_empty(), |d| {
+                                d.child(studio_tag(
+                                    format!("-{total_cut_sec:.1}s"),
+                                    p.error,
+                                    p.error_bg,
+                                    p.error_border,
+                                ))
                             }),
                     )
-                    // 6. Cover Sub / Logo Blur Mask card
                     .child(
-                        studio_card(p)
-                            .when(self.blur_region.enabled, |d| d.border_color(p.primary_border))
-                            .flex()
-                            .flex_col()
+                        div()
+                            .grid()
+                            .grid_cols(2)
                             .gap(px(5.0))
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(div().text_size(px(11.0)).font_weight(FontWeight::MEDIUM).child("Cover Sub / Logo"))
-                                    .child(
-                                        studio_toggle("tog-blur", self.blur_region.enabled, self.running, p).on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                if !this.running {
-                                                    this.blur_region.enabled = !this.blur_region.enabled;
-                                                    cx.notify();
-                                                }
-                                            }),
-                                        ),
-                                    ),
-                            )
-                            .when(self.blur_region.enabled, |d| {
-                                let mut presets_row = div().flex().gap(px(4.0));
-                                for pre in BLUR_REGION_PRESETS {
-                                    let (x, y, w, h) = (pre.x, pre.y, pre.w, pre.h);
-                                    presets_row = presets_row.child(
-                                        studio_btn(
-                                            SharedString::from(format!("blur-pre-{}", pre.key)),
-                                            pre.label,
-                                            PillVariant::Default,
-                                            self.running,
-                                            p,
-                                        )
-                                        .flex_1()
-                                        .h(px(20.0))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.blur_region.x = x;
-                                            this.blur_region.y = y;
-                                            this.blur_region.w = w;
-                                            this.blur_region.h = h;
-                                            cx.notify();
-                                        })),
-                                    );
-                                }
-                                d.child(presets_row).child(
-                                    div()
-                                        .flex()
-                                        .gap(px(4.0))
-                                        .child(
-                                            studio_btn(
-                                                "blur-mode-blur",
-                                                "Blur",
-                                                if self.blur_region.mode == BlurMode::Blur {
-                                                    PillVariant::PrimaryGhost
-                                                } else {
-                                                    PillVariant::Default
-                                                },
-                                                self.running,
-                                                p,
-                                            )
-                                            .flex_1()
-                                            .h(px(20.0))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.blur_region.mode = BlurMode::Blur;
-                                                cx.notify();
-                                            })),
-                                        )
-                                        .child(
-                                            studio_btn(
-                                                "blur-mode-solid",
-                                                "Solid Bar",
-                                                if self.blur_region.mode == BlurMode::Solid {
-                                                    PillVariant::PrimaryGhost
-                                                } else {
-                                                    PillVariant::Default
-                                                },
-                                                self.running,
-                                                p,
-                                            )
-                                            .flex_1()
-                                            .h(px(20.0))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.blur_region.mode = BlurMode::Solid;
-                                                cx.notify();
-                                            })),
-                                        ),
+                                studio_btn(
+                                    "cut-in",
+                                    match self.pending_cut_start {
+                                        Some(s) => format!("In {}", format_timecode(s)),
+                                        None => "Mark In".to_string(),
+                                    },
+                                    if self.pending_cut_start.is_some() {
+                                        PillVariant::PrimaryGhost
+                                    } else {
+                                        PillVariant::Default
+                                    },
+                                    self.running || self.cutting_video || !has_video,
+                                    p,
                                 )
-                            }),
-                    ),
+                                .h(px(25.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.mark_cut_start(cx);
+                                })),
+                            )
+                            .child(
+                                studio_btn(
+                                    "cut-out",
+                                    "Mark Out",
+                                    PillVariant::Default,
+                                    self.running
+                                        || self.cutting_video
+                                        || !has_video
+                                        || self.pending_cut_start.is_none(),
+                                    p,
+                                )
+                                .h(px(25.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.mark_cut_end(cx);
+                                })),
+                            )
+                            .child(
+                                studio_btn(
+                                    "cut-intro",
+                                    "Cut Intro",
+                                    PillVariant::Default,
+                                    self.running
+                                        || self.cutting_video
+                                        || !has_video
+                                        || self.current_time < 0.2,
+                                    p,
+                                )
+                                .h(px(25.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cut_intro(cx);
+                                })),
+                            )
+                            .child(
+                                studio_btn(
+                                    "cut-outro",
+                                    "Cut Outro",
+                                    PillVariant::Default,
+                                    self.running
+                                        || self.cutting_video
+                                        || !has_video
+                                        || self.video_duration.max(self.waveform_duration)
+                                            - self.current_time
+                                            < 0.2,
+                                    p,
+                                )
+                                .h(px(25.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cut_outro(cx);
+                                })),
+                            ),
+                    )
+                    .when(!self.cut_ranges.is_empty(), |d| {
+                        let mut chips = div().flex().flex_wrap().gap(px(4.0));
+                        for (i, r) in self.cut_ranges.iter().enumerate() {
+                            chips = chips.child(
+                                studio_btn(
+                                    SharedString::from(format!("rm-cut-{i}")),
+                                    format!(
+                                        "{}–{} ✕",
+                                        format_timecode(r.start),
+                                        format_timecode(r.end)
+                                    ),
+                                    PillVariant::DangerGhost,
+                                    self.running || self.cutting_video,
+                                    p,
+                                )
+                                .h(px(21.0))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if i < this.cut_ranges.len() {
+                                        this.cut_ranges.remove(i);
+                                        cx.notify();
+                                    }
+                                })),
+                            );
+                        }
+                        d.child(chips).child(
+                            div()
+                                .flex()
+                                .gap(px(5.0))
+                                .child(
+                                    studio_btn(
+                                        "apply-cuts",
+                                        if self.cutting_video {
+                                            "Cutting…".to_string()
+                                        } else {
+                                            format!("Apply Cuts ({})", self.cut_ranges.len())
+                                        },
+                                        PillVariant::Danger,
+                                        self.running || self.cutting_video || !has_video,
+                                        p,
+                                    )
+                                    .flex_1()
+                                    .h(px(25.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.apply_cuts(cx);
+                                    })),
+                                )
+                                .child(
+                                    studio_btn(
+                                        "clear-cuts",
+                                        "Clear",
+                                        PillVariant::Subtle,
+                                        self.running || self.cutting_video,
+                                        p,
+                                    )
+                                    .h(px(25.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cut_ranges.clear();
+                                        this.pending_cut_start = None;
+                                        cx.notify();
+                                    })),
+                                ),
+                        )
+                    }),
+            )
+            // 2. Blur / Cover Mask
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(inspector_section_label("COVER MASK", p))
+                    .child(inspector_toggle_row(
+                        "Hide Subtitles / Logo",
+                        "Mask baked-in captions or watermark",
+                        studio_toggle("tog-blur", self.blur_region.enabled, self.running, p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.running {
+                                    this.blur_region.enabled = !this.blur_region.enabled;
+                                    cx.notify();
+                                }
+                            })),
+                        p,
+                    ))
+                    .when(self.blur_region.enabled, |d| {
+                        let mut presets_row = div()
+                            .w_full()
+                            .p(px(2.0))
+                            .rounded(px(7.0))
+                            .bg(p.bg_segmented)
+                            .border_1()
+                            .border_color(p.border)
+                            .grid()
+                            .grid_cols(3)
+                            .gap(px(2.0));
+                        for pre in BLUR_REGION_PRESETS {
+                            let (x, y, w, h) = (pre.x, pre.y, pre.w, pre.h);
+                            let active = (self.blur_region.x - x).abs() < 0.02
+                                && (self.blur_region.y - y).abs() < 0.02
+                                && (self.blur_region.w - w).abs() < 0.02
+                                && (self.blur_region.h - h).abs() < 0.02;
+                            presets_row = presets_row.child(
+                                studio_segment_item(
+                                    SharedString::from(format!("blur-pre-{}", pre.key)),
+                                    pre.label,
+                                    active,
+                                    self.running,
+                                    p,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.running {
+                                        this.blur_region.x = x;
+                                        this.blur_region.y = y;
+                                        this.blur_region.w = w;
+                                        this.blur_region.h = h;
+                                        cx.notify();
+                                    }
+                                })),
+                            );
+                        }
+                        d.child(presets_row).child(
+                            div()
+                                .w_full()
+                                .p(px(2.0))
+                                .rounded(px(7.0))
+                                .bg(p.bg_segmented)
+                                .border_1()
+                                .border_color(p.border)
+                                .grid()
+                                .grid_cols(2)
+                                .gap(px(2.0))
+                                .child(
+                                    studio_segment_item(
+                                        "blur-mode-blur",
+                                        "Gaussian Blur",
+                                        self.blur_region.mode == BlurMode::Blur,
+                                        self.running,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.running {
+                                            this.blur_region.mode = BlurMode::Blur;
+                                            cx.notify();
+                                        }
+                                    })),
+                                )
+                                .child(
+                                    studio_segment_item(
+                                        "blur-mode-solid",
+                                        "Solid Bar",
+                                        self.blur_region.mode == BlurMode::Solid,
+                                        self.running,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.running {
+                                            this.blur_region.mode = BlurMode::Solid;
+                                            cx.notify();
+                                        }
+                                    })),
+                                ),
+                        )
+                    }),
             )
     }
 
@@ -1475,7 +1828,7 @@ impl StudioApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
+                            .gap(px(3.0))
                             .child(
                                 studio_icon_btn("tl-collapse", "▼", PillVariant::Subtle, false, p)
                                     .h(px(22.0))
@@ -1486,13 +1839,15 @@ impl StudioApp {
                             )
                             .child(
                                 div()
+                                    .px(px(4.0))
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_muted)
+                                    .text_color(p.text_main)
                                     .child(format_timecode(self.current_time)),
                             )
+                            .child(toolbar_sep(p))
                             .child(
-                                studio_icon_btn("tl-zoom-out", "−", PillVariant::Default, false, p)
+                                studio_icon_btn("tl-zoom-out", "−", PillVariant::Subtle, false, p)
                                     .h(px(22.0))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.px_per_sec = (this.px_per_sec * 0.8).clamp(20.0, 160.0);
@@ -1500,7 +1855,7 @@ impl StudioApp {
                                     })),
                             )
                             .child(
-                                studio_icon_btn("tl-zoom-in", "+", PillVariant::Default, false, p)
+                                studio_icon_btn("tl-zoom-in", "+", PillVariant::Subtle, false, p)
                                     .h(px(22.0))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.px_per_sec = (this.px_per_sec * 1.25).clamp(20.0, 160.0);
@@ -1508,118 +1863,140 @@ impl StudioApp {
                                     })),
                             )
                             .child(
-                                studio_btn("tl-zoom-fit", "Fit", PillVariant::Default, false, p)
+                                studio_btn("tl-zoom-fit", "Fit", PillVariant::Subtle, false, p)
                                     .h(px(22.0))
+                                    .px(px(7.0))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let dur = this.total_timeline_duration().max(1.0) as f32;
                                         this.px_per_sec = (720.0 / dur).clamp(20.0, 160.0);
                                         cx.notify();
                                     })),
                             )
-                            .child(
-                                studio_btn(
-                                    "tl-nudge-l",
-                                    "-0.1s",
-                                    PillVariant::Default,
-                                    self.running || self.active_index.is_none(),
-                                    p,
-                                )
-                                .h(px(22.0))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.nudge_active_segment(-0.1, cx);
-                                })),
-                            )
-                            .child(
-                                studio_btn(
-                                    "tl-nudge-r",
-                                    "+0.1s",
-                                    PillVariant::Default,
-                                    self.running || self.active_index.is_none(),
-                                    p,
-                                )
-                                .h(px(22.0))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.nudge_active_segment(0.1, cx);
-                                })),
-                            )
-                            .child(
-                                studio_btn(
-                                    "tl-split",
-                                    "✂ Split",
-                                    PillVariant::Default,
-                                    self.running || self.active_index.is_none(),
-                                    p,
-                                )
-                                .h(px(22.0))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if let Some(idx) = this.active_index {
-                                        this.split_segment(idx, window, cx);
-                                    }
-                                })),
-                            ),
+                            .when(self.active_index.is_some(), |d| {
+                                d.child(toolbar_sep(p))
+                                    .child(
+                                        studio_btn(
+                                            "tl-nudge-l",
+                                            "-0.1s",
+                                            PillVariant::Subtle,
+                                            self.running,
+                                            p,
+                                        )
+                                        .h(px(22.0))
+                                        .px(px(7.0))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.nudge_active_segment(-0.1, cx);
+                                        })),
+                                    )
+                                    .child(
+                                        studio_btn(
+                                            "tl-nudge-r",
+                                            "+0.1s",
+                                            PillVariant::Subtle,
+                                            self.running,
+                                            p,
+                                        )
+                                        .h(px(22.0))
+                                        .px(px(7.0))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.nudge_active_segment(0.1, cx);
+                                        })),
+                                    )
+                                    .child(
+                                        studio_btn(
+                                            "tl-split",
+                                            "Split",
+                                            PillVariant::Subtle,
+                                            self.running,
+                                            p,
+                                        )
+                                        .h(px(22.0))
+                                        .px(px(7.0))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            if let Some(idx) = this.active_index {
+                                                this.split_segment(idx, window, cx);
+                                            }
+                                        })),
+                                    )
+                            }),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .child(if self.preview_all_running {
-                                studio_btn("tl-stop-prev-all", "■ Stop Check", PillVariant::DangerGhost, false, p)
-                                    .h(px(22.0))
+                    .when(has_segments, |d| {
+                        let check_label = if self.preview_meta.is_empty() {
+                            "Check All".to_string()
+                        } else {
+                            format!("Check All ({}/{})", self.preview_meta.len(), self.segments.len())
+                        };
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(if self.preview_all_running {
+                                    studio_btn(
+                                        "tl-stop-prev-all",
+                                        "Stop Check",
+                                        PillVariant::DangerGhost,
+                                        false,
+                                        p,
+                                    )
+                                    .h(px(23.0))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.preview_all_stop.store(true, Ordering::Release);
                                         cx.notify();
                                     }))
-                            } else {
-                                studio_btn(
-                                    "tl-prev-all",
-                                    format!("Check All ({}/{})", self.preview_meta.len(), self.segments.len()),
-                                    PillVariant::Default,
-                                    self.running || !has_segments,
-                                    p,
+                                } else {
+                                    studio_btn(
+                                        "tl-prev-all",
+                                        check_label,
+                                        PillVariant::Subtle,
+                                        self.running,
+                                        p,
+                                    )
+                                    .h(px(23.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.preview_all_segments(cx);
+                                    }))
+                                })
+                                .child(
+                                    studio_btn(
+                                        "tl-prev-mix",
+                                        if self.mix_preview_loading {
+                                            "Mixing…"
+                                        } else if self.mix_preview_playing {
+                                            "Stop Mix"
+                                        } else {
+                                            "Mix Preview"
+                                        },
+                                        if self.mix_preview_playing {
+                                            PillVariant::PrimaryGhost
+                                        } else {
+                                            PillVariant::Default
+                                        },
+                                        self.running
+                                            || !has_video
+                                            || self.translated_json_path.is_empty(),
+                                        p,
+                                    )
+                                    .h(px(23.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.preview_dub_mix(cx);
+                                    })),
                                 )
-                                .h(px(22.0))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.preview_all_segments(cx);
-                                }))
-                            })
-                            .child(
-                                studio_btn(
-                                    "tl-prev-mix",
-                                    if self.mix_preview_loading {
-                                        "Mixing…"
-                                    } else if self.mix_preview_playing {
-                                        "■ Stop Mix"
-                                    } else {
-                                        "♫ Mix Preview"
-                                    },
-                                    if self.mix_preview_playing {
-                                        PillVariant::PrimaryGhost
-                                    } else {
-                                        PillVariant::Default
-                                    },
-                                    self.running || !has_video || !has_segments || self.translated_json_path.is_empty(),
-                                    p,
-                                )
-                                .h(px(22.0))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.preview_dub_mix(cx);
-                                })),
-                            )
-                            .child(
-                                studio_btn(
-                                    "tl-render-dub",
-                                    "Render Dub",
-                                    PillVariant::Primary,
-                                    self.running || !has_video || !has_segments,
-                                    p,
-                                )
-                                .h(px(22.0))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.run_pipeline("render", cx);
-                                })),
-                            ),
-                    ),
+                                .child(
+                                    studio_btn(
+                                        "tl-render-dub",
+                                        "Render Dub",
+                                        PillVariant::Primary,
+                                        self.running || !has_video,
+                                        p,
+                                    )
+                                    .h(px(23.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_pipeline("render", cx);
+                                    })),
+                                ),
+                        )
+                    }),
             )
             // Horizontally scrollable track container
             .child(
@@ -1631,4 +2008,85 @@ impl StudioApp {
                     .child(track_stack),
             )
     }
+}
+
+fn inspector_section_label(title: &'static str, p: &StudioPalette) -> Div {
+    div()
+        .text_size(px(10.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(p.text_dim)
+        .child(title)
+}
+
+fn inspector_tab_btn(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    active: bool,
+    has_indicator: bool,
+    p: &StudioPalette,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(23.0))
+        .px(px(6.0))
+        .rounded(px(5.0))
+        .cursor_pointer()
+        .bg(if active {
+            p.bg_panel
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .when(active, |d| d.border_1().border_color(p.border))
+        .text_size(px(11.0))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(if active { p.text_main } else { p.text_muted })
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .child(label)
+        .when(has_indicator, |d| {
+            d.child(div().size(px(5.0)).rounded(px(999.0)).bg(p.primary))
+        })
+}
+
+fn inspector_toggle_row(
+    title: &'static str,
+    subtitle: &'static str,
+    toggle: Stateful<Div>,
+    p: &StudioPalette,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_main)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(p.text_dim)
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(subtitle),
+                ),
+        )
+        .child(toggle)
 }

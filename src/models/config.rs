@@ -40,6 +40,7 @@ impl AsrBackend {
         }
     }
 
+    #[allow(dead_code)]
     pub fn label(&self) -> &'static str {
         match self {
             Self::Local => "Local Whisper (Offline)",
@@ -140,7 +141,7 @@ pub const ASR_LOCAL_MODELS: &[AsrLocalModelInfo] = &[
     },
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LlmProvider {
     Gemini,
@@ -163,6 +164,7 @@ impl LlmProvider {
         }
     }
 
+    #[allow(dead_code)]
     pub fn label(&self) -> &'static str {
         match self {
             Self::Gemini => "Google Gemini",
@@ -219,6 +221,7 @@ impl LlmTone {
         }
     }
 
+    #[allow(dead_code)]
     pub fn label(&self) -> &'static str {
         match self {
             Self::Conversational => "Conversational (Natural Khmer)",
@@ -233,6 +236,41 @@ impl LlmTone {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LlmProviderEntry {
+    pub provider: LlmProvider,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl LlmProviderEntry {
+    pub fn default_for(provider: LlmProvider) -> Self {
+        Self {
+            provider,
+            base_url: provider.default_base_url().into(),
+            model: provider.default_model().into(),
+            api_key: String::new(),
+            enabled: matches!(provider, LlmProvider::Gemini),
+        }
+    }
+
+    pub fn is_configured(&self) -> bool {
+        if !self.provider.needs_key() {
+            !self.model.trim().is_empty() && !self.base_url.trim().is_empty()
+        } else if self.provider == LlmProvider::Openai
+            && !self.base_url.trim().starts_with("https://api.openai.com")
+        {
+            !self.model.trim().is_empty() && !self.base_url.trim().is_empty()
+        } else {
+            !self.api_key.trim().is_empty()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LlmConfig {
     pub provider: LlmProvider,
     pub base_url: String,
@@ -243,6 +281,10 @@ pub struct LlmConfig {
     pub batch_size: u32,
     #[serde(default = "default_llm_min_interval_sec")]
     pub min_request_interval_sec: f64,
+    #[serde(default = "default_true")]
+    pub failover_enabled: bool,
+    #[serde(default)]
+    pub providers: Vec<LlmProviderEntry>,
 }
 
 fn default_llm_batch_size() -> u32 {
@@ -254,8 +296,115 @@ fn default_llm_min_interval_sec() -> f64 {
 }
 
 impl LlmConfig {
-    /// Serialize in snake_case for the Python pipeline (`KHMER_DUB_LLM_CONFIG`).
+    /// Ensure all 3 distinct providers exist in `providers` and sync legacy top-level fields.
+    pub fn ensure_providers(&mut self) {
+        if self.providers.is_empty() {
+            for prov in LlmProvider::ALL {
+                let mut entry = LlmProviderEntry::default_for(prov);
+                if prov == self.provider {
+                    entry.base_url = self.base_url.clone();
+                    entry.model = self.model.clone();
+                    entry.api_key = self.api_key.clone();
+                    entry.enabled = true;
+                }
+                self.providers.push(entry);
+            }
+        } else {
+            for prov in LlmProvider::ALL {
+                if !self.providers.iter().any(|e| e.provider == prov) {
+                    self.providers.push(LlmProviderEntry::default_for(prov));
+                }
+            }
+        }
+    }
+
+    pub fn provider_entry(&self, prov: LlmProvider) -> LlmProviderEntry {
+        if let Some(found) = self.providers.iter().find(|e| e.provider == prov) {
+            return found.clone();
+        }
+        let mut entry = LlmProviderEntry::default_for(prov);
+        if prov == self.provider {
+            entry.base_url = self.base_url.clone();
+            entry.model = self.model.clone();
+            entry.api_key = self.api_key.clone();
+            entry.enabled = true;
+        }
+        entry
+    }
+
+    pub fn select_provider(&mut self, prov: LlmProvider) {
+        self.ensure_providers();
+        self.sync_active_to_entry();
+        let next = self.provider_entry(prov);
+        self.provider = prov;
+        self.base_url = next.base_url;
+        self.model = next.model;
+        self.api_key = next.api_key;
+        self.min_request_interval_sec = match prov {
+            LlmProvider::Gemini => 4.5,
+            LlmProvider::Openai | LlmProvider::Ollama => 0.0,
+        };
+    }
+
+    pub fn sync_active_to_entry(&mut self) {
+        self.ensure_providers();
+        if let Some(entry) = self.providers.iter_mut().find(|e| e.provider == self.provider) {
+            entry.base_url = self.base_url.clone();
+            entry.model = self.model.clone();
+            entry.api_key = self.api_key.clone();
+        }
+    }
+
+    pub fn set_provider_enabled(&mut self, prov: LlmProvider, enabled: bool) {
+        self.ensure_providers();
+        if let Some(entry) = self.providers.iter_mut().find(|e| e.provider == prov) {
+            entry.enabled = enabled;
+        }
+    }
+
+    pub fn move_provider(&mut self, prov: LlmProvider, delta: isize) {
+        self.ensure_providers();
+        if let Some(idx) = self.providers.iter().position(|e| e.provider == prov) {
+            let target = (idx as isize + delta)
+                .clamp(0, (self.providers.len().saturating_sub(1)) as isize)
+                as usize;
+            if target != idx {
+                self.providers.swap(idx, target);
+            }
+        }
+    }
+
+    /// Serialize one specific provider in snake_case for live connection verification.
+    pub fn provider_to_python_json(&self, prov: LlmProvider) -> serde_json::Value {
+        let entry = self.provider_entry(prov);
+        serde_json::json!({
+            "provider": entry.provider.as_str(),
+            "base_url": entry.base_url,
+            "model": entry.model,
+            "api_key": entry.api_key,
+            "tone": self.tone.as_str(),
+            "batch_size": self.batch_size.clamp(1, 60),
+            "min_request_interval_sec": 0.0,
+        })
+    }
+
+    /// Serialize in snake_case for the Python pipeline (`KHMER_DUB_LLM_CONFIG`),
+    /// including ordered enabled fallback providers when Auto-Failover is active.
     pub fn to_python_json(&self) -> serde_json::Value {
+        let mut fallbacks: Vec<serde_json::Value> = Vec::new();
+        if self.failover_enabled {
+            for entry in &self.providers {
+                if entry.provider == self.provider || !entry.enabled || !entry.is_configured() {
+                    continue;
+                }
+                fallbacks.push(serde_json::json!({
+                    "provider": entry.provider.as_str(),
+                    "base_url": entry.base_url,
+                    "model": entry.model,
+                    "api_key": entry.api_key,
+                }));
+            }
+        }
         serde_json::json!({
             "provider": self.provider.as_str(),
             "base_url": self.base_url,
@@ -264,13 +413,14 @@ impl LlmConfig {
             "tone": self.tone.as_str(),
             "batch_size": self.batch_size.clamp(1, 60),
             "min_request_interval_sec": self.min_request_interval_sec.clamp(0.0, 30.0),
+            "fallbacks": fallbacks,
         })
     }
 }
 
 impl Default for LlmConfig {
     fn default() -> Self {
-        Self {
+        let mut cfg = Self {
             provider: LlmProvider::Gemini,
             base_url: LlmProvider::Gemini.default_base_url().into(),
             model: LlmProvider::Gemini.default_model().into(),
@@ -278,7 +428,11 @@ impl Default for LlmConfig {
             tone: LlmTone::Conversational,
             batch_size: default_llm_batch_size(),
             min_request_interval_sec: default_llm_min_interval_sec(),
-        }
+            failover_enabled: true,
+            providers: Vec::new(),
+        };
+        cfg.ensure_providers();
+        cfg
     }
 }
 
@@ -634,5 +788,24 @@ mod tests {
         assert_eq!(py["base_url"], "https://example.test");
         assert_eq!(py["batch_size"], 35);
         assert_eq!(py["min_request_interval_sec"], 4.5);
+    }
+
+    #[test]
+    fn llm_config_exports_enabled_fallback_providers_in_order() {
+        let mut cfg = LlmConfig::default();
+        cfg.api_key = "gem-key".into();
+        cfg.sync_active_to_entry();
+        cfg.select_provider(LlmProvider::Openai);
+        cfg.api_key = "or-key".into();
+        cfg.sync_active_to_entry();
+        cfg.set_provider_enabled(LlmProvider::Openai, true);
+        cfg.set_provider_enabled(LlmProvider::Ollama, true);
+        cfg.select_provider(LlmProvider::Gemini);
+
+        let py = cfg.to_python_json();
+        let fallbacks = py["fallbacks"].as_array().expect("fallbacks array");
+        assert_eq!(fallbacks.len(), 2);
+        assert_eq!(fallbacks[0]["provider"], "openai");
+        assert_eq!(fallbacks[1]["provider"], "ollama");
     }
 }

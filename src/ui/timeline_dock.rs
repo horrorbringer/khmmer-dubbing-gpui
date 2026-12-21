@@ -6,10 +6,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::models::*;
-use crate::theme::{color_with_alpha, StudioPalette, MONO_FONT_FAMILY};
+use crate::theme::{color_with_alpha, StudioPalette, StudioTokens, MONO_FONT_FAMILY};
 use crate::ui::widgets::{
-    studio_btn, studio_btn_icon, studio_icon_btn_svg, studio_segment_item, studio_select,
-    studio_tag, studio_toggle, toolbar_sep, with_tooltip, PillVariant,
+    panel_tab_btn, studio_btn, studio_btn_icon, studio_icon_btn_svg, studio_segment_item,
+    studio_select, studio_tag, studio_toggle, toolbar_sep, with_tooltip, PillVariant,
 };
 use crate::ui::{ActiveMenu, StudioApp, TimelineDragKind, ToolsTab};
 
@@ -208,10 +208,10 @@ impl StudioApp {
             return div()
                 .size_full()
                 .px(px(12.0))
-                .bg(p.bg_panel)
+                .bg(p.bg_elevated)
                 .border_1()
                 .border_color(p.border)
-                .rounded(px(10.0))
+                .rounded(px(StudioTokens::RADIUS_LG))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -284,28 +284,71 @@ impl StudioApp {
             .bg(p.bg_panel)
             .border_1()
             .border_color(p.border)
-            .rounded(px(10.0))
+            .rounded(px(StudioTokens::RADIUS_LG))
             .overflow_hidden()
             .flex()
             .flex_col()
-            // Clean Header
+            // Adobe-style Panel Header (Tabs right in the 34px titlebar + Save/Reset!)
             .child(
                 div()
-                    .h(px(36.0))
-                    .px(px(12.0))
+                    .h(px(StudioTokens::BAR_H))
+                    .px(px(8.0))
                     .flex_shrink_0()
+                    .bg(p.bg_elevated)
                     .border_b_1()
                     .border_color(p.border)
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(6.0))
+                    .gap(px(4.0))
                     .child(
                         div()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_dim)
-                            .child("STUDIO MIX"),
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(1.0))
+                            .child(
+                                panel_tab_btn(
+                                    "tab-tools-audio",
+                                    "Audio",
+                                    self.tools_tab == ToolsTab::Audio,
+                                    false,
+                                    false,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.tools_tab = ToolsTab::Audio;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                panel_tab_btn(
+                                    "tab-tools-subs",
+                                    "Subtitles",
+                                    self.tools_tab == ToolsTab::Subtitles,
+                                    false,
+                                    subs_active,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.tools_tab = ToolsTab::Subtitles;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                panel_tab_btn(
+                                    "tab-tools-video",
+                                    "Video",
+                                    self.tools_tab == ToolsTab::Video,
+                                    false,
+                                    video_active,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.tools_tab = ToolsTab::Video;
+                                    cx.notify();
+                                })),
+                            ),
                     )
                     .child(
                         div()
@@ -313,84 +356,45 @@ impl StudioApp {
                             .items_center()
                             .gap(px(2.0))
                             .child(with_tooltip(
-                                studio_btn("tools-save-def", "Save", PillVariant::Subtle, self.running, p)
-                                    .h(px(22.0))
-                                    .px(px(7.0))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.save_studio_defaults(cx);
-                                        StudioApp::push_toast_success(
-                                            window,
-                                            "Saved current mix & subtitle settings as defaults",
-                                            cx,
-                                        );
-                                    })),
+                                studio_icon_btn_svg(
+                                    "tools-save-def",
+                                    IconName::SaveCheck,
+                                    PillVariant::Subtle,
+                                    self.running,
+                                    p,
+                                )
+                                .h(px(22.0))
+                                .min_w(px(22.0))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.save_studio_defaults(cx);
+                                    StudioApp::push_toast_success(
+                                        window,
+                                        "Saved current mix & subtitle settings as defaults",
+                                        cx,
+                                    );
+                                })),
                                 "Save current mix & subtitle settings as defaults",
                             ))
                             .child(with_tooltip(
-                                studio_btn("tools-reset-def", "Reset", PillVariant::Subtle, self.running, p)
-                                    .h(px(22.0))
-                                    .px(px(7.0))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.reset_studio_defaults(cx);
-                                        StudioApp::push_toast_info(
-                                            window,
-                                            "Reset studio settings to factory defaults",
-                                            cx,
-                                        );
-                                    })),
+                                studio_icon_btn_svg(
+                                    "tools-reset-def",
+                                    IconName::RotateCcw,
+                                    PillVariant::Subtle,
+                                    self.running,
+                                    p,
+                                )
+                                .h(px(22.0))
+                                .min_w(px(22.0))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.reset_studio_defaults(cx);
+                                    StudioApp::push_toast_info(
+                                        window,
+                                        "Reset studio settings to factory defaults",
+                                        cx,
+                                    );
+                                })),
                                 "Reset mix & subtitle settings to defaults",
                             )),
-                    ),
-            )
-            // Segmented Inspector Tabs (Audio | Subtitles | Video)
-            .child(
-                div()
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .flex_shrink_0()
-                    .border_b_1()
-                    .border_color(p.border)
-                    .child(
-                        div()
-                            .w_full()
-                            .p(px(2.0))
-                            .rounded(px(7.0))
-                            .bg(p.bg_segmented)
-                            .border_1()
-                            .border_color(p.border)
-                            .grid()
-                            .grid_cols(3)
-                            .gap(px(2.0))
-                            .child(inspector_tab_btn(
-                                "tab-tools-audio",
-                                "Audio",
-                                self.tools_tab == ToolsTab::Audio,
-                                false,
-                                p,
-                            ).on_click(cx.listener(|this, _, _, cx| {
-                                this.tools_tab = ToolsTab::Audio;
-                                cx.notify();
-                            })))
-                            .child(inspector_tab_btn(
-                                "tab-tools-subs",
-                                "Subtitles",
-                                self.tools_tab == ToolsTab::Subtitles,
-                                subs_active,
-                                p,
-                            ).on_click(cx.listener(|this, _, _, cx| {
-                                this.tools_tab = ToolsTab::Subtitles;
-                                cx.notify();
-                            })))
-                            .child(inspector_tab_btn(
-                                "tab-tools-video",
-                                "Video",
-                                self.tools_tab == ToolsTab::Video,
-                                video_active,
-                                p,
-                            ).on_click(cx.listener(|this, _, _, cx| {
-                                this.tools_tab = ToolsTab::Video;
-                                cx.notify();
-                            }))),
                     ),
             )
             // Inspector Content Area
@@ -560,6 +564,7 @@ impl StudioApp {
                                     .id("bg-vol-slider")
                                     .h(px(18.0))
                                     .w_full()
+                                    .px(px(6.0))
                                     .flex()
                                     .items_center()
                                     .when(!self.running, |d| d.cursor_pointer())
@@ -670,6 +675,7 @@ impl StudioApp {
                                     .id("dub-vol-slider")
                                     .h(px(18.0))
                                     .w_full()
+                                    .px(px(6.0))
                                     .flex()
                                     .items_center()
                                     .when(!self.running, |d| d.cursor_pointer())
@@ -1867,16 +1873,17 @@ impl StudioApp {
             .bg(p.bg_panel)
             .border_1()
             .border_color(p.border)
-            .rounded(px(10.0))
+            .rounded(px(StudioTokens::RADIUS_LG))
             .overflow_hidden()
             .flex()
             .flex_col()
-            // Timeline toolbar
+            // Timeline toolbar (Adobe 34px panel header)
             .child(
                 div()
-                    .h(px(36.0))
+                    .h(px(StudioTokens::BAR_H))
                     .px(px(10.0))
                     .flex_shrink_0()
+                    .bg(p.bg_elevated)
                     .border_b_1()
                     .border_color(p.border)
                     .flex()
@@ -1906,11 +1913,11 @@ impl StudioApp {
                             ))
                             .child(
                                 div()
-                                    .px(px(4.0))
+                                    .px(px(5.0))
                                     .font_family(MONO_FONT_FAMILY)
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_main)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.primary)
                                     .child(format_timecode(self.current_time)),
                             )
                             .child(toolbar_sep(p))
@@ -2169,42 +2176,6 @@ fn inspector_section_label(title: &'static str, p: &StudioPalette) -> Div {
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(p.text_dim)
         .child(title)
-}
-
-fn inspector_tab_btn(
-    id: impl Into<ElementId>,
-    label: &'static str,
-    active: bool,
-    has_indicator: bool,
-    p: &StudioPalette,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .h(px(23.0))
-        .px(px(6.0))
-        .rounded(px(5.0))
-        .cursor_pointer()
-        .bg(if active {
-            p.bg_panel
-        } else {
-            gpui_kit::transparent_black()
-        })
-        .when(active, |d| d.border_1().border_color(p.border))
-        .text_size(px(11.0))
-        .font_weight(if active {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::MEDIUM
-        })
-        .text_color(if active { p.text_main } else { p.text_muted })
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(5.0))
-        .child(label)
-        .when(has_indicator, |d| {
-            d.child(div().size(px(5.0)).rounded(px(999.0)).bg(p.primary))
-        })
 }
 
 fn inspector_toggle_row(

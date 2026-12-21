@@ -4,14 +4,16 @@ use gpui_kit::*;
 
 use crate::backend;
 use crate::models::{
-    format_elapsed_sec, format_timecode, BlurMode, SubtitlePosition, SubtitleStyle, STAGES,
+    format_timecode, BlurMode, SubtitlePosition, SubtitleStyle,
 };
-use crate::theme::{color_with_alpha, neutral_overlay, StudioPalette, MONO_FONT_FAMILY};
+use crate::theme::{
+    color_with_alpha, neutral_overlay, StudioPalette, StudioTokens, MONO_FONT_FAMILY,
+};
 use crate::ui::widgets::{
-    studio_bar, studio_icon_btn, studio_icon_btn_svg, studio_segment_item, studio_svg, studio_tag,
+    panel_tab_btn, studio_bar, studio_icon_btn, studio_icon_btn_svg, studio_svg, studio_tag,
     with_action_tooltip, with_tooltip, PillVariant,
 };
-use crate::ui::{MonitorMode, PlayPause, StudioApp, TimelineDragKind};
+use crate::ui::{MonitorMode, PlayPause, SeekBack, SeekForward, StudioApp, TimelineDragKind};
 
 impl StudioApp {
     pub fn render_monitor_pane(
@@ -32,14 +34,15 @@ impl StudioApp {
             .bg(p.bg_panel)
             .border_1()
             .border_color(p.border)
-            .rounded(px(10.0))
+            .rounded(px(StudioTokens::RADIUS_LG))
             .overflow_hidden()
-            // Top bar: Original / Dubbed toggle + Subtitle Overlay + Reveal
+            // Top bar: Adobe Panel Tabs (Original | Dubbed) + Subtitle Overlay + Reveal
             .child(
                 div()
-                    .h(px(40.0))
-                    .px(px(12.0))
+                    .h(px(StudioTokens::BAR_H))
+                    .px(px(8.0))
                     .flex_shrink_0()
+                    .bg(p.bg_elevated)
                     .border_b_1()
                     .border_color(p.border)
                     .flex()
@@ -48,19 +51,16 @@ impl StudioApp {
                     .gap(px(8.0))
                     .child(
                         div()
-                            .p(px(2.0))
-                            .rounded(px(7.0))
-                            .bg(p.bg_segmented)
-                            .border_1()
-                            .border_color(p.border)
+                            .h_full()
                             .flex()
                             .items_center()
                             .gap(px(2.0))
                             .child(
-                                studio_segment_item(
+                                panel_tab_btn(
                                     "mon-orig",
                                     "Original",
                                     self.monitor_mode == MonitorMode::Original,
+                                    false,
                                     false,
                                     p,
                                 )
@@ -69,11 +69,12 @@ impl StudioApp {
                                 })),
                             )
                             .child(
-                                studio_segment_item(
+                                panel_tab_btn(
                                     "mon-dub",
-                                    if has_finished { "Dubbed ✓" } else { "Dubbed" },
+                                    "Dubbed",
                                     self.monitor_mode == MonitorMode::Dubbed,
                                     !has_finished,
+                                    has_finished,
                                     p,
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -86,6 +87,20 @@ impl StudioApp {
                             .flex()
                             .items_center()
                             .gap(px(4.0))
+                            .when(self.video_natural_size.0 > 0 && self.video_natural_size.1 > 0, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(4.0))
+                                        .font_family(MONO_FONT_FAMILY)
+                                        .text_size(px(10.0))
+                                        .text_color(p.text_dim)
+                                        .whitespace_nowrap()
+                                        .child(format!(
+                                            "{}×{}",
+                                            self.video_natural_size.0, self.video_natural_size.1
+                                        )),
+                                )
+                            })
                             .child(with_tooltip(
                                 studio_icon_btn_svg(
                                     "mon-sub-overlay",
@@ -93,11 +108,13 @@ impl StudioApp {
                                     if self.show_subtitle_overlay {
                                         PillVariant::PrimaryGhost
                                     } else {
-                                        PillVariant::Default
+                                        PillVariant::Subtle
                                     },
                                     false,
                                     p,
                                 )
+                                .h(px(23.0))
+                                .min_w(px(23.0))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.show_subtitle_overlay = !this.show_subtitle_overlay;
                                     cx.notify();
@@ -112,10 +129,12 @@ impl StudioApp {
                                 studio_icon_btn_svg(
                                     "mon-reveal",
                                     IconName::ExternalLink,
-                                    PillVariant::Default,
+                                    PillVariant::Subtle,
                                     !has_video,
                                     p,
                                 )
+                                .h(px(23.0))
+                                .min_w(px(23.0))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let target = this.active_video_path().to_string();
                                     if !target.is_empty() {
@@ -131,24 +150,25 @@ impl StudioApp {
             )
             // Video Stage with GStreamer RenderImage + Blur Mask + Live Khmer Subtitle Overlay
             .child(self.render_video_stage(p, cx))
-            // Transport bar
+            // Transport bar (Premiere-style monitor transport deck)
             .child(
                 div()
-                    .px(px(10.0))
-                    .py(px(6.0))
+                    .px(px(12.0))
+                    .py(px(7.0))
                     .flex_shrink_0()
                     .border_t_1()
                     .border_color(p.border)
-                    .bg(p.bg_elevated)
+                    .bg(p.bg_panel)
                     .flex()
                     .flex_col()
-                    .gap(px(5.0))
-                    // Interactive scrubber track (click & drag)
+                    .gap(px(6.0))
+                    // Interactive scrubber track (click & drag, inset so thumb never clips)
                     .child(
                         div()
                             .id("mon-scrubber")
                             .h(px(16.0))
                             .w_full()
+                            .px(px(5.0))
                             .flex()
                             .items_center()
                             .when(has_video, |d| d.cursor_pointer())
@@ -171,12 +191,12 @@ impl StudioApp {
                                 div()
                                     .relative()
                                     .w_full()
-                                    .child(studio_bar(pct, p.primary, p.border_bright, 4.0))
+                                    .child(studio_bar(pct, p.primary, p.border_bright, 3.5))
                                     .when(has_video, |d| {
                                         d.child(
                                             div()
                                                 .absolute()
-                                                .top(px(-3.5))
+                                                .top(px(-3.75))
                                                 .left(relative(pct))
                                                 .ml(px(-5.5))
                                                 .size(px(11.0))
@@ -205,7 +225,7 @@ impl StudioApp {
                                     ),
                             ),
                     )
-                    // Play / Timecode / Speed / Mute
+                    // Transport controls: Timecode | Rewind / Play / Forward | Speed & Mute
                     .child(
                         div()
                             .flex()
@@ -216,7 +236,48 @@ impl StudioApp {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .font_family(MONO_FONT_FAMILY)
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.primary)
+                                            .whitespace_nowrap()
+                                            .child(format_timecode(self.current_time)),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(MONO_FONT_FAMILY)
+                                            .text_size(px(10.5))
+                                            .text_color(p.text_dim)
+                                            .whitespace_nowrap()
+                                            .child(format!("/ {}", format_timecode(self.video_duration))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .child(with_action_tooltip(
+                                        studio_icon_btn_svg(
+                                            "mon-seek-back",
+                                            IconName::Rewind,
+                                            PillVariant::Subtle,
+                                            !has_video,
+                                            p,
+                                        )
+                                        .h(px(24.0))
+                                        .min_w(px(24.0))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let target = (this.current_time - 2.0).max(0.0);
+                                            this.seek_video(target, cx);
+                                        })),
+                                        "Step back 2s",
+                                        SeekBack,
+                                        Some("Studio"),
+                                    ))
                                     .child(with_action_tooltip(
                                         studio_icon_btn_svg(
                                             "mon-play-pause",
@@ -225,10 +286,16 @@ impl StudioApp {
                                             } else {
                                                 IconName::Play
                                             },
-                                            PillVariant::Default,
+                                            if self.is_playing {
+                                                PillVariant::PrimaryGhost
+                                            } else {
+                                                PillVariant::Default
+                                            },
                                             !has_video,
                                             p,
                                         )
+                                        .h(px(25.0))
+                                        .min_w(px(28.0))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.toggle_play_pause(cx);
                                         })),
@@ -236,24 +303,31 @@ impl StudioApp {
                                         PlayPause,
                                         Some("Studio"),
                                     ))
-                                    .child(
-                                        div()
-                                            .font_family(MONO_FONT_FAMILY)
-                                            .text_size(px(11.0))
-                                            .text_color(p.text_muted)
-                                            .whitespace_nowrap()
-                                            .child(format!(
-                                                "{} / {}",
-                                                format_timecode(self.current_time),
-                                                format_timecode(self.video_duration)
-                                            )),
-                                    ),
+                                    .child(with_action_tooltip(
+                                        studio_icon_btn_svg(
+                                            "mon-seek-fwd",
+                                            IconName::FastForward,
+                                            PillVariant::Subtle,
+                                            !has_video,
+                                            p,
+                                        )
+                                        .h(px(24.0))
+                                        .min_w(px(24.0))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let dur = this.video_duration.max(this.waveform_duration).max(0.1);
+                                            let target = (this.current_time + 2.0).min(dur);
+                                            this.seek_video(target, cx);
+                                        })),
+                                        "Step forward 2s",
+                                        SeekForward,
+                                        Some("Studio"),
+                                    )),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(3.0))
                                     .child(with_tooltip(
                                         studio_icon_btn(
                                             "mon-rate",
@@ -261,7 +335,7 @@ impl StudioApp {
                                             if (self.playback_rate - 1.0).abs() > 0.01 {
                                                 PillVariant::PrimaryGhost
                                             } else {
-                                                PillVariant::Default
+                                                PillVariant::Subtle
                                             },
                                             !has_video,
                                             p,
@@ -292,7 +366,7 @@ impl StudioApp {
                                             if self.is_muted {
                                                 PillVariant::DangerGhost
                                             } else {
-                                                PillVariant::Default
+                                                PillVariant::Subtle
                                             },
                                             !has_video,
                                             p,
@@ -368,8 +442,6 @@ impl StudioApp {
                     d.child(qc_box)
                 },
             )
-            // 4-Stage Interactive Pipeline Stepper
-            .child(self.render_stage_stepper(p, cx))
     }
 
     fn render_video_stage(
@@ -591,225 +663,5 @@ impl StudioApp {
         }
 
         stage.into_any_element()
-    }
-
-    fn render_stage_stepper(
-        &self,
-        p: &StudioPalette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let metrics = self.script_metrics();
-        let speakers_len = metrics.speakers.len();
-        let translated_count = metrics.translated_count;
-
-        let mut grid = div()
-            .px(px(8.0))
-            .py(px(7.0))
-            .flex_shrink_0()
-            .border_t_1()
-            .border_color(p.border)
-            .bg(p.bg_panel)
-            .grid()
-            .grid_cols(4)
-            .gap(px(5.0));
-
-        for s in STAGES {
-            let is_error = !self.error_msg.is_empty()
-                && !self.running
-                && ((s.step == 2 && self.can_retry_translate) || self.current_step == s.step);
-            let is_done = !is_error
-                && (!self.finished_video.is_empty()
-                    || self.current_step > s.step
-                    || (self.current_step == s.step
-                        && !self.running
-                        && s.step == 2
-                        && !self.segments.is_empty()));
-            let is_active =
-                (self.current_step == s.step && self.running) || (s.step == 2 && self.retranslating);
-
-            let meta = if is_active {
-                self.live_stage_detail
-                    .clone()
-                    .unwrap_or_else(|| format!("{}…", format_elapsed_sec(self.run_elapsed_sec)))
-            } else if is_error {
-                if s.step == 2 && self.can_retry_translate {
-                    "Retry".to_string()
-                } else {
-                    "Failed".to_string()
-                }
-            } else {
-                match s.step {
-                    1 => {
-                        if !self.segments.is_empty() {
-                            format!("{} lines", self.segments.len())
-                        } else if !self.video_path.is_empty() {
-                            "Transcribe".to_string()
-                        } else {
-                            "Open video".to_string()
-                        }
-                    }
-                    2 => {
-                        if !self.segments.is_empty() {
-                            format!("{}/{} km", translated_count, self.segments.len())
-                        } else {
-                            "Translate".to_string()
-                        }
-                    }
-                    3 => {
-                        if !self.finished_video.is_empty() {
-                            format!("{speakers_len} voice ✓")
-                        } else if !self.segments.is_empty() {
-                            format!("{speakers_len} voice")
-                        } else {
-                            "Khmer TTS".to_string()
-                        }
-                    }
-                    _ => {
-                        if !self.finished_video.is_empty() {
-                            "Dubbed ✓".to_string()
-                        } else if !self.segments.is_empty() {
-                            "Export".to_string()
-                        } else {
-                            "Render".to_string()
-                        }
-                    }
-                }
-            };
-
-            let (border, bg, fg, badge_bg, badge_fg) = if is_error {
-                (p.error_border, p.error_bg, p.error, p.error, rgb(0xffffff).into())
-            } else if is_active {
-                (p.primary, p.primary_bg, p.primary, p.primary, p.primary_fg)
-            } else if is_done {
-                (p.success_border, p.success_bg, p.success, p.success, rgb(0x0a0a0a).into())
-            } else {
-                (p.border, p.bg_elevated, p.text_dim, p.border, p.text_muted)
-            };
-
-            let badge_content: AnyElement = if is_error {
-                studio_svg(IconName::TriangleAlert, 9.5)
-                    .text_color(badge_fg)
-                    .into_any_element()
-            } else if is_active {
-                studio_svg(IconName::RefreshCw, 9.5)
-                    .text_color(badge_fg)
-                    .into_any_element()
-            } else if is_done {
-                studio_svg(IconName::Check, 10.0)
-                    .text_color(badge_fg)
-                    .into_any_element()
-            } else {
-                div()
-                    .font_family(MONO_FONT_FAMILY)
-                    .child(s.step.to_string())
-                    .into_any_element()
-            };
-
-            let title = match s.step {
-                1 => "Transcribe",
-                3 => "Voice",
-                _ => s.name,
-            };
-
-            let step_num = s.step;
-            grid = grid.child(
-                div()
-                    .id(SharedString::from(format!("stage-pill-{step_num}")))
-                    .cursor_pointer()
-                    .px(px(6.0))
-                    .py(px(5.0))
-                    .rounded(px(7.0))
-                    .border_1()
-                    .border_color(border)
-                    .bg(bg)
-                    .hover(|st| st.border_color(p.border_bright))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .min_w_0()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.handle_stage_pill_click(step_num, cx);
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .size(px(15.0))
-                                    .rounded(px(999.0))
-                                    .bg(badge_bg)
-                                    .text_color(badge_fg)
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .flex_shrink_0()
-                                    .child(badge_content),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(fg)
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .child(title),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .pl(px(19.0))
-                            .text_size(px(9.5))
-                            .text_color(p.text_dim)
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .child(meta),
-                    ),
-            );
-        }
-
-        grid
-    }
-
-    fn handle_stage_pill_click(&mut self, step: u32, cx: &mut Context<Self>) {
-        if self.running || self.retranslating {
-            return;
-        }
-        match step {
-            1 => {
-                if self.video_path.trim().is_empty() {
-                    self.pick_video(cx);
-                } else {
-                    self.run_pipeline("prepare", cx);
-                }
-            }
-            2 => {
-                if self.can_retry_translate {
-                    self.run_pipeline("prepare", cx);
-                } else if !self.segments.is_empty() && !self.translated_json_path.is_empty() {
-                    self.retranslate(None, None, cx);
-                }
-            }
-            3 => {
-                if !self.segments.is_empty() {
-                    self.show_speaker_bar = true;
-                    cx.notify();
-                }
-            }
-            4 => {
-                if !self.finished_video.is_empty() {
-                    self.set_monitor_mode(MonitorMode::Dubbed, cx);
-                } else if !self.segments.is_empty() && !self.video_path.trim().is_empty() {
-                    self.run_pipeline("render", cx);
-                }
-            }
-            _ => {}
-        }
     }
 }

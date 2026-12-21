@@ -3942,6 +3942,7 @@ dependencies = [
  "gstreamer-video",
  "image",
  "parking_lot",
+ "rust-embed",
  "serde",
  "serde_json",
  "smallvec",

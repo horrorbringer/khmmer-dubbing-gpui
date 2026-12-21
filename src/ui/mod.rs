@@ -20,7 +20,7 @@ use gpui_kit::*;
 use crate::backend::{self, StudioStorage};
 use crate::media::{AudioPreviewPlayer, VideoPlayer};
 use crate::models::*;
-use crate::theme::{apply_studio_theme, StudioPalette, KHMER_FONT_FAMILY};
+use crate::theme::{apply_studio_theme, StudioPalette, StudioTokens, KHMER_FONT_FAMILY};
 
 gpui_kit::actions!(
     studio,
@@ -59,6 +59,14 @@ pub enum ToolsTab {
     Audio,
     Subtitles,
     Video,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LlmHealthState {
+    Idle,
+    Testing,
+    Ready { latency_ms: u64, sample: String },
+    Error(String),
 }
 
 #[allow(dead_code)]
@@ -245,6 +253,7 @@ pub struct StudioApp {
     pub recent_sessions: Vec<StudioSession>,
     pub glossary_entries: Vec<GlossaryEntry>,
     pub llm_config: LlmConfig,
+    pub llm_health: HashMap<LlmProvider, LlmHealthState>,
 
     // Batch queue
     pub batch_queue: Vec<BatchQueueItem>,
@@ -318,7 +327,8 @@ impl StudioApp {
         let theme = storage.load_theme();
         let defaults = storage.load_defaults();
         let asr_cloud_configs = storage.load_asr_cloud_configs();
-        let llm_config = storage.load_llm_config();
+        let mut llm_config = storage.load_llm_config();
+        llm_config.ensure_providers();
         let glossary_entries = storage.load_glossary();
         let voice_profiles = storage.load_voice_profiles();
         let recent_sessions = storage.load_recent_sessions();
@@ -477,6 +487,7 @@ impl StudioApp {
         subs.push(cx.subscribe(&llm_model_input, |this, input, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.llm_config.model = input.read(cx).value().to_string();
+                this.llm_config.sync_active_to_entry();
                 this.storage.save_llm_config(&this.llm_config);
                 cx.notify();
             }
@@ -484,6 +495,7 @@ impl StudioApp {
         subs.push(cx.subscribe(&llm_url_input, |this, input, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.llm_config.base_url = input.read(cx).value().to_string();
+                this.llm_config.sync_active_to_entry();
                 this.storage.save_llm_config(&this.llm_config);
                 cx.notify();
             }
@@ -491,6 +503,7 @@ impl StudioApp {
         subs.push(cx.subscribe(&llm_key_input, |this, input, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.llm_config.api_key = input.read(cx).value().to_string();
+                this.llm_config.sync_active_to_entry();
                 this.storage.save_llm_config(&this.llm_config);
                 cx.notify();
             }
@@ -600,6 +613,7 @@ impl StudioApp {
             recent_sessions,
             glossary_entries,
             llm_config,
+            llm_health: HashMap::new(),
             batch_queue: Vec::new(),
             batch_mode: "full".to_string(),
             batch_output_dir: String::new(),
@@ -3278,6 +3292,7 @@ impl StudioApp {
     }
 
     pub fn sync_llm_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.llm_config.ensure_providers();
         let cfg = self.llm_config.clone();
         self.llm_model_input
             .update(cx, |i, cx| i.set_value(cfg.model, window, cx));
@@ -3285,6 +3300,59 @@ impl StudioApp {
             .update(cx, |i, cx| i.set_value(cfg.base_url, window, cx));
         self.llm_key_input
             .update(cx, |i, cx| i.set_value(cfg.api_key, window, cx));
+    }
+
+    pub fn verify_llm_provider(&mut self, prov: LlmProvider, cx: &mut Context<Self>) {
+        self.llm_config.sync_active_to_entry();
+        let entry = self.llm_config.provider_entry(prov);
+        if !entry.is_configured() {
+            self.llm_health
+                .insert(prov, LlmHealthState::Error("API key required".into()));
+            cx.notify();
+            return;
+        }
+        self.llm_health.insert(prov, LlmHealthState::Testing);
+        cx.notify();
+
+        let payload = self.llm_config.provider_to_python_json(prov);
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { backend::test_llm_provider(&payload) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok((latency_ms, sample)) => {
+                        app.llm_health
+                            .insert(prov, LlmHealthState::Ready { latency_ms, sample });
+                    }
+                    Err(e) => {
+                        app.llm_health.insert(prov, LlmHealthState::Error(e));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn verify_all_llm_providers(&mut self, cx: &mut Context<Self>) {
+        self.llm_config.sync_active_to_entry();
+        let targets: Vec<LlmProvider> = self
+            .llm_config
+            .providers
+            .iter()
+            .filter(|e| e.enabled && e.is_configured())
+            .map(|e| e.provider)
+            .collect();
+        if targets.is_empty() {
+            let active = self.llm_config.provider;
+            self.verify_llm_provider(active, cx);
+            return;
+        }
+        for prov in targets {
+            self.verify_llm_provider(prov, cx);
+        }
     }
 }
 
@@ -3308,8 +3376,8 @@ impl Render for StudioApp {
             .with_state(&self.top_split)
             .child(
                 resizable_panel()
-                    .size(px(390.0))
-                    .size_range(px(290.0)..px(640.0))
+                    .size(px(420.0))
+                    .size_range(px(300.0)..px(680.0))
                     .child(self.render_monitor_pane(&p, window, cx)),
             )
             .child(
@@ -3323,12 +3391,12 @@ impl Render for StudioApp {
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
-                .p(px(10.0))
+                .gap(px(StudioTokens::WORKSPACE_PAD))
+                .p(px(StudioTokens::WORKSPACE_PAD))
                 .child(div().flex_1().min_h_0().child(top_workspace))
                 .child(
                     div()
-                        .h(px(38.0))
+                        .h(px(StudioTokens::BAR_H))
                         .flex_shrink_0()
                         .child(self.render_timeline_dock(&p, window, cx)),
                 )
@@ -3337,15 +3405,15 @@ impl Render for StudioApp {
             div()
                 .flex_1()
                 .min_h_0()
-                .p(px(10.0))
+                .p(px(StudioTokens::WORKSPACE_PAD))
                 .child(
                     v_resizable("studio-outer-split")
                         .with_state(&self.outer_split)
                         .child(resizable_panel().child(top_workspace))
                         .child(
                             resizable_panel()
-                                .size(px(268.0))
-                                .size_range(px(192.0)..px(460.0))
+                                .size(px(296.0))
+                                .size_range(px(200.0)..px(480.0))
                                 .child(self.render_timeline_dock(&p, window, cx)),
                         ),
                 )

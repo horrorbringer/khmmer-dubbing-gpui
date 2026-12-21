@@ -1497,6 +1497,53 @@ pub fn reveal_in_file_manager(path: &str) -> Result<(), String> {
     }
 }
 
+pub fn test_llm_provider(llm_config: &serde_json::Value) -> Result<(u64, String), String> {
+    let root = find_project_root()?;
+    let python = find_python_executable(&root);
+    let serialized = serde_json::to_string(llm_config)
+        .map_err(|e| format!("Failed to serialize LLM config: {e}"))?;
+
+    let mut cmd = python_command(&python);
+    cmd.args(["-u", "-m", "pipeline.translate", "--test-llm"])
+        .current_dir(&root)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONPATH", &root)
+        .env("KHMER_DUB_LLM_CONFIG", serialized);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to run provider test ({python}): {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&stdout) {
+        if parsed.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            let ms = parsed
+                .get("latency_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let sample = parsed
+                .get("sample")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            return Ok((ms, sample));
+        }
+        if let Some(err) = parsed.get("error").and_then(|v| v.as_str()) {
+            return Err(err.to_string());
+        }
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    Err(if !stderr.is_empty() {
+        stderr
+    } else if !stdout.is_empty() {
+        stdout
+    } else {
+        format!("Provider check exited with {}", out.status)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

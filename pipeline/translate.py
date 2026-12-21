@@ -348,6 +348,45 @@ def _resolve_llm_config(llm_config: dict[str, Any] | None = None) -> dict[str, A
     min_request_interval_sec = max(
         0.0, min(30.0, float(raw_interval) if raw_interval is not None else 0.0)
     )
+
+    fallbacks: list[dict[str, Any]] = []
+    raw_fallbacks = merged.get("fallbacks")
+    if isinstance(raw_fallbacks, list):
+        for fb in raw_fallbacks:
+            if not isinstance(fb, dict):
+                continue
+            fb_provider = str(fb.get("provider") or "").strip().lower()
+            if fb_provider not in {"gemini", "openai", "ollama"}:
+                continue
+            fb_url = str(
+                fb.get("base_url") or fb.get("baseUrl") or default_urls[fb_provider]
+            ).strip().rstrip("/")
+            fb_model = str(fb.get("model") or default_models[fb_provider]).strip()
+            fb_key = str(fb.get("api_key") or fb.get("apiKey") or "").strip()
+            if fb_provider == "gemini" and not fb_key:
+                continue
+            if (
+                fb_provider == "openai"
+                and not fb_key
+                and fb_url.startswith("https://api.openai.com")
+            ):
+                continue
+            if not fb_model:
+                continue
+            fallbacks.append(
+                {
+                    "provider": fb_provider,
+                    "base_url": fb_url,
+                    "model": fb_model,
+                    "api_key": fb_key,
+                    "tone": tone,
+                    "batch_size": batch_size,
+                    "min_request_interval_sec": min_request_interval_sec
+                    if fb_provider == "gemini"
+                    else 0.0,
+                }
+            )
+
     return {
         "provider": provider,
         "base_url": base_url,
@@ -356,6 +395,7 @@ def _resolve_llm_config(llm_config: dict[str, Any] | None = None) -> dict[str, A
         "tone": tone,
         "batch_size": batch_size,
         "min_request_interval_sec": min_request_interval_sec,
+        "fallbacks": fallbacks,
     }
 
 
@@ -517,8 +557,14 @@ def _post_llm_with_retries(
     raise RuntimeError("LLM request failed without a response.")  # pragma: no cover
 
 
-def _call_llm_chat(system_prompt: str, user_prompt: str, cfg: dict[str, Any]) -> str:
-    """Call Gemini REST or OpenAI-compatible / Ollama chat completions via httpx."""
+def _call_single_llm_endpoint(
+    system_prompt: str,
+    user_prompt: str,
+    cfg: dict[str, Any],
+    timeout_seconds: float = 120.0,
+    retries: int = 3,
+) -> str:
+    """Call one configured Gemini / OpenAI-compatible / Ollama endpoint via httpx."""
     global _LAST_LLM_REQUEST_AT
     min_interval = float(cfg.get("min_request_interval_sec") or 0.0)
     _wait_for_llm_pacing(min_interval)
@@ -547,7 +593,9 @@ def _call_llm_chat(system_prompt: str, user_prompt: str, cfg: dict[str, Any]) ->
                 "temperature": 0.2,
             },
         }
-        resp = _post_llm_with_retries(url, headers=headers, payload=payload, timeout_seconds=120.0)
+        resp = _post_llm_with_retries(
+            url, headers=headers, payload=payload, timeout_seconds=timeout_seconds, retries=retries
+        )
         _LAST_LLM_REQUEST_AT = time.monotonic()
         if (
             resp.status_code in {429, 503}
@@ -561,8 +609,13 @@ def _call_llm_chat(system_prompt: str, user_prompt: str, cfg: dict[str, Any]) ->
             )
             fallback_url = f"{cfg['base_url']}/models/{DEFAULT_GEMINI_FALLBACK_MODEL}:generateContent"
             resp = _post_llm_with_retries(
-                fallback_url, headers=headers, payload=payload, timeout_seconds=120.0, retries=1
+                fallback_url,
+                headers=headers,
+                payload=payload,
+                timeout_seconds=timeout_seconds,
+                retries=min(1, retries),
             )
+            _LAST_LLM_REQUEST_AT = time.monotonic()
         if resp.status_code >= 400:
             hint = (
                 " Try again shortly, switch Gemini model in Settings -> AI LLM Translation, "
@@ -593,7 +646,9 @@ def _call_llm_chat(system_prompt: str, user_prompt: str, cfg: dict[str, Any]) ->
             {"role": "user", "content": user_prompt},
         ],
     }
-    resp = _post_llm_with_retries(url, headers=headers, payload=payload, timeout_seconds=120.0)
+    resp = _post_llm_with_retries(
+        url, headers=headers, payload=payload, timeout_seconds=timeout_seconds, retries=retries
+    )
     _LAST_LLM_REQUEST_AT = time.monotonic()
     if resp.status_code >= 400:
         raise RuntimeError(f"LLM API error ({resp.status_code}): {_extract_llm_error(resp)}")
@@ -604,6 +659,52 @@ def _call_llm_chat(system_prompt: str, user_prompt: str, cfg: dict[str, Any]) ->
     if not text:
         raise RuntimeError("LLM returned an empty completion.")
     return text
+
+
+def _call_llm_chat(system_prompt: str, user_prompt: str, cfg: dict[str, Any]) -> str:
+    """Call primary LLM provider with automatic multi-provider failover when configured."""
+    try:
+        return _call_single_llm_endpoint(system_prompt, user_prompt, cfg)
+    except Exception as primary_exc:
+        fallbacks = cfg.get("fallbacks") or []
+        if not fallbacks:
+            raise
+        last_exc: Exception = primary_exc
+        for fb in fallbacks:
+            print(
+                f"[translate] Provider '{cfg['provider']}' failed ({last_exc}); "
+                f"failing over to '{fb['provider']}/{fb['model']}'...",
+                file=sys.stderr,
+                flush=True,
+            )
+            try:
+                return _call_single_llm_endpoint(system_prompt, user_prompt, fb)
+            except Exception as fb_exc:
+                last_exc = fb_exc
+        raise last_exc
+
+
+def test_llm_connection(llm_config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Run a fast live connectivity check against one LLM provider config."""
+    cfg = _resolve_llm_config(llm_config)
+    cfg["min_request_interval_sec"] = 0.0
+    t0 = time.monotonic()
+    raw = _call_single_llm_endpoint(
+        'Translate into Cambodian Khmer. Reply ONLY with valid JSON: {"translations": ["..."]}.',
+        json.dumps({"lines": [{"text": "Hello"}]}, ensure_ascii=False),
+        cfg,
+        timeout_seconds=20.0,
+        retries=0,
+    )
+    latency_ms = int(round((time.monotonic() - t0) * 1000.0))
+    parsed = _parse_llm_translations(raw, expected_len=1)
+    return {
+        "ok": True,
+        "provider": cfg["provider"],
+        "model": cfg["model"],
+        "latency_ms": latency_ms,
+        "sample": parsed[0] if parsed else "",
+    }
 
 
 def _parse_llm_translations(raw_text: str, expected_len: int) -> list[str]:
@@ -1652,3 +1753,19 @@ def translate_transcript_data(
     if isinstance(speaker_pitches, dict) and speaker_pitches:
         payload["speaker_pitches"] = speaker_pitches
     return payload
+
+
+if __name__ == "__main__":  # pragma: no cover
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Translation provider diagnostics")
+    parser.add_argument("--test-llm", action="store_true", help="Verify LLM provider config")
+    args = parser.parse_args()
+    if args.test_llm:
+        try:
+            res = test_llm_connection()
+            print(json.dumps(res, ensure_ascii=False))
+            raise SystemExit(0)
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+            raise SystemExit(1)

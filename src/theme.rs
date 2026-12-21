@@ -12,13 +12,14 @@ pub struct StudioTokens;
 
 #[allow(dead_code)]
 impl StudioTokens {
-    pub const HEADER_H: f32 = 52.0;
-    pub const BAR_H: f32 = 38.0;
+    pub const HEADER_H: f32 = 44.0;
+    pub const BAR_H: f32 = 34.0;
     pub const CONTROL_H_SM: f32 = 22.0;
-    pub const CONTROL_H_MD: f32 = 26.0;
-    pub const RADIUS_SM: f32 = 5.0;
-    pub const RADIUS_MD: f32 = 7.0;
-    pub const RADIUS_LG: f32 = 10.0;
+    pub const CONTROL_H_MD: f32 = 25.0;
+    pub const RADIUS_SM: f32 = 4.0;
+    pub const RADIUS_MD: f32 = 5.0;
+    pub const RADIUS_LG: f32 = 5.0;
+    pub const WORKSPACE_PAD: f32 = 5.0;
     pub const ICON_XS: f32 = 11.5;
     pub const ICON_SM: f32 = 13.0;
     pub const ICON_MD: f32 = 15.0;
@@ -76,66 +77,68 @@ impl StudioPalette {
     }
 
     pub fn dark() -> Self {
+        // Adobe Spectrum / Premiere Pro Dark neutral charcoal hierarchy + Cobalt Blue accent
         Self {
             is_dark: true,
-            bg_root: rgb(0x0a0a0a).into(),
-            bg_panel: rgb(0x111112).into(),
-            bg_elevated: rgb(0x18181b).into(),
-            bg_hover: rgb(0x222226).into(),
-            bg_segmented: rgb(0x161618).into(),
-            bg_stage: rgb(0x050505).into(),
-            border: rgb(0x26262a).into(),
-            border_bright: rgb(0x3f3f46).into(),
-            text_main: rgb(0xededed).into(),
-            text_muted: rgb(0xa1a1aa).into(),
-            text_dim: rgb(0x71717a).into(),
-            primary: rgb(0xfab283).into(),
-            primary_hover: rgb(0xfbc5a0).into(),
-            primary_bg: rgba(0xfab2831e).into(),
-            primary_border: rgba(0xfab28358).into(),
-            primary_fg: rgb(0x0a0a0a).into(),
-            success: rgb(0x7fd88f).into(),
-            success_bg: rgba(0x7fd88f1c).into(),
-            success_border: rgba(0x7fd88f4d).into(),
-            warning: rgb(0xfbbf24).into(),
-            warning_bg: rgba(0xfbbf241c).into(),
-            warning_border: rgba(0xfbbf2454).into(),
-            error: rgb(0xe06c75).into(),
-            error_bg: rgba(0xe06c7520).into(),
-            error_border: rgba(0xe06c7559).into(),
+            bg_root: rgb(0x111113).into(),
+            bg_panel: rgb(0x1b1b1e).into(),
+            bg_elevated: rgb(0x232327).into(),
+            bg_hover: rgb(0x2d2d33).into(),
+            bg_segmented: rgb(0x141417).into(),
+            bg_stage: rgb(0x0c0c0e).into(),
+            border: rgb(0x2b2b31).into(),
+            border_bright: rgb(0x3e3e47).into(),
+            text_main: rgb(0xebebef).into(),
+            text_muted: rgb(0xa3a3ae).into(),
+            text_dim: rgb(0x70707c).into(),
+            primary: rgb(0x378ef0).into(),
+            primary_hover: rgb(0x4b9cf5).into(),
+            primary_bg: rgba(0x378ef024).into(),
+            primary_border: rgba(0x378ef066).into(),
+            primary_fg: rgb(0xffffff).into(),
+            success: rgb(0x34c77b).into(),
+            success_bg: rgba(0x34c77b1a).into(),
+            success_border: rgba(0x34c77b4d).into(),
+            warning: rgb(0xf0a732).into(),
+            warning_bg: rgba(0xf0a7321c).into(),
+            warning_border: rgba(0xf0a73254).into(),
+            error: rgb(0xeb5757).into(),
+            error_bg: rgba(0xeb57571f).into(),
+            error_border: rgba(0xeb575759).into(),
             info: rgb(0x38bdf8).into(),
-            info_bg: rgba(0x38bdf81e).into(),
+            info_bg: rgba(0x38bdf81c).into(),
             info_border: rgba(0x38bdf854).into(),
             cyan: rgb(0x22d3ee).into(),
-            cyan_bg: rgba(0x22d3ee1c).into(),
-            purple: rgb(0xc084fc).into(),
-            purple_bg: rgba(0xa855f720).into(),
-            waveform: rgb(0x3b82f6).into(),
-            playhead: rgb(0xef4444).into(),
-            cut_fill: rgba(0xef44443d).into(),
-            cut_border: rgb(0xef4444).into(),
+            cyan_bg: rgba(0x22d3ee1a).into(),
+            purple: rgb(0xa78bfa).into(),
+            purple_bg: rgba(0xa78bfa1f).into(),
+            waveform: rgb(0x378ef0).into(),
+            playhead: rgb(0x378ef0).into(),
+            cut_fill: rgba(0xeb575738).into(),
+            cut_border: rgb(0xeb5757).into(),
             cut_pending: rgb(0xf87171).into(),
         }
     }
 
     pub fn light() -> Self {
+        // Adobe Spectrum Light studio surface hierarchy
         Self {
             is_dark: false,
-            bg_root: rgb(0xf7f7f8).into(),
-            bg_panel: rgb(0xffffff).into(),
-            bg_elevated: rgb(0xf3f3f5).into(),
-            bg_hover: rgb(0xececef).into(),
-            bg_segmented: rgb(0xebebee).into(),
-            bg_stage: rgb(0x0a0a0a).into(),
-            border: rgb(0xe4e4e7).into(),
-            border_bright: rgb(0xd4d4d8).into(),
+            bg_root: rgb(0xeaeaee).into(),
+            bg_panel: rgb(0xf8f8fa).into(),
+            bg_elevated: rgb(0xf0f0f3).into(),
+            bg_hover: rgb(0xe5e5ea).into(),
+            bg_segmented: rgb(0xe6e6eb).into(),
+            bg_stage: rgb(0x101012).into(),
+            border: rgb(0xdadadf).into(),
+            border_bright: rgb(0xc4c4cc).into(),
             text_main: rgb(0x18181b).into(),
             text_muted: rgb(0x52525b).into(),
             text_dim: rgb(0x71717a).into(),
-            primary: rgb(0xd97706).into(),
-            primary_hover: rgb(0xb45309).into(),
-            primary_bg: rgba(0xd9770616).into(),
-            primary_border: rgba(0xd9770654).into(),
+            primary: rgb(0x1473e6).into(),
+            primary_hover: rgb(0x0d66d0).into(),
+            primary_bg: rgba(0x1473e616).into(),
+            primary_border: rgba(0x1473e654).into(),
             primary_fg: rgb(0xffffff).into(),
             success: rgb(0x16a34a).into(),
             success_bg: rgba(0x16a34a16).into(),
@@ -151,11 +154,11 @@ impl StudioPalette {
             info_border: rgba(0x0284c74d).into(),
             cyan: rgb(0x0891b2).into(),
             cyan_bg: rgba(0x0891b216).into(),
-            purple: rgb(0x9333ea).into(),
-            purple_bg: rgba(0x9333ea16).into(),
-            waveform: rgb(0x1677ff).into(),
-            playhead: rgb(0xdc2626).into(),
-            cut_fill: rgba(0xdc262633).into(),
+            purple: rgb(0x7c3aed).into(),
+            purple_bg: rgba(0x7c3aed16).into(),
+            waveform: rgb(0x1473e6).into(),
+            playhead: rgb(0x1473e6).into(),
+            cut_fill: rgba(0xdc262630).into(),
             cut_border: rgb(0xdc2626).into(),
             cut_pending: rgb(0xef4444).into(),
         }

@@ -84,12 +84,12 @@ pub fn studio_btn(
         .id(id)
         .h(px(StudioTokens::CONTROL_H_MD))
         .px(px(9.0))
-        .rounded(px(6.0))
+        .rounded(px(StudioTokens::RADIUS_SM))
         .border_1()
         .border_color(border)
         .bg(bg)
         .text_color(text)
-        .text_xs()
+        .text_size(px(11.5))
         .font_weight(FontWeight::MEDIUM)
         .flex()
         .items_center()
@@ -121,12 +121,12 @@ pub fn studio_btn_icon(
         .id(id)
         .h(px(StudioTokens::CONTROL_H_MD))
         .px(px(9.0))
-        .rounded(px(6.0))
+        .rounded(px(StudioTokens::RADIUS_SM))
         .border_1()
         .border_color(border)
         .bg(bg)
         .text_color(text)
-        .text_xs()
+        .text_size(px(11.5))
         .font_weight(FontWeight::MEDIUM)
         .flex()
         .items_center()
@@ -172,7 +172,7 @@ pub fn studio_icon_btn_svg(
         .h(px(StudioTokens::CONTROL_H_MD))
         .min_w(px(StudioTokens::CONTROL_H_MD))
         .px(px(6.0))
-        .rounded(px(6.0))
+        .rounded(px(StudioTokens::RADIUS_SM))
         .border_1()
         .border_color(border)
         .bg(bg)
@@ -204,13 +204,13 @@ pub fn studio_select(
         .id(id)
         .h(px(StudioTokens::CONTROL_H_MD))
         .px(px(7.0))
-        .rounded(px(6.0))
+        .rounded(px(StudioTokens::RADIUS_SM))
         .bg(if active {
             p.bg_hover
         } else {
             gpui_kit::transparent_black()
         })
-        .text_xs()
+        .text_size(px(11.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(if active { p.primary } else { p.text_main })
         .flex()
@@ -259,23 +259,26 @@ pub fn studio_tag(
         .child(label.into())
 }
 
-/// Tactile compact on/off toggle switch.
+/// Tactile Adobe Spectrum on/off toggle switch (crisp contrast in both ON and OFF states).
 pub fn studio_toggle(
     id: impl Into<ElementId>,
     checked: bool,
     disabled: bool,
     p: &StudioPalette,
 ) -> Stateful<Div> {
-    let track_bg = if checked { p.primary } else { p.border_bright };
-    let thumb_bg = if checked { p.primary_fg } else { p.bg_panel };
+    let track_bg = if checked { p.primary } else { p.bg_segmented };
+    let track_border = if checked { p.primary } else { p.border_bright };
+    let thumb_bg = if checked { p.primary_fg } else { p.text_muted };
 
     let mut el = div()
         .id(id)
-        .w(px(30.0))
-        .h(px(16.0))
+        .w(px(32.0))
+        .h(px(18.0))
         .px(px(2.0))
         .rounded(px(999.0))
         .bg(track_bg)
+        .border_1()
+        .border_color(track_border)
         .flex()
         .items_center()
         .when(checked, |d| d.justify_end())
@@ -290,7 +293,7 @@ pub fn studio_toggle(
     el
 }
 
-/// Compact segmented control item.
+/// Compact tactile segmented control item with clear active elevation.
 pub fn studio_segment_item(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -298,9 +301,10 @@ pub fn studio_segment_item(
     disabled: bool,
     p: &StudioPalette,
 ) -> Stateful<Div> {
+    let text_main = p.text_main;
     let mut el = div()
         .id(id)
-        .h(px(StudioTokens::CONTROL_H_SM))
+        .h(px(24.0))
         .px(px(8.0))
         .rounded(px(StudioTokens::RADIUS_SM))
         .text_size(px(11.5))
@@ -314,18 +318,20 @@ pub fn studio_segment_item(
         .justify_center()
         .whitespace_nowrap()
         .bg(if active {
-            p.bg_panel
+            p.bg_hover
         } else {
             gpui_kit::transparent_black()
         })
         .text_color(if active { p.text_main } else { p.text_muted })
-        .when(active, |d| d.border_1().border_color(p.border))
+        .when(active, |d| d.border_1().border_color(p.border_bright))
         .child(label.into());
 
     if disabled {
         el = el.opacity(0.4);
     } else {
-        el = el.cursor_pointer();
+        el = el.cursor_pointer().when(!active, |d| {
+            d.hover(move |s| s.text_color(text_main))
+        });
     }
     el
 }
@@ -348,13 +354,64 @@ pub fn studio_bar(pct: f32, fill: Hsla, track: Hsla, height: f32) -> Div {
         )
 }
 
+/// Adobe Spectrum panel tab button with crisp 2px bottom accent indicator.
+pub fn panel_tab_btn(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    disabled: bool,
+    has_indicator: bool,
+    p: &StudioPalette,
+) -> Stateful<Div> {
+    let hover_bg = p.bg_hover;
+    let mut el = div()
+        .id(id)
+        .h_full()
+        .px(px(10.0))
+        .border_b_2()
+        .border_color(if active {
+            p.primary
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .text_size(px(11.5))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(if active { p.text_main } else { p.text_muted })
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .whitespace_nowrap()
+        .child(label.into())
+        .when(has_indicator, |d| {
+            d.child(div().size(px(5.0)).rounded(px(999.0)).bg(p.primary))
+        });
+
+    if disabled {
+        el = el.opacity(0.4);
+    } else {
+        el = el.cursor_pointer().hover(move |s| {
+            if active {
+                s
+            } else {
+                s.bg(hover_bg)
+            }
+        });
+    }
+    el
+}
+
 /// Elevated panel card with subtle border.
 pub fn studio_card(p: &StudioPalette) -> Div {
     div()
         .bg(p.bg_elevated)
         .border_1()
         .border_color(p.border)
-        .rounded(px(8.0))
+        .rounded(px(StudioTokens::RADIUS_MD))
         .p(px(8.0))
 }
 

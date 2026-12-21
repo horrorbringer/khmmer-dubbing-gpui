@@ -1092,3 +1092,62 @@ def test_gemini_429_retry_info_delay_extraction() -> None:
 
     r3 = Fake429({"error": {"details": [{"retryDelay": "180s"}]}})
     assert translate._retry_delay_seconds(0, resp=r3) == pytest.approx(65.0)
+
+
+def test_llm_multi_provider_failover_switches_to_secondary_on_429(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    import json as _json
+
+    monkeypatch.setattr(translate.time, "sleep", lambda _secs: None)
+    called_urls: list[str] = []
+
+    class FakeResp:
+        def __init__(self, status_code: int, body: dict[str, object]) -> None:
+            self.status_code = status_code
+            self._body = body
+            self.text = _json.dumps(body)
+            self.headers: dict[str, str] = {}
+
+        def json(self) -> dict[str, object]:
+            return self._body
+
+    def fake_post(url: str, *, headers=None, json=None, timeout=None):  # noqa: A002
+        called_urls.append(str(url))
+        if "generativelanguage.googleapis.com" in str(url):
+            return FakeResp(429, {"error": {"message": "Quota exceeded"}})
+        return FakeResp(
+            200,
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": _json.dumps({"translations": ["សួស្តី"]})
+                        }
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    out = translate.translate_segments(
+        [{"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00", "text": "Hello"}],
+        backend="llm",
+        llm_config={
+            "provider": "gemini",
+            "api_key": "gem-key",
+            "model": "gemini-2.5-flash",
+            "fallbacks": [
+                {
+                    "provider": "openai",
+                    "base_url": "https://openrouter.ai/api/v1",
+                    "model": "gpt-4o-mini",
+                    "api_key": "or-key",
+                }
+            ],
+        },
+    )
+    assert out[0]["km_text"] == "សួស្តី"
+    assert any("generativelanguage.googleapis.com" in u for u in called_urls)
+    assert any("openrouter.ai/api/v1/chat/completions" in u for u in called_urls)

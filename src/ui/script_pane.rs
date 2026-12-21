@@ -5,7 +5,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::models::*;
-use crate::theme::{color_with_alpha, StudioPalette, MONO_FONT_FAMILY};
+use crate::theme::{color_with_alpha, StudioPalette, StudioTokens, MONO_FONT_FAMILY};
 use crate::ui::widgets::{
     studio_bar, studio_btn, studio_btn_icon, studio_icon_btn_svg, studio_select, studio_svg,
     studio_tag, toolbar_sep, with_action_tooltip, with_tooltip, PillVariant,
@@ -84,14 +84,16 @@ impl StudioApp {
             .bg(p.bg_panel)
             .border_1()
             .border_color(p.border)
-            .rounded(px(10.0))
+            .rounded(px(StudioTokens::RADIUS_LG))
             .overflow_hidden()
-            // 1. UNIFIED PIPELINE BAR (Source · ASR · Translate · TTS | Voices · Auto-Dub · Tools)
+            // 1. UNIFIED PIPELINE BAR (Adobe docked 34px panel header)
             .child(
                 div()
+                    .min_h(px(StudioTokens::BAR_H))
                     .px(px(10.0))
-                    .py(px(6.0))
+                    .py(px(4.0))
                     .flex_shrink_0()
+                    .bg(p.bg_elevated)
                     .border_b_1()
                     .border_color(p.border)
                     .flex()
@@ -709,7 +711,7 @@ impl StudioApp {
                         .child(div().w(px(108.0)).child("START / END"))
                         .child(div().w(px(124.0)).child("SPEAKER"))
                         .child(div().flex_1().child("DUB TEXT (KHMER)"))
-                        .child(div().w(px(96.0)).text_right().child("AUDIO")),
+                        .child(div().w(px(90.0)).text_right().child("AUDIO")),
                 )
             })
             // 8. VIRTUALIZED SCRIPT LIST OR EMPTY STATE
@@ -1269,6 +1271,12 @@ impl StudioApp {
             p.primary_bg
         } else if is_playing_here {
             p.info_bg
+        } else if idx % 2 == 1 {
+            if p.is_dark {
+                color_with_alpha(0xffffff, 0.018)
+            } else {
+                color_with_alpha(0x000000, 0.018)
+            }
         } else {
             p.bg_panel
         };
@@ -1284,9 +1292,9 @@ impl StudioApp {
         div()
             .id(SharedString::from(format!("script-row-{idx}")))
             .w_full()
-            .h(px(86.0))
+            .h(px(76.0))
             .px(px(12.0))
-            .py(px(6.0))
+            .py(px(5.0))
             .bg(row_bg)
             .border_b_1()
             .border_color(p.border)
@@ -1377,7 +1385,7 @@ impl StudioApp {
                             )),
                     ),
             )
-            // Col 3: Speaker selector + Voice label
+            // Col 3: Speaker selector + Voice label (clean dot-accented Adobe tag)
             .child(
                 div()
                     .w(px(124.0))
@@ -1387,24 +1395,56 @@ impl StudioApp {
                     .gap(px(2.0))
                     .min_w_0()
                     .child(
-                        studio_btn(
-                            SharedString::from(format!("row-spk-{idx}")),
-                            speaker_key.to_string(),
-                            PillVariant::Default,
-                            self.running,
-                            p,
-                        )
-                        .h(px(23.0))
-                        .justify_between()
-                        .border_color(color_with_alpha(pal.border, 0.5))
-                        .child(studio_svg(IconName::ChevronDown, 11.0).text_color(p.text_dim))
-                        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                            this.toggle_menu_at(ActiveMenu::RowSpeaker(idx), ev.position(), cx);
-                        })),
+                        div()
+                            .id(SharedString::from(format!("row-spk-{idx}")))
+                            .h(px(22.0))
+                            .px(px(6.0))
+                            .rounded(px(StudioTokens::RADIUS_SM))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.bg_hover))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(4.0))
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                if !this.running {
+                                    this.toggle_menu_at(
+                                        ActiveMenu::RowSpeaker(idx),
+                                        ev.position(),
+                                        cx,
+                                    );
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .size(px(6.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgb(pal.dot))
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_main)
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(speaker_key.to_string()),
+                                    ),
+                            )
+                            .child(studio_svg(IconName::ChevronDown, 10.5).text_color(p.text_dim)),
                     )
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .pl(px(6.0))
+                            .text_size(px(10.0))
                             .text_color(p.text_dim)
                             .overflow_hidden()
                             .text_ellipsis()
@@ -1412,18 +1452,18 @@ impl StudioApp {
                             .child(voice_caption),
                     ),
             )
-            // Col 4: Source text + Editable Khmer text + Warning / TTS tags
+            // Col 4: Source text + Borderless Khmer text (Input only when selected)
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(3.0))
+                    .gap(px(2.0))
                     .when(!seg.source_text.is_empty(), |d| {
                         d.child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(px(10.5))
                                 .text_color(p.text_dim)
                                 .overflow_hidden()
                                 .text_ellipsis()
@@ -1439,12 +1479,7 @@ impl StudioApp {
                     } else {
                         div()
                             .w_full()
-                            .px(px(7.0))
-                            .py(px(4.0))
-                            .rounded(px(5.0))
-                            .bg(p.bg_elevated)
-                            .border_1()
-                            .border_color(p.border)
+                            .py(px(2.0))
                             .text_size(px(13.0))
                             .text_color(if seg.km_text.trim().is_empty() {
                                 p.text_dim
@@ -1481,15 +1516,15 @@ impl StudioApp {
                         )
                     }),
             )
-            // Col 5: Audio preview, Rate/Pitch tuning, Row Actions
+            // Col 5: Clean borderless Audio Preview, Rate/Pitch tuning, Row Actions
             .child(
                 div()
-                    .w(px(96.0))
+                    .w(px(90.0))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_end()
-                    .gap(px(4.0))
+                    .gap(px(2.0))
                     .child(with_tooltip(
                         studio_icon_btn_svg(
                             SharedString::from(format!("row-prev-{idx}")),
@@ -1498,7 +1533,11 @@ impl StudioApp {
                             } else {
                                 IconName::Play
                             },
-                            PillVariant::PrimaryGhost,
+                            if is_active || is_preview_loading {
+                                PillVariant::PrimaryGhost
+                            } else {
+                                PillVariant::Subtle
+                            },
                             self.running
                                 || self.retranslating
                                 || is_preview_loading
@@ -1517,7 +1556,7 @@ impl StudioApp {
                             if has_tuning || self.tuning_row_idx == Some(idx) {
                                 PillVariant::PrimaryGhost
                             } else {
-                                PillVariant::Default
+                                PillVariant::Subtle
                             },
                             self.running,
                             p,
@@ -1540,7 +1579,7 @@ impl StudioApp {
                             } else {
                                 IconName::EllipsisVertical
                             },
-                            PillVariant::Default,
+                            PillVariant::Subtle,
                             self.running || self.retranslating,
                             p,
                         )

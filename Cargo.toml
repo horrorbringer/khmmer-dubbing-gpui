@@ -6,6 +6,9 @@ description = "Lightweight native GPUI desktop studio for local Khmer video dubb
 
 [dependencies]
 gpui-kit = "1.1.0"
+# Ensure gpui-kit-assets embeds Lucide SVG icons in debug builds too (not just --release),
+# so the binary never breaks if ~/.cargo/registry is cleaned up.
+rust-embed = { version = "8", features = ["debug-embed"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"

@@ -2,12 +2,12 @@ use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::assets::STUDIO_LOGO_PATH;
+use crate::assets::STUDIO_LOGO_MARK_PATH;
 use crate::models::{format_elapsed_sec, get_base_name, ThemeMode};
-use crate::theme::StudioPalette;
+use crate::theme::{StudioPalette, StudioTokens, MONO_FONT_FAMILY};
 use crate::ui::widgets::{
-    menu_row_icon, studio_btn, studio_btn_icon, studio_icon_btn_svg, studio_svg, studio_tag,
-    with_tooltip, PillVariant,
+    menu_row_icon, studio_btn, studio_btn_icon, studio_icon_btn_svg, studio_select, studio_tag,
+    toolbar_sep, with_tooltip, PillVariant,
 };
 use crate::ui::{ActiveMenu, SettingsTab, StudioApp};
 
@@ -67,65 +67,85 @@ impl StudioApp {
         let missing_deps = self.missing_deps();
 
         div()
-            .h(px(52.0))
+            .h(px(StudioTokens::HEADER_H))
             .flex_shrink_0()
-            .px(px(16.0))
-            .bg(p.bg_panel)
+            .px(px(12.0))
+            .bg(p.bg_elevated)
             .border_b_1()
             .border_color(p.border)
             .flex()
             .items_center()
             .justify_between()
             .gap(px(12.0))
-            // Left: Brand + File + Live Status Pill + Episode tag
+            // Left: Adobe-style App Mark + Workspace Title + File + Status Indicator
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(8.0))
                     .min_w_0()
                     .child(
-                        svg()
-                            .path(STUDIO_LOGO_PATH)
-                            .size(px(26.0))
-                            .flex_shrink_0(),
+                        div()
+                            .size(px(24.0))
+                            .rounded(px(StudioTokens::RADIUS_SM))
+                            .bg(p.primary_bg)
+                            .border_1()
+                            .border_color(p.primary_border)
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                svg()
+                                    .path(STUDIO_LOGO_MARK_PATH)
+                                    .size(px(16.0))
+                                    .text_color(p.primary),
+                            ),
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_main)
-                                    .whitespace_nowrap()
-                                    .child("Khmer Dub Studio"),
-                            )
-                            .child(
-                                div()
-                                    .max_w(px(220.0))
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .text_size(px(11.0))
-                                    .text_color(p.text_dim)
-                                    .child(file_subtitle),
-                            ),
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_main)
+                            .whitespace_nowrap()
+                            .child("Khmer Dub Studio"),
+                    )
+                    .child(toolbar_sep(p))
+                    .child(
+                        div()
+                            .max_w(px(210.0))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(11.0))
+                            .text_color(p.text_muted)
+                            .child(file_subtitle),
                     )
                     .child(with_tooltip(
                         div()
                             .id("hdr-status-pill")
                             .cursor_pointer()
-                            .px(px(9.0))
-                            .py(px(3.0))
-                            .max_w(px(300.0))
-                            .rounded(px(999.0))
+                            .h(px(22.0))
+                            .px(px(8.0))
+                            .max_w(px(290.0))
+                            .rounded(px(StudioTokens::RADIUS_SM))
                             .border_1()
-                            .border_color(pill_border)
-                            .bg(pill_bg)
-                            .text_color(pill_fg)
+                            .border_color(if is_busy || has_err {
+                                pill_border
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .bg(if is_busy || has_err {
+                                pill_bg
+                            } else {
+                                p.bg_panel
+                            })
+                            .text_color(if is_busy || has_err {
+                                pill_fg
+                            } else {
+                                p.text_muted
+                            })
                             .text_size(px(11.0))
                             .font_weight(FontWeight::MEDIUM)
                             .overflow_hidden()
@@ -134,13 +154,14 @@ impl StudioApp {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
+                            .hover(|s| s.bg(p.bg_hover))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_logs_drawer = !this.show_logs_drawer;
                                 cx.notify();
                             }))
                             .child(
                                 div()
-                                    .size(px(6.5))
+                                    .size(px(6.0))
                                     .rounded(px(999.0))
                                     .bg(pill_fg)
                                     .flex_shrink_0(),
@@ -166,12 +187,12 @@ impl StudioApp {
                         )
                     }),
             )
-            // Right: Action toolbar
+            // Right: Clean Adobe Action Toolbar
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(3.0))
                     .flex_shrink_0()
                     .child(with_tooltip(
                         studio_btn_icon(
@@ -179,7 +200,7 @@ impl StudioApp {
                             IconName::FolderOpen,
                             if has_video { "Change Video" } else { "Open Video" },
                             if has_video {
-                                PillVariant::Default
+                                PillVariant::Subtle
                             } else {
                                 PillVariant::Primary
                             },
@@ -194,24 +215,13 @@ impl StudioApp {
                         "Open a source video (or drag & drop anywhere)",
                     ))
                     .child(with_tooltip(
-                        studio_btn(
+                        studio_select(
                             "hdr-project-menu",
                             "Project",
-                            if self.active_menu == Some(ActiveMenu::Project) {
-                                PillVariant::PrimaryGhost
-                            } else {
-                                PillVariant::Default
-                            },
+                            self.active_menu == Some(ActiveMenu::Project),
                             self.running,
                             p,
                         )
-                        .child(studio_svg(IconName::ChevronDown, 11.5).text_color(
-                            if self.active_menu == Some(ActiveMenu::Project) {
-                                p.primary
-                            } else {
-                                p.text_dim
-                            },
-                        ))
                         .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
                             if !this.running {
                                 this.toggle_menu_at(ActiveMenu::Project, ev.position(), cx);
@@ -231,7 +241,7 @@ impl StudioApp {
                             if self.show_batch_drawer {
                                 PillVariant::PrimaryGhost
                             } else {
-                                PillVariant::Default
+                                PillVariant::Subtle
                             },
                             false,
                             p,
@@ -254,7 +264,7 @@ impl StudioApp {
                             if self.show_logs_drawer {
                                 PillVariant::PrimaryGhost
                             } else {
-                                PillVariant::Default
+                                PillVariant::Subtle
                             },
                             false,
                             p,
@@ -265,6 +275,7 @@ impl StudioApp {
                         })),
                         "Show Python & FFmpeg console output",
                     ))
+                    .child(toolbar_sep(p))
                     .child(with_tooltip(
                         studio_icon_btn_svg(
                             "hdr-theme-toggle",
@@ -273,7 +284,7 @@ impl StudioApp {
                             } else {
                                 IconName::Moon
                             },
-                            PillVariant::Default,
+                            PillVariant::Subtle,
                             false,
                             p,
                         )
@@ -295,7 +306,7 @@ impl StudioApp {
                             } else if self.show_settings_modal {
                                 PillVariant::PrimaryGhost
                             } else {
-                                PillVariant::Default
+                                PillVariant::Subtle
                             },
                             false,
                             p,
@@ -333,7 +344,7 @@ impl StudioApp {
                         },
                     )
                     .when(has_video, |d| {
-                        d.child(
+                        d.child(toolbar_sep(p)).child(
                             studio_btn_icon(
                                 "hdr-primary-cta",
                                 if self.running {

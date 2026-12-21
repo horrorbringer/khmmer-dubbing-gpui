@@ -2,8 +2,11 @@ use std::borrow::Cow;
 
 use gpui_kit::{App, AssetSource, Result, SharedString};
 
+#[allow(dead_code)]
 pub const STUDIO_LOGO_PATH: &str = "icons/studio_logo.svg";
+pub const STUDIO_LOGO_MARK_PATH: &str = "icons/studio_logo_mark.svg";
 const STUDIO_LOGO_SVG: &[u8] = include_bytes!("../assets/icons/logo.svg");
+const STUDIO_LOGO_MARK_SVG: &[u8] = include_bytes!("../assets/icons/logo_mark.svg");
 const KANTUMRUY_PRO_TTF: &[u8] = include_bytes!("../assets/fonts/KantumruyPro.ttf");
 
 /// Application asset source combining embedded Studio SVG icons with GPUI Kit's
@@ -15,6 +18,9 @@ impl AssetSource for StudioAssets {
         if path == STUDIO_LOGO_PATH {
             return Ok(Some(Cow::Borrowed(STUDIO_LOGO_SVG)));
         }
+        if path == STUDIO_LOGO_MARK_PATH {
+            return Ok(Some(Cow::Borrowed(STUDIO_LOGO_MARK_SVG)));
+        }
         gpui_kit::assets::AllAssets.load(path)
     }
 
@@ -22,6 +28,9 @@ impl AssetSource for StudioAssets {
         let mut items = gpui_kit::assets::AllAssets.list(path)?;
         if STUDIO_LOGO_PATH.starts_with(path) {
             items.push(STUDIO_LOGO_PATH.into());
+        }
+        if STUDIO_LOGO_MARK_PATH.starts_with(path) {
+            items.push(STUDIO_LOGO_MARK_PATH.into());
         }
         Ok(items)
     }

@@ -8,12 +8,12 @@ use gpui_kit::*;
 
 use crate::backend;
 use crate::models::*;
-use crate::theme::{neutral_overlay, StudioPalette, MONO_FONT_FAMILY};
+use crate::theme::{neutral_overlay, StudioPalette, StudioTokens, MONO_FONT_FAMILY};
 use crate::ui::widgets::{
     menu_row, menu_row_icon, studio_bar, studio_btn, studio_btn_icon, studio_card, studio_icon_btn,
     studio_icon_btn_svg, studio_segment_item, studio_tag, studio_toggle, with_tooltip, PillVariant,
 };
-use crate::ui::{ActiveMenu, SettingsTab, StudioApp};
+use crate::ui::{ActiveMenu, LlmHealthState, SettingsTab, StudioApp};
 
 impl StudioApp {
     /// Floating popup menu overlay for all dropdown selectors & action menus.
@@ -2077,40 +2077,285 @@ impl StudioApp {
             }
 
             SettingsTab::Llm => {
-                let mut prov_row = div().flex().gap(px(6.0));
-                for prov in LlmProvider::ALL {
-                    prov_row = prov_row.child(
-                        studio_btn(
-                            SharedString::from(format!("llmp-{}", prov.as_str())),
-                            prov.label(),
-                            if self.llm_config.provider == prov { PillVariant::PrimaryGhost } else { PillVariant::Default },
-                            false,
-                            p,
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.llm_config.provider = prov;
-                            this.llm_config.base_url = prov.default_base_url().into();
-                            this.llm_config.model = prov.default_model().into();
-                            this.llm_config.min_request_interval_sec = match prov {
-                                LlmProvider::Gemini => 4.5,
-                                LlmProvider::Openai | LlmProvider::Ollama => 0.0,
-                            };
-                            this.storage.save_llm_config(&this.llm_config);
-                            this.sync_llm_inputs(window, cx);
-                            cx.notify();
-                        })),
+                let mut entries = self.llm_config.providers.clone();
+                if entries.is_empty() {
+                    let mut tmp = self.llm_config.clone();
+                    tmp.ensure_providers();
+                    entries = tmp.providers;
+                }
+
+                let configured_cnt = entries
+                    .iter()
+                    .filter(|e| e.enabled && e.is_configured())
+                    .count();
+                let any_testing = self
+                    .llm_health
+                    .values()
+                    .any(|s| matches!(s, LlmHealthState::Testing));
+
+                let mut provider_list = div().flex().flex_col().gap(px(6.0));
+                let entry_count = entries.len();
+                for (pos, entry) in entries.iter().enumerate() {
+                    let prov = entry.provider;
+                    let is_selected = self.llm_config.provider == prov;
+                    let is_configured = entry.is_configured();
+                    let health = self
+                        .llm_health
+                        .get(&prov)
+                        .cloned()
+                        .unwrap_or(LlmHealthState::Idle);
+                    let is_testing = matches!(health, LlmHealthState::Testing);
+
+                    let (dot_color, status_text, status_fg) = match &health {
+                        LlmHealthState::Testing => (p.primary, "Verifying…".to_string(), p.primary),
+                        LlmHealthState::Ready { latency_ms, .. } => (
+                            p.success,
+                            format!("Ready · {latency_ms} ms"),
+                            p.success,
+                        ),
+                        LlmHealthState::Error(_) => (p.error, "Check failed".to_string(), p.error),
+                        LlmHealthState::Idle => {
+                            if !entry.enabled {
+                                (p.border_bright, "Disabled".to_string(), p.text_dim)
+                            } else if is_configured {
+                                (p.success, "Configured".to_string(), p.text_muted)
+                            } else {
+                                (p.warning, "Needs API key".to_string(), p.warning)
+                            }
+                        }
+                    };
+
+                    let role_label = if is_selected {
+                        "Primary".to_string()
+                    } else if entry.enabled && self.llm_config.failover_enabled {
+                        format!("Fallback #{}", pos + 1)
+                    } else {
+                        "Standby".to_string()
+                    };
+
+                    let next_enabled = !entry.enabled;
+                    provider_list = provider_list.child(
+                        div()
+                            .id(SharedString::from(format!("llm-card-{}", prov.as_str())))
+                            .cursor_pointer()
+                            .rounded(px(StudioTokens::RADIUS_MD))
+                            .border_1()
+                            .border_color(if is_selected {
+                                p.primary_border
+                            } else {
+                                p.border
+                            })
+                            .bg(if is_selected {
+                                p.bg_elevated
+                            } else {
+                                p.bg_panel
+                            })
+                            .when(is_selected, |d| d.border_l_2().border_color(p.primary))
+                            .hover(|s| s.bg(p.bg_hover))
+                            .p(px(9.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.llm_config.select_provider(prov);
+                                this.storage.save_llm_config(&this.llm_config);
+                                this.sync_llm_inputs(window, cx);
+                                cx.notify();
+                            }))
+                            // Top row: status dot + name + role tag + enable toggle
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .size(px(7.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(dot_color)
+                                                    .flex_shrink_0(),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text_main)
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .whitespace_nowrap()
+                                                    .child(prov.label()),
+                                            ),
+                                    )
+                                    .child(
+                                        studio_toggle(
+                                            SharedString::from(format!("llm-en-{}", prov.as_str())),
+                                            entry.enabled,
+                                            false,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.llm_config.set_provider_enabled(prov, next_enabled);
+                                            this.storage.save_llm_config(&this.llm_config);
+                                            cx.notify();
+                                        })),
+                                    ),
+                            )
+                            // Meta row: model + live status
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .font_family(MONO_FONT_FAMILY)
+                                            .text_size(px(10.5))
+                                            .text_color(p.text_dim)
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(entry.model.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(status_fg)
+                                            .whitespace_nowrap()
+                                            .child(status_text),
+                                    ),
+                            )
+                            // Footer row: Role badge + Verify + Priority Up/Down
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .pt(px(2.0))
+                                    .border_t_1()
+                                    .border_color(p.border)
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if is_selected {
+                                                p.primary
+                                            } else {
+                                                p.text_dim
+                                            })
+                                            .child(role_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(2.0))
+                                            .child(
+                                                studio_btn_icon(
+                                                    SharedString::from(format!(
+                                                        "llm-ver-{}",
+                                                        prov.as_str()
+                                                    )),
+                                                    if is_testing {
+                                                        IconName::LoaderCircle
+                                                    } else {
+                                                        IconName::RefreshCw
+                                                    },
+                                                    "Verify",
+                                                    PillVariant::Subtle,
+                                                    is_testing,
+                                                    p,
+                                                )
+                                                .h(px(21.0))
+                                                .px(px(6.0))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.verify_llm_provider(prov, cx);
+                                                })),
+                                            )
+                                            .child(
+                                                studio_icon_btn_svg(
+                                                    SharedString::from(format!(
+                                                        "llm-up-{}",
+                                                        prov.as_str()
+                                                    )),
+                                                    IconName::ChevronUp,
+                                                    PillVariant::Subtle,
+                                                    pos == 0,
+                                                    p,
+                                                )
+                                                .h(px(21.0))
+                                                .min_w(px(21.0))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.llm_config.move_provider(prov, -1);
+                                                    this.storage.save_llm_config(&this.llm_config);
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                studio_icon_btn_svg(
+                                                    SharedString::from(format!(
+                                                        "llm-dn-{}",
+                                                        prov.as_str()
+                                                    )),
+                                                    IconName::ChevronDown,
+                                                    PillVariant::Subtle,
+                                                    pos + 1 >= entry_count,
+                                                    p,
+                                                )
+                                                .h(px(21.0))
+                                                .min_w(px(21.0))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.llm_config.move_provider(prov, 1);
+                                                    this.storage.save_llm_config(&this.llm_config);
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                    ),
+                            ),
                     );
                 }
-                let mut tone_row = div().flex().flex_wrap().gap(px(5.0));
+
+                let active_prov = self.llm_config.provider;
+                let active_health = self
+                    .llm_health
+                    .get(&active_prov)
+                    .cloned()
+                    .unwrap_or(LlmHealthState::Idle);
+                let active_testing = matches!(active_health, LlmHealthState::Testing);
+
+                let mut tone_row = div().flex().flex_wrap().gap(px(4.0));
                 for t in LlmTone::ALL {
+                    let short = match t {
+                        LlmTone::Conversational => "Conversational",
+                        LlmTone::Casual => "Casual / Vlog",
+                        LlmTone::Formal => "Formal",
+                        LlmTone::Concise => "Concise Dub",
+                    };
                     tone_row = tone_row.child(
                         studio_btn(
                             SharedString::from(format!("llmt-{}", t.as_str())),
-                            t.label(),
-                            if self.llm_config.tone == t { PillVariant::PrimaryGhost } else { PillVariant::Default },
+                            short,
+                            if self.llm_config.tone == t {
+                                PillVariant::PrimaryGhost
+                            } else {
+                                PillVariant::Default
+                            },
                             false,
                             p,
                         )
+                        .h(px(23.0))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.llm_config.tone = t;
                             this.storage.save_llm_config(&this.llm_config);
@@ -2118,17 +2363,18 @@ impl StudioApp {
                         })),
                     );
                 }
+
                 let mut batch_seg = div()
                     .w_full()
                     .p(px(2.0))
-                    .rounded(px(7.0))
+                    .rounded(px(StudioTokens::RADIUS_MD))
                     .bg(p.bg_segmented)
                     .border_1()
                     .border_color(p.border)
                     .grid()
                     .grid_cols(3)
                     .gap(px(2.0));
-                for (sz, lbl) in [(12u32, "12 · Safe"), (35, "35 · Balanced"), (50, "50 · Max Save")] {
+                for (sz, lbl) in [(12u32, "12 · Safe"), (35, "35 · Balanced"), (50, "50 · Max")] {
                     batch_seg = batch_seg.child(
                         studio_segment_item(
                             SharedString::from(format!("llmb-{sz}")),
@@ -2148,7 +2394,7 @@ impl StudioApp {
                 let mut pace_seg = div()
                     .w_full()
                     .p(px(2.0))
-                    .rounded(px(7.0))
+                    .rounded(px(StudioTokens::RADIUS_MD))
                     .bg(p.bg_segmented)
                     .border_1()
                     .border_color(p.border)
@@ -2177,70 +2423,288 @@ impl StudioApp {
                     let est_reqs = (self.segments.len() as u32)
                         .div_ceil(self.llm_config.batch_size.max(1));
                     format!(
-                        "Quota Saver: ~{est_reqs} API request{} for {} lines · persistent cache & smart pause splitting enabled.",
+                        "~{est_reqs} API request{} for {} lines · persistent disk cache & smart pause splitting active.",
                         if est_reqs == 1 { "" } else { "s" },
                         self.segments.len()
                     )
                 } else {
-                    "Quota Saver: persistent disk cache & smart pause splitting enabled — completed lines are reused on retry.".to_string()
+                    "Persistent disk cache & smart pause splitting active — completed lines are reused on retry.".to_string()
+                };
+
+                let url_hint = match active_prov {
+                    LlmProvider::Gemini => "Base URL (Google Gemini REST API)",
+                    LlmProvider::Openai => "Base URL (OpenAI, OpenRouter, Groq, DeepSeek, LiteLLM)",
+                    LlmProvider::Ollama => "Base URL (Local Ollama server)",
+                };
+                let key_hint = if active_prov.needs_key() {
+                    "API Key (stored locally)"
+                } else {
+                    "API Key (optional for local Ollama)"
                 };
 
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    .child(prov_row)
-                    .child(field_input("Model", &self.llm_model_input, p))
-                    .child(field_input("Base URL", &self.llm_url_input, p))
-                    .child(field_input("API Key", &self.llm_key_input, p))
+                    // Top Adobe Telemetry & Action Bar
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(div().text_size(px(11.5)).text_color(p.text_muted).child("Khmer Dubbing Tone"))
-                            .child(tone_row),
-                    )
-                    .child(
-                        div()
-                            .pt(px(6.0))
-                            .border_t_1()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(StudioTokens::RADIUS_MD))
+                            .bg(p.bg_elevated)
+                            .border_1()
                             .border_color(p.border)
-                            .grid()
-                            .grid_cols(2)
+                            .flex()
+                            .items_center()
+                            .justify_between()
                             .gap(px(10.0))
                             .child(
                                 div()
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
+                                    .items_center()
+                                    .gap(px(10.0))
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
-                                            .text_color(p.text_muted)
-                                            .child("Lines per Request"),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .size(px(7.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(if configured_cnt > 0 {
+                                                        p.success
+                                                    } else {
+                                                        p.warning
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.text_main)
+                                                    .child(format!(
+                                                        "{configured_cnt}/{} providers configured",
+                                                        entries.len()
+                                                    )),
+                                            ),
                                     )
-                                    .child(batch_seg),
+                                    .child(div().w(px(1.0)).h(px(13.0)).bg(p.border))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(p.text_muted)
+                                                    .child("Auto-Failover"),
+                                            )
+                                            .child(
+                                                studio_toggle(
+                                                    "llm-failover-tog",
+                                                    self.llm_config.failover_enabled,
+                                                    false,
+                                                    p,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.llm_config.failover_enabled =
+                                                        !this.llm_config.failover_enabled;
+                                                    this.storage.save_llm_config(&this.llm_config);
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                    ),
                             )
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(p.text_muted)
-                                            .child("Request Pacing (RPM Guard)"),
-                                    )
-                                    .child(pace_seg),
+                                studio_btn_icon(
+                                    "llm-verify-all",
+                                    if any_testing {
+                                        IconName::LoaderCircle
+                                    } else {
+                                        IconName::RefreshCw
+                                    },
+                                    if any_testing {
+                                        "Verifying…"
+                                    } else {
+                                        "Verify All"
+                                    },
+                                    PillVariant::Default,
+                                    any_testing,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.verify_all_llm_providers(cx);
+                                })),
                             ),
                     )
+                    // 2-Column Adobe Pro Provider Console
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(p.text_dim)
-                            .child(quota_hint),
+                            .flex()
+                            .items_start()
+                            .gap(px(12.0))
+                            // Left: Ordered Provider Chain
+                            .child(
+                                div()
+                                    .w(px(262.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_dim)
+                                            .child("PROVIDER CHAIN (FAILOVER ORDER)"),
+                                    )
+                                    .child(provider_list),
+                            )
+                            // Right: Selected Provider Editor + Quota Saver
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .p(px(11.0))
+                                    .rounded(px(StudioTokens::RADIUS_MD))
+                                    .bg(p.bg_elevated)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(9.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text_main)
+                                                    .child(active_prov.label()),
+                                            )
+                                            .child(
+                                                studio_btn_icon(
+                                                    "llm-test-active",
+                                                    if active_testing {
+                                                        IconName::LoaderCircle
+                                                    } else {
+                                                        IconName::Play
+                                                    },
+                                                    if active_testing {
+                                                        "Testing…"
+                                                    } else {
+                                                        "Send Test"
+                                                    },
+                                                    PillVariant::PrimaryGhost,
+                                                    active_testing,
+                                                    p,
+                                                )
+                                                .h(px(23.0))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.verify_llm_provider(active_prov, cx);
+                                                })),
+                                            ),
+                                    )
+                                    .when_some(
+                                        match &active_health {
+                                            LlmHealthState::Ready { latency_ms, sample } => Some((
+                                                true,
+                                                format!(
+                                                    "Connected in {latency_ms} ms{}",
+                                                    if sample.is_empty() {
+                                                        String::new()
+                                                    } else {
+                                                        format!(" · sample: {sample}")
+                                                    }
+                                                ),
+                                            )),
+                                            LlmHealthState::Error(msg) => Some((false, msg.clone())),
+                                            _ => None,
+                                        },
+                                        |d, (ok, msg)| {
+                                            d.child(
+                                                div()
+                                                    .px(px(8.0))
+                                                    .py(px(5.0))
+                                                    .rounded(px(StudioTokens::RADIUS_SM))
+                                                    .border_1()
+                                                    .border_color(if ok {
+                                                        p.success_border
+                                                    } else {
+                                                        p.error_border
+                                                    })
+                                                    .bg(if ok { p.success_bg } else { p.error_bg })
+                                                    .text_size(px(11.0))
+                                                    .text_color(if ok { p.success } else { p.error })
+                                                    .child(msg),
+                                            )
+                                        },
+                                    )
+                                    .child(field_input("Model", &self.llm_model_input, p))
+                                    .child(field_input(url_hint, &self.llm_url_input, p))
+                                    .child(field_input(key_hint, &self.llm_key_input, p))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(p.text_muted)
+                                                    .child("Khmer Dubbing Tone"),
+                                            )
+                                            .child(tone_row),
+                                    )
+                                    .child(
+                                        div()
+                                            .pt(px(7.0))
+                                            .border_t_1()
+                                            .border_color(p.border)
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(7.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(p.text_muted)
+                                                            .child("Lines per Request (Quota Saver)"),
+                                                    )
+                                                    .child(batch_seg),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(p.text_muted)
+                                                            .child("Request Pacing (RPM Guard)"),
+                                                    )
+                                                    .child(pace_seg),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(p.text_dim)
+                                                    .child(quota_hint),
+                                            ),
+                                    ),
+                            ),
                     )
                     .into_any_element()
             }
@@ -2312,7 +2776,11 @@ impl StudioApp {
 
         modal_shell(
             "settings-modal",
-            660.0,
+            if self.settings_tab == SettingsTab::Llm {
+                760.0
+            } else {
+                660.0
+            },
             "Studio Settings & Runtime",
             p,
             cx.listener(|this, _, _, cx| {

@@ -181,9 +181,29 @@ jobs:
           RUNTIME_PKG="${RUNNER_TEMP}/gstreamer-1.0-${GST_VER}-universal.pkg"
           DEVEL_PKG="${RUNNER_TEMP}/gstreamer-1.0-devel-${GST_VER}-universal.pkg"
 
+          download_with_resume() {
+            local url="$1"
+            local out="$2"
+            local attempt rc
+            for attempt in 1 2 3 4 5; do
+              if curl --http1.1 -fsSL -C - --connect-timeout 30 --speed-limit 1024 --speed-time 30 "$url" -o "$out"; then
+                return 0
+              else
+                rc=$?
+              fi
+              echo "::warning::Download attempt ${attempt} failed (exit ${rc}) for ${url}; retrying in $((attempt * 5))s..."
+              if [[ "$rc" -eq 33 ]]; then
+                rm -f "$out"
+              fi
+              sleep $((attempt * 5))
+            done
+            echo "::error::Failed to download ${url} after 5 attempts."
+            return 1
+          }
+
           echo "Downloading GStreamer ${GST_VER} universal macOS packages..."
-          curl --retry 3 --retry-delay 5 -fsSL "${BASE_URL}/gstreamer-1.0-${GST_VER}-universal.pkg" -o "${RUNTIME_PKG}"
-          curl --retry 3 --retry-delay 5 -fsSL "${BASE_URL}/gstreamer-1.0-devel-${GST_VER}-universal.pkg" -o "${DEVEL_PKG}"
+          download_with_resume "${BASE_URL}/gstreamer-1.0-${GST_VER}-universal.pkg" "${RUNTIME_PKG}"
+          download_with_resume "${BASE_URL}/gstreamer-1.0-devel-${GST_VER}-universal.pkg" "${DEVEL_PKG}"
 
           sudo installer -pkg "${RUNTIME_PKG}" -target /
           sudo installer -pkg "${DEVEL_PKG}" -target /
@@ -232,15 +252,23 @@ jobs:
           $installDir = "C:\gstreamer\1.0"
 
           Write-Host "Downloading GStreamer ${gstVer} (${gstArch}) from ${downloadUrl}..."
-          for ($attempt = 1; $attempt -le 3; $attempt++) {
-            try {
-              Invoke-WebRequest -Uri $downloadUrl -OutFile $installerPath -UseBasicParsing
+          for ($attempt = 1; $attempt -le 5; $attempt++) {
+            $prevPref = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            & curl.exe --http1.1 -fsSL -C - --connect-timeout 30 --speed-limit 1024 --speed-time 30 $downloadUrl -o $installerPath
+            $rc = $LASTEXITCODE
+            $ErrorActionPreference = $prevPref
+            if ($rc -eq 0) {
               break
-            } catch {
-              if ($attempt -eq 3) { throw }
-              Write-Warning "Download attempt ${attempt} failed; retrying in 5s..."
-              Start-Sleep -Seconds 5
             }
+            if ($attempt -eq 5) {
+              throw "Failed to download ${downloadUrl} after 5 attempts (curl exit ${rc})"
+            }
+            Write-Warning "Download attempt ${attempt} failed (curl exit ${rc}); retrying in $($attempt * 5)s..."
+            if ($rc -eq 33 -and (Test-Path $installerPath)) {
+              Remove-Item -Force $installerPath
+            }
+            Start-Sleep -Seconds ($attempt * 5)
           }
 
           Write-Host "Installing GStreamer silently to ${installDir}..."

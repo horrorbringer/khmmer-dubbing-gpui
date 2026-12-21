@@ -1,0 +1,395 @@
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+
+use gpui_kit::RenderImage;
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+use gstreamer_video as gst_video;
+use image::{Frame, RgbaImage};
+use parking_lot::Mutex;
+use smallvec::smallvec;
+
+static GST_INIT: std::sync::Once = std::sync::Once::new();
+
+pub fn init_gstreamer() -> Result<(), String> {
+    let mut err: Option<String> = None;
+    GST_INIT.call_once(|| {
+        if let Err(e) = gst::init() {
+            err = Some(format!("Failed to initialize GStreamer: {e}"));
+        }
+    });
+    if let Some(msg) = err {
+        Err(msg)
+    } else {
+        Ok(())
+    }
+}
+
+struct SharedFrameSlot {
+    latest: Mutex<Option<(Arc<RenderImage>, u32, u32)>>,
+    generation: AtomicU64,
+    eos_reached: AtomicBool,
+}
+
+impl SharedFrameSlot {
+    fn new() -> Self {
+        Self {
+            latest: Mutex::new(None),
+            generation: AtomicU64::new(0),
+            eos_reached: AtomicBool::new(false),
+        }
+    }
+}
+
+pub struct VideoPlayer {
+    pipeline: Option<gst::Element>,
+    slot: Arc<SharedFrameSlot>,
+    current_path: Option<String>,
+    playing: bool,
+    muted: bool,
+    rate: f64,
+    natural_size: (u32, u32),
+    duration_sec: f64,
+    last_position_sec: f64,
+}
+
+impl Default for VideoPlayer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VideoPlayer {
+    pub fn new() -> Self {
+        Self {
+            pipeline: None,
+            slot: Arc::new(SharedFrameSlot::new()),
+            current_path: None,
+            playing: false,
+            muted: false,
+            rate: 1.0,
+            natural_size: (0, 0),
+            duration_sec: 0.0,
+            last_position_sec: 0.0,
+        }
+    }
+
+    pub fn close(&mut self) {
+        if let Some(pipe) = self.pipeline.take() {
+            let _ = pipe.set_state(gst::State::Null);
+        }
+        self.current_path = None;
+        self.playing = false;
+        self.natural_size = (0, 0);
+        self.duration_sec = 0.0;
+        self.last_position_sec = 0.0;
+        *self.slot.latest.lock() = None;
+        self.slot.eos_reached.store(false, Ordering::Relaxed);
+    }
+
+    pub fn open(&mut self, path: &str) -> Result<(), String> {
+        init_gstreamer()?;
+        self.close();
+
+        let p = Path::new(path);
+        if !p.is_file() {
+            return Err(format!("Video file not found: {path}"));
+        }
+        let abs = p
+            .canonicalize()
+            .unwrap_or_else(|_| p.to_path_buf());
+        let uri = file_path_to_uri(&abs);
+
+        let playbin = gst::ElementFactory::make("playbin3")
+            .build()
+            .or_else(|_| gst::ElementFactory::make("playbin").build())
+            .map_err(|e| format!("Failed to create GStreamer playbin: {e}"))?;
+
+        let video_bin = gst::Bin::new();
+        let convert = gst::ElementFactory::make("videoconvert")
+            .build()
+            .map_err(|e| format!("Missing videoconvert plugin: {e}"))?;
+        let appsink_elem = gst::ElementFactory::make("appsink")
+            .build()
+            .map_err(|e| format!("Missing appsink plugin: {e}"))?;
+        let appsink = appsink_elem
+            .clone()
+            .dynamic_cast::<gst_app::AppSink>()
+            .map_err(|_| "Failed to cast appsink".to_string())?;
+
+        let caps = gst_video::VideoCapsBuilder::new()
+            .format(gst_video::VideoFormat::Bgra)
+            .build();
+        appsink.set_caps(Some(&caps));
+        appsink.set_max_buffers(2);
+        appsink.set_drop(true);
+        appsink.set_sync(true);
+
+        let slot_for_sample = Arc::clone(&self.slot);
+        let slot_for_preroll = Arc::clone(&self.slot);
+        appsink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |sink| {
+                    let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    if let Some(frame_data) = sample_to_render_image(&sample) {
+                        *slot_for_sample.latest.lock() = Some(frame_data);
+                        slot_for_sample.generation.fetch_add(1, Ordering::Release);
+                    }
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .new_preroll(move |sink| {
+                    let sample = sink.pull_preroll().map_err(|_| gst::FlowError::Eos)?;
+                    if let Some(frame_data) = sample_to_render_image(&sample) {
+                        *slot_for_preroll.latest.lock() = Some(frame_data);
+                        slot_for_preroll.generation.fetch_add(1, Ordering::Release);
+                    }
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+
+        video_bin
+            .add_many([&convert, &appsink_elem])
+            .map_err(|e| format!("Failed to assemble video sink bin: {e}"))?;
+        convert
+            .link(&appsink_elem)
+            .map_err(|e| format!("Failed to link videoconvert -> appsink: {e}"))?;
+        let sink_pad = convert
+            .static_pad("sink")
+            .ok_or_else(|| "videoconvert missing sink pad".to_string())?;
+        let ghost = gst::GhostPad::with_target(&sink_pad)
+            .map_err(|e| format!("Failed to create ghost pad: {e}"))?;
+        video_bin
+            .add_pad(&ghost)
+            .map_err(|e| format!("Failed to attach ghost pad: {e}"))?;
+
+        playbin.set_property("uri", &uri);
+        playbin.set_property("video-sink", &video_bin);
+        playbin.set_property("mute", self.muted);
+
+        if let Some(bus) = playbin.bus() {
+            let slot_bus = Arc::clone(&self.slot);
+            bus.set_sync_handler(move |_, msg| {
+                if let gst::MessageView::Eos(_) = msg.view() {
+                    slot_bus.eos_reached.store(true, Ordering::Release);
+                }
+                gst::BusSyncReply::Drop
+            });
+        }
+
+        playbin
+            .set_state(gst::State::Paused)
+            .map_err(|e| format!("Failed to preroll video: {e}"))?;
+        // Wait briefly for preroll so duration & first frame are ready quickly
+        let _ = playbin.state(gst::ClockTime::from_mseconds(400));
+
+        if let Some(dur) = playbin.query_duration::<gst::ClockTime>() {
+            self.duration_sec = dur.nseconds() as f64 / 1_000_000_000.0;
+        }
+
+        self.current_path = Some(path.to_string());
+        self.pipeline = Some(playbin);
+        self.playing = false;
+        self.last_position_sec = 0.0;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn current_path(&self) -> Option<&str> {
+        self.current_path.as_deref()
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.playing
+    }
+
+    pub fn play(&mut self) {
+        if self.pipeline.is_none() {
+            return;
+        }
+        if self.slot.eos_reached.swap(false, Ordering::AcqRel) {
+            self.seek(0.0);
+        }
+        let started = self
+            .pipeline
+            .as_ref()
+            .is_some_and(|pipe| pipe.set_state(gst::State::Playing).is_ok());
+        if started {
+            self.playing = true;
+            if (self.rate - 1.0).abs() > 0.01 {
+                let pos = self.position();
+                let _ = self.apply_seek_with_rate(pos, self.rate);
+            }
+        }
+    }
+
+    pub fn pause(&mut self) {
+        if let Some(pipe) = &self.pipeline {
+            let _ = pipe.set_state(gst::State::Paused);
+            self.playing = false;
+        }
+    }
+
+    pub fn toggle_play(&mut self) -> bool {
+        if self.playing {
+            self.pause();
+        } else {
+            self.play();
+        }
+        self.playing
+    }
+
+    pub fn seek(&mut self, seconds: f64) {
+        let clamped = if self.duration_sec > 0.0 {
+            seconds.clamp(0.0, self.duration_sec)
+        } else {
+            seconds.max(0.0)
+        };
+        self.slot.eos_reached.store(false, Ordering::Relaxed);
+        if self.apply_seek_with_rate(clamped, self.rate) {
+            self.last_position_sec = clamped;
+        }
+    }
+
+    fn apply_seek_with_rate(&self, seconds: f64, rate: f64) -> bool {
+        let Some(pipe) = &self.pipeline else {
+            return false;
+        };
+        let pos = gst::ClockTime::from_nseconds((seconds.max(0.0) * 1_000_000_000.0) as u64);
+        pipe.seek(
+            rate,
+            gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
+            gst::SeekType::Set,
+            pos,
+            gst::SeekType::None,
+            gst::ClockTime::NONE,
+        )
+        .is_ok()
+    }
+
+    pub fn set_rate(&mut self, rate: f64) {
+        self.rate = rate.clamp(0.25, 4.0);
+        if self.pipeline.is_some() {
+            let pos = self.position();
+            let _ = self.apply_seek_with_rate(pos, self.rate);
+        }
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        if let Some(pipe) = &self.pipeline {
+            pipe.set_property("mute", muted);
+        }
+    }
+
+    pub fn poll_state(&mut self) -> (f64, f64, Option<(Arc<RenderImage>, u32, u32)>) {
+        if let Some(pipe) = &self.pipeline {
+            if self.slot.eos_reached.load(Ordering::Acquire) && self.playing {
+                let _ = pipe.set_state(gst::State::Paused);
+                self.playing = false;
+            }
+            if let Some(pos) = pipe.query_position::<gst::ClockTime>() {
+                self.last_position_sec = pos.nseconds() as f64 / 1_000_000_000.0;
+            }
+            if self.duration_sec <= 0.0 {
+                if let Some(dur) = pipe.query_duration::<gst::ClockTime>() {
+                    self.duration_sec = dur.nseconds() as f64 / 1_000_000_000.0;
+                }
+            }
+        }
+        let next_frame = self.slot.latest.lock().take();
+        if let Some((_, w, h)) = &next_frame {
+            self.natural_size = (*w, *h);
+        }
+        (self.last_position_sec, self.duration_sec, next_frame)
+    }
+
+    pub fn position(&self) -> f64 {
+        if let Some(pipe) = &self.pipeline {
+            if let Some(pos) = pipe.query_position::<gst::ClockTime>() {
+                return pos.nseconds() as f64 / 1_000_000_000.0;
+            }
+        }
+        self.last_position_sec
+    }
+
+    pub fn duration(&self) -> f64 {
+        self.duration_sec
+    }
+
+    #[allow(dead_code)]
+    pub fn natural_size(&self) -> (u32, u32) {
+        self.natural_size
+    }
+
+    #[allow(dead_code)]
+    pub fn frame_generation(&self) -> u64 {
+        self.slot.generation.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for VideoPlayer {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn sample_to_render_image(sample: &gst::Sample) -> Option<(Arc<RenderImage>, u32, u32)> {
+    let caps = sample.caps()?;
+    let info = gst_video::VideoInfo::from_caps(caps).ok()?;
+    let width = info.width();
+    let height = info.height();
+    if width == 0 || height == 0 {
+        return None;
+    }
+
+    let buffer = sample.buffer()?;
+    let map = buffer.map_readable().ok()?;
+    let stride = info.stride()[0] as usize;
+    let row_bytes = (width as usize) * 4;
+    let src = map.as_slice();
+
+    let pixels = if stride == row_bytes && src.len() >= row_bytes * (height as usize) {
+        src[..row_bytes * (height as usize)].to_vec()
+    } else {
+        let mut out = Vec::with_capacity(row_bytes * (height as usize));
+        for y in 0..(height as usize) {
+            let start = y * stride;
+            let end = start + row_bytes;
+            if end > src.len() {
+                return None;
+            }
+            out.extend_from_slice(&src[start..end]);
+        }
+        out
+    };
+
+    // GPUI RenderImage interprets image::Frame pixels directly as BGRA.
+    let img = RgbaImage::from_raw(width, height, pixels)?;
+    let render_image = RenderImage::new(smallvec![Frame::new(img)]);
+    Some((Arc::new(render_image), width, height))
+}
+
+pub fn file_path_to_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut encoded = String::with_capacity(raw.len() + 8);
+    #[cfg(target_os = "windows")]
+    encoded.push_str("file:///");
+    #[cfg(not(target_os = "windows"))]
+    encoded.push_str("file://");
+
+    for b in raw.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                encoded.push(*b as char);
+            }
+            b'\\' => encoded.push('/'),
+            other => {
+                encoded.push_str(&format!("%{other:02X}"));
+            }
+        }
+    }
+    encoded
+}

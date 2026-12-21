@@ -1,0 +1,2606 @@
+use std::sync::atomic::Ordering;
+
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::Sizable as _;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::backend;
+use crate::models::*;
+use crate::theme::{neutral_overlay, StudioPalette};
+use crate::ui::widgets::{
+    menu_row, studio_bar, studio_btn, studio_card, studio_icon_btn, studio_segment_item,
+    studio_tag, studio_toggle, PillVariant,
+};
+use crate::ui::{ActiveMenu, SettingsTab, StudioApp};
+
+impl StudioApp {
+    /// Floating popup menu overlay for all dropdown selectors & action menus.
+    pub fn render_active_menu_overlay(
+        &self,
+        p: &StudioPalette,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let menu = self.active_menu.clone()?;
+        let speakers = self.speakers();
+
+        let card: Div = match menu {
+            ActiveMenu::Project => self.render_project_menu_card(p, cx),
+            ActiveMenu::Tools => self.render_tools_dropdown_card(p, cx),
+            ActiveMenu::SourceLang => {
+                let mut c = popup_card(210.0, p);
+                for (id, lbl) in SOURCE_LANGUAGES {
+                    let active = self.source_lang == *id;
+                    let id_owned = (*id).to_string();
+                    c = c.child(
+                        menu_row(
+                            SharedString::from(format!("sl-{id}")),
+                            if active { format!("✓ {lbl}") } else { (*lbl).to_string() },
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.source_lang = id_owned.clone();
+                            this.active_menu = None;
+                            cx.notify();
+                        })),
+                    );
+                }
+                c
+            }
+            ActiveMenu::AsrBackend => {
+                let mut c = popup_card(230.0, p);
+                for b in AsrBackend::ALL {
+                    let active = self.asr_backend == b;
+                    c = c.child(
+                        menu_row(
+                            SharedString::from(format!("ab-{}", b.as_str())),
+                            if active {
+                                format!("✓ {}", b.label())
+                            } else {
+                                b.label().to_string()
+                            },
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.asr_backend = b;
+                            this.sync_cloud_asr_inputs(window, cx);
+                            this.active_menu = None;
+                            cx.notify();
+                        })),
+                    );
+                }
+                c
+            }
+            ActiveMenu::AsrModel => {
+                let mut c = popup_card(240.0, p);
+                for m in ASR_LOCAL_MODELS {
+                    let active = self.asr_model == m.value;
+                    let val = m.value.to_string();
+                    c = c.child(
+                        menu_row(
+                            SharedString::from(format!("am-{}", m.value)),
+                            if active {
+                                format!("✓ {}", m.label)
+                            } else {
+                                m.label.to_string()
+                            },
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.asr_model = val.clone();
+                            this.active_menu = None;
+                            cx.notify();
+                        })),
+                    );
+                }
+                c
+            }
+            ActiveMenu::TranslateBackend => {
+                let mut c = popup_card(230.0, p);
+                for (id, lbl) in TRANSLATE_BACKENDS {
+                    let active = self.translate_backend == *id;
+                    let id_s = (*id).to_string();
+                    c = c.child(
+                        menu_row(
+                            SharedString::from(format!("trb-{id}")),
+                            if active { format!("✓ {lbl}") } else { (*lbl).to_string() },
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.translate_backend = id_s.clone();
+                            this.active_menu = None;
+                            cx.notify();
+                        })),
+                    );
+                }
+                c
+            }
+            ActiveMenu::TtsBackend => {
+                let mut c = popup_card(210.0, p);
+                for (id, lbl) in TTS_BACKENDS {
+                    let active = self.tts_backend == *id;
+                    let id_s = (*id).to_string();
+                    c = c.child(
+                        menu_row(
+                            SharedString::from(format!("ttsb-{id}")),
+                            if active { format!("✓ {lbl}") } else { (*lbl).to_string() },
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.tts_backend = id_s.clone();
+                            this.active_menu = None;
+                            cx.notify();
+                        })),
+                    );
+                }
+                c
+            }
+            ActiveMenu::MixPresets => {
+                popup_card(280.0, p)
+                    .child(menu_header("QUICK MIX PRESETS", p))
+                    .child(
+                        menu_row(
+                            "mp-clean",
+                            "Clean Khmer Voice (0% Original)",
+                            self.running,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.bg_volume = 0.0;
+                            this.duck = false;
+                            this.remove_vocals = false;
+                            this.active_menu = None;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        menu_row(
+                            "mp-music",
+                            "Music Bed (25% · Mute Speech · Duck)",
+                            self.running,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.bg_volume = 0.25;
+                            this.remove_vocals = true;
+                            this.duck = true;
+                            this.active_menu = None;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        menu_row(
+                            "mp-bal",
+                            "Balanced Original (15% · Auto-Duck)",
+                            self.running,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.bg_volume = 0.15;
+                            this.remove_vocals = false;
+                            this.duck = true;
+                            this.active_menu = None;
+                            cx.notify();
+                        })),
+                    )
+            }
+            ActiveMenu::SubFormat => {
+                let mut c = popup_card(180.0, p);
+                for (val, lbl) in [("none", "None"), ("srt", "Export .SRT"), ("vtt", "Export .VTT")] {
+                    let active = self.subtitle_format == val;
+                    let v_s = val.to_string();
+                    c = c.child(
+                        menu_row(
+                            SharedString::from(format!("sf-{val}")),
+                            if active { format!("✓ {lbl}") } else { lbl.to_string() },
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.subtitle_format = v_s.clone();
+                            this.active_menu = None;
+                            cx.notify();
+                        })),
+                    );
+                }
+                c
+            }
+            ActiveMenu::SubFontSize => {
+                let mut c = popup_card(160.0, p);
+                for sz in [16u32, 20, 24, 28, 34] {
+                    let active = self.subtitle_font_size == sz;
+                    c = c.child(
+                        menu_row(
+                            SharedString::from(format!("sfs-{sz}")),
+                            if active { format!("✓ {sz} px") } else { format!("{sz} px") },
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.subtitle_font_size = sz;
+                            this.active_menu = None;
+                            cx.notify();
+                        })),
+                    );
+                }
+                c
+            }
+            ActiveMenu::SubMargin => {
+                let mut c = popup_card(170.0, p);
+                for (mg, lbl) in [(16u32, "Low (16 px)"), (28, "Standard (28 px)"), (52, "Mid (52 px)"), (84, "High (84 px)")] {
+                    let active = self.subtitle_margin_v == mg;
+                    c = c.child(
+                        menu_row(
+                            SharedString::from(format!("smg-{mg}")),
+                            if active { format!("✓ {lbl}") } else { lbl.to_string() },
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.subtitle_margin_v = mg;
+                            this.active_menu = None;
+                            cx.notify();
+                        })),
+                    );
+                }
+                c
+            }
+            ActiveMenu::SpeakerVoice(spk) => {
+                let current = self
+                    .speaker_voices
+                    .get(&spk)
+                    .map(|s| s.as_str())
+                    .unwrap_or(&self.tts_voice);
+                let mut c = popup_card(240.0, p).child(menu_header(&format!("VOICE FOR {spk}"), p));
+                for v in EDGE_VOICES {
+                    let active = current == v.id;
+                    let vid = v.id.to_string();
+                    let s_name = spk.clone();
+                    c = c.child(
+                        menu_row(
+                            SharedString::from(format!("sv-{}-{}", spk, v.id)),
+                            if active {
+                                format!("✓ {}", v.label)
+                            } else {
+                                v.label.to_string()
+                            },
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.speaker_voices_edited = true;
+                            this.speaker_voices.insert(s_name.clone(), vid.clone());
+                            this.active_menu = None;
+                            cx.notify();
+                        })),
+                    );
+                }
+                c
+            }
+            ActiveMenu::MergeSpeaker(src_spk) => {
+                let mut c = popup_card(230.0, p)
+                    .child(menu_header(&format!("MERGE {src_spk} INTO"), p));
+                for dst in &speakers {
+                    if dst == &src_spk {
+                        continue;
+                    }
+                    let src_c = src_spk.clone();
+                    let dst_c = dst.clone();
+                    c = c.child(
+                        menu_row(
+                            SharedString::from(format!("ms-{src_spk}-{dst}")),
+                            format!("→ {dst}"),
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let (next, moved) = merge_speaker_in_segments(&this.segments, &src_c, &dst_c);
+                            if moved > 0 {
+                                this.push_undo_snapshot();
+                                this.segments = next;
+                            }
+                            this.custom_speakers.retain(|s| s != &src_c);
+                            this.speaker_voices.remove(&src_c);
+                            if this.speaker_filter.as_deref() == Some(src_c.as_str()) {
+                                this.speaker_filter = Some(dst_c.clone());
+                            }
+                            this.active_menu = None;
+                            this.status_label = format!("Merged {src_c} into {dst_c} ({moved} lines)");
+                            cx.notify();
+                        })),
+                    );
+                }
+                c
+            }
+            ActiveMenu::VoiceCast => {
+                let mut c = popup_card(270.0, p)
+                    .child(
+                        menu_row("vc-save", "💾 Save Current Cast…", false, false, p).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.active_menu = None;
+                                this.save_profile_input
+                                    .update(cx, |i, cx| i.set_value("", window, cx));
+                                this.show_save_profile_modal = true;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(div().h(px(1.0)).my(px(4.0)).bg(p.border))
+                    .child(menu_header("BUILT-IN KHMER CASTS", p));
+
+                for prof in builtin_voice_casts() {
+                    let p_clone = prof.clone();
+                    c = c.child(
+                        menu_row(
+                            SharedString::from(format!("vc-bi-{}", prof.id)),
+                            prof.name.clone(),
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.speaker_voices_edited = true;
+                            this.tts_voice = p_clone.default_voice.clone();
+                            this.speaker_voices = p_clone.speaker_voices.clone();
+                            for k in p_clone.speaker_voices.keys() {
+                                if !this.custom_speakers.contains(k) {
+                                    this.custom_speakers.push(k.clone());
+                                }
+                            }
+                            this.active_menu = None;
+                            this.status_label = format!("Applied cast \"{}\"", p_clone.name);
+                            cx.notify();
+                        })),
+                    );
+                }
+                if !self.voice_profiles.is_empty() {
+                    c = c
+                        .child(div().h(px(1.0)).my(px(4.0)).bg(p.border))
+                        .child(menu_header("SAVED CASTS", p));
+                    for prof in &self.voice_profiles {
+                        let p_clone = prof.clone();
+                        let del_id = prof.id.clone();
+                        c = c.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    menu_row(
+                                        SharedString::from(format!("vc-sv-{}", prof.id)),
+                                        format!("{} ({} spk)", prof.name, prof.speaker_voices.len()),
+                                        false,
+                                        false,
+                                        p,
+                                    )
+                                    .flex_1()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.speaker_voices_edited = true;
+                                        this.tts_voice = p_clone.default_voice.clone();
+                                        this.speaker_voices = p_clone.speaker_voices.clone();
+                                        this.active_menu = None;
+                                        this.status_label =
+                                            format!("Applied cast \"{}\"", p_clone.name);
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    studio_icon_btn(
+                                        SharedString::from(format!("vc-del-{}", prof.id)),
+                                        "✕",
+                                        PillVariant::Subtle,
+                                        false,
+                                        p,
+                                    )
+                                    .h(px(22.0))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.voice_profiles.retain(|x| x.id != del_id);
+                                        this.storage.save_voice_profiles(&this.voice_profiles);
+                                        cx.notify();
+                                    })),
+                                ),
+                        );
+                    }
+                }
+                c
+            }
+            ActiveMenu::RowSpeaker(idx) => {
+                let current = self
+                    .segments
+                    .get(idx)
+                    .map(|s| s.speaker.as_str())
+                    .unwrap_or("SPEAKER_00");
+                let mut c = popup_card(190.0, p)
+                    .child(menu_header(&format!("LINE #{} SPEAKER", idx + 1), p));
+                for spk in &speakers {
+                    let active = current == spk;
+                    let s_owned = spk.clone();
+                    c = c.child(
+                        menu_row(
+                            SharedString::from(format!("rs-{idx}-{spk}")),
+                            if active { format!("✓ {spk}") } else { spk.clone() },
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if idx < this.segments.len() {
+                                this.push_undo_snapshot();
+                                this.segments[idx].speaker = s_owned.clone();
+                                this.preview_meta.remove(&idx);
+                            }
+                            this.active_menu = None;
+                            cx.notify();
+                        })),
+                    );
+                }
+                c
+            }
+            ActiveMenu::RowActions(idx) => {
+                let seg = self.segments.get(idx).cloned();
+                let slot_dur = seg.as_ref().map(|s| s.end - s.start).unwrap_or(0.0);
+                let has_km = seg.as_ref().is_some_and(|s| !s.km_text.trim().is_empty());
+                let has_src = seg.as_ref().is_some_and(|s| !s.source_text.trim().is_empty());
+                let start = seg.as_ref().map(|s| s.start).unwrap_or(0.0);
+                let has_tuning = seg
+                    .as_ref()
+                    .is_some_and(|s| s.rate.unwrap_or(0) != 0 || s.pitch.unwrap_or(0) != 0);
+
+                popup_card(230.0, p)
+                    .child(menu_header(&format!("LINE #{} ACTIONS", idx + 1), p))
+                    .child(
+                        menu_row("ra-prev", "▶ Preview Khmer TTS", !has_km, false, p).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.active_menu = None;
+                                this.preview_segment(idx, cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        menu_row(
+                            "ra-retrans",
+                            format!("↻ Re-translate Line ({})", self.translate_backend),
+                            !has_src || self.translated_json_path.is_empty(),
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.active_menu = None;
+                            this.retranslate(Some(vec![idx]), None, cx);
+                        })),
+                    )
+                    .child(
+                        menu_row("ra-seek", format!("◎ Seek Playhead ({start:.1}s)"), false, false, p)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.active_menu = None;
+                                this.seek_video(start, cx);
+                            })),
+                    )
+                    .child(div().h(px(1.0)).my(px(4.0)).bg(p.border))
+                    .child(
+                        menu_row("ra-add", "+ Insert Line Below", false, false, p).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.active_menu = None;
+                                this.add_segment_after(idx, window, cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        menu_row("ra-split", "✂ Split Line", slot_dur < 0.4, false, p).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.active_menu = None;
+                                this.split_segment(idx, window, cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        menu_row(
+                            "ra-merge",
+                            "⇄ Merge with Next",
+                            idx + 1 >= self.segments.len(),
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.active_menu = None;
+                            this.merge_segment_with_next(idx, window, cx);
+                        })),
+                    )
+                    .child(
+                        menu_row("ra-reset", "↺ Reset Rate / Pitch", !has_tuning, false, p)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(s) = this.segments.get_mut(idx) {
+                                    s.rate = Some(0);
+                                    s.pitch = Some(0);
+                                    this.preview_meta.remove(&idx);
+                                }
+                                this.active_menu = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().h(px(1.0)).my(px(4.0)).bg(p.border))
+                    .child(
+                        menu_row("ra-del", "✕ Delete Line", self.segments.len() <= 1, true, p)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.active_menu = None;
+                                this.remove_segment(idx, window, cx);
+                            })),
+                    )
+            }
+            ActiveMenu::EmbeddedSubTrack => {
+                let mut c = popup_card(240.0, p);
+                for s in self.embedded_subs.iter().filter(|s| s.is_text) {
+                    let si = s.stream_index;
+                    let lbl = format!(
+                        "#{} {} ({}){}",
+                        si,
+                        if s.language.is_empty() { "und" } else { &s.language },
+                        s.codec_name,
+                        if s.title.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" - {}", s.title)
+                        }
+                    );
+                    c = c.child(
+                        menu_row(
+                            SharedString::from(format!("emb-tr-{si}")),
+                            lbl,
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected_sub_stream = si;
+                            this.active_menu = None;
+                            cx.notify();
+                        })),
+                    );
+                }
+                c
+            }
+            ActiveMenu::PlaybackRate => {
+                let mut c = popup_card(120.0, p);
+                for r in [0.75, 1.0, 1.25, 1.5] {
+                    c = c.child(
+                        menu_row(
+                            SharedString::from(format!("pr-{r}")),
+                            format!("{r}x"),
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_playback_rate(r, cx);
+                            this.active_menu = None;
+                        })),
+                    );
+                }
+                c
+            }
+        };
+
+        Some(
+            div()
+                .id("menu-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(neutral_overlay(0.18))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.active_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(card),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_tools_dropdown_card(&self, p: &StudioPalette, cx: &mut Context<Self>) -> Div {
+        let warn_cnt = self.warning_indices().len();
+        let fast_indices = get_fast_line_indices(&self.segments, &self.preview_meta);
+        let fast_cnt = fast_indices.len();
+        let has_segs = !self.segments.is_empty();
+        let has_media = !self.finished_video.is_empty() || !self.video_path.is_empty();
+
+        popup_card(270.0, p)
+            .child(
+                menu_row(
+                    "tm-glossary",
+                    format!("📖 Glossary ({})", self.glossary_map().len()),
+                    self.running || self.retranslating,
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.active_menu = None;
+                    this.show_glossary_modal = true;
+                    cx.notify();
+                })),
+            )
+            .child(
+                menu_row(
+                    "tm-autofit",
+                    format!("↔ Auto-Fit Tight Gaps ({warn_cnt})"),
+                    self.running || self.retranslating || warn_cnt == 0,
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.active_menu = None;
+                    this.auto_fit_warnings(cx);
+                })),
+            )
+            .child(
+                menu_row(
+                    "tm-shorten",
+                    format!("✂ Shorten Fast Lines ({fast_cnt})"),
+                    self.running
+                        || self.retranslating
+                        || fast_cnt == 0
+                        || self.translated_json_path.is_empty(),
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.active_menu = None;
+                    this.retranslate(Some(fast_indices.clone()), Some(LlmTone::Concise), cx);
+                })),
+            )
+            .child(
+                menu_row(
+                    "tm-retrans-all",
+                    format!("↻ Re-translate All ({})", self.translate_backend),
+                    self.running
+                        || self.retranslating
+                        || !has_segs
+                        || self.translated_json_path.is_empty(),
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.active_menu = None;
+                    this.retranslate(None, None, cx);
+                })),
+            )
+            .child(div().h(px(1.0)).my(px(4.0)).bg(p.border))
+            .child(
+                menu_row("tm-add-line", "+ Add Line Below", self.running, false, p).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.active_menu = None;
+                        let target = this
+                            .active_index
+                            .unwrap_or_else(|| this.segments.len().saturating_sub(1));
+                        this.add_segment_after(target, window, cx);
+                    }),
+                ),
+            )
+            .child(
+                menu_row(
+                    "tm-split-line",
+                    "✂ Split Selected Line",
+                    self.running || self.active_index.is_none(),
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.active_menu = None;
+                    if let Some(idx) = this.active_index {
+                        this.split_segment(idx, window, cx);
+                    }
+                })),
+            )
+            .child(
+                menu_row(
+                    "tm-merge-next",
+                    "⇄ Merge with Next Line",
+                    self.running
+                        || self
+                            .active_index
+                            .map(|i| i + 1 >= self.segments.len())
+                            .unwrap_or(true),
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.active_menu = None;
+                    if let Some(idx) = this.active_index {
+                        this.merge_segment_with_next(idx, window, cx);
+                    }
+                })),
+            )
+            .child(div().h(px(1.0)).my(px(4.0)).bg(p.border))
+            .child(menu_header("EXPORTS", p))
+            .child(
+                menu_row(
+                    "tm-exp-srt",
+                    "Export .SRT Subtitles",
+                    self.running || !has_segs || self.translated_json_path.is_empty(),
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.active_menu = None;
+                    this.export_subtitles_now("srt", cx);
+                })),
+            )
+            .child(
+                menu_row(
+                    "tm-exp-vtt",
+                    "Export .VTT Subtitles",
+                    self.running || !has_segs || self.translated_json_path.is_empty(),
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.active_menu = None;
+                    this.export_subtitles_now("vtt", cx);
+                })),
+            )
+            .child(
+                menu_row("tm-exp-mp3", "Export Audio (.MP3)", self.running || !has_media, false, p)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.active_menu = None;
+                        this.export_audio_now("mp3", cx);
+                    })),
+            )
+            .child(
+                menu_row("tm-exp-wav", "Export Audio (.WAV 48 kHz)", self.running || !has_media, false, p)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.active_menu = None;
+                        this.export_audio_now("wav", cx);
+                    })),
+            )
+            .child(
+                menu_row(
+                    "tm-exp-short",
+                    "Export 9:16 Vertical Short (TikTok/Reels)",
+                    self.running || !has_media,
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.active_menu = None;
+                    this.export_vertical_short_now(cx);
+                })),
+            )
+    }
+
+    /// Renders all open drawers, modals, and popovers above the studio shell.
+    pub fn render_overlays(
+        &self,
+        p: &StudioPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut layers = Vec::new();
+
+        if let Some(idx) = self.tuning_row_idx {
+            if let Some(el) = self.render_line_tuning_modal(idx, p, cx) {
+                layers.push(el);
+            }
+        }
+        if self.show_logs_drawer {
+            layers.push(self.render_logs_drawer(p, cx));
+        }
+        if self.show_batch_drawer {
+            layers.push(self.render_batch_drawer(p, cx));
+        }
+        if self.show_glossary_modal {
+            layers.push(self.render_glossary_modal(p, cx));
+        }
+        if self.show_settings_modal {
+            layers.push(self.render_settings_modal(p, window, cx));
+        }
+        if self.show_setup_wizard {
+            layers.push(self.render_setup_wizard(p, cx));
+        }
+        if self.show_save_profile_modal {
+            layers.push(self.render_save_profile_modal(p, cx));
+        }
+        if self.show_update_modal {
+            if let Some(el) = self.render_update_modal(p, cx) {
+                layers.push(el);
+            }
+        }
+
+        layers
+    }
+
+    fn render_line_tuning_modal(
+        &self,
+        idx: usize,
+        p: &StudioPalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let seg = self.segments.get(idx)?;
+        let rate = seg.rate.unwrap_or(0);
+        let pitch = seg.pitch.unwrap_or(0);
+
+        Some(
+            modal_shell(
+                "tune-modal",
+                360.0,
+                &format!("Line #{} Speech Tuning", idx + 1),
+                p,
+                cx.listener(|this, _, _, cx| {
+                    this.tuning_row_idx = None;
+                    cx.notify();
+                }),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_size(px(12.5)).child(format!(
+                                "Speed delta: {}{}%",
+                                if rate >= 0 { "+" } else { "" },
+                                rate
+                            )))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(4.0))
+                                    .child(
+                                        studio_btn("tune-r-dec", "-5%", PillVariant::Default, rate <= -30, p)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(s) = this.segments.get_mut(idx) {
+                                                    s.rate = Some((s.rate.unwrap_or(0) - 5).max(-30));
+                                                    this.preview_meta.remove(&idx);
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        studio_btn("tune-r-inc", "+5%", PillVariant::Default, rate >= 40, p)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(s) = this.segments.get_mut(idx) {
+                                                    s.rate = Some((s.rate.unwrap_or(0) + 5).min(40));
+                                                    this.preview_meta.remove(&idx);
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .when(self.tts_backend == "edge", |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_size(px(12.5)).child(format!(
+                                    "Pitch delta: {}{}Hz",
+                                    if pitch >= 0 { "+" } else { "" },
+                                    pitch
+                                )))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(4.0))
+                                        .child(
+                                            studio_btn("tune-p-dec", "-2Hz", PillVariant::Default, pitch <= -20, p)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(s) = this.segments.get_mut(idx) {
+                                                        s.pitch = Some((s.pitch.unwrap_or(0) - 2).max(-20));
+                                                        this.preview_meta.remove(&idx);
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        )
+                                        .child(
+                                            studio_btn("tune-p-inc", "+2Hz", PillVariant::Default, pitch >= 20, p)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(s) = this.segments.get_mut(idx) {
+                                                        s.pitch = Some((s.pitch.unwrap_or(0) + 2).min(20));
+                                                        this.preview_meta.remove(&idx);
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        ),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                studio_btn("tune-reset", "Reset to 0", PillVariant::Default, rate == 0 && pitch == 0, p)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(s) = this.segments.get_mut(idx) {
+                                            s.rate = Some(0);
+                                            s.pitch = Some(0);
+                                            this.preview_meta.remove(&idx);
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                studio_btn("tune-preview", "▶ Preview Line", PillVariant::Primary, false, p)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.preview_segment(idx, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element(),
+        )
+    }
+
+    fn render_logs_drawer(&self, p: &StudioPalette, cx: &mut Context<Self>) -> AnyElement {
+        let mut lines_box = div()
+            .id("logs-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(12.0))
+            .bg(p.bg_root)
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .text_size(px(11.5))
+            .text_color(p.text_muted);
+
+        if self.logs.is_empty() {
+            lines_box = lines_box.child("Python & FFmpeg output will stream here when a stage runs…");
+        } else {
+            for line in self.logs.iter().rev().take(250).rev() {
+                lines_box = lines_box.child(line.clone());
+            }
+        }
+
+        div()
+            .id("logs-drawer-wrap")
+            .absolute()
+            .inset_0()
+            .bg(neutral_overlay(0.35))
+            .flex()
+            .flex_col()
+            .justify_end()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.show_logs_drawer = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .h(px(280.0))
+                    .w_full()
+                    .bg(p.bg_panel)
+                    .border_t_1()
+                    .border_color(p.border_bright)
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .h(px(42.0))
+                            .px(px(14.0))
+                            .border_b_1()
+                            .border_color(p.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("Pipeline Logs & Output"),
+                                    )
+                                    .when(!self.finished_subtitles.is_empty(), |d| {
+                                        d.child(studio_tag(
+                                            get_base_name(&self.finished_subtitles),
+                                            p.info,
+                                            p.info_bg,
+                                            p.info_border,
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        studio_btn("logs-copy", "Copy", PillVariant::Default, self.logs.is_empty(), p)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    this.logs.join("\n"),
+                                                ));
+                                                this.status_label = "Copied logs to clipboard".into();
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        studio_btn("logs-clear", "Clear", PillVariant::Default, self.logs.is_empty(), p)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.logs.clear();
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        studio_icon_btn("logs-close", "✕", PillVariant::Subtle, false, p)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_logs_drawer = false;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(lines_box),
+            )
+            .into_any_element()
+    }
+
+    fn render_batch_drawer(&self, p: &StudioPalette, cx: &mut Context<Self>) -> AnyElement {
+        let pending = self
+            .batch_queue
+            .iter()
+            .filter(|i| i.status == BatchItemStatus::Pending)
+            .count();
+        let done = self
+            .batch_queue
+            .iter()
+            .filter(|i| i.status == BatchItemStatus::Done)
+            .count();
+        let errors = self
+            .batch_queue
+            .iter()
+            .filter(|i| i.status == BatchItemStatus::Error)
+            .count();
+        let pct = if self.batch_queue.is_empty() {
+            0.0
+        } else {
+            done as f32 / self.batch_queue.len() as f32
+        };
+
+        let mut list = div()
+            .id("batch-list-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0));
+
+        if self.batch_queue.is_empty() {
+            list = list.child(
+                div()
+                    .py(px(40.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("No episodes queued yet"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(p.text_dim)
+                            .text_center()
+                            .child("Click Import Folder to queue all videos in a folder, or Add Videos to pick clips."),
+                    )
+                    .child(
+                        studio_btn("batch-empty-imp", "Import Folder", PillVariant::Primary, false, p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.import_batch_folder(cx);
+                            })),
+                    ),
+            );
+        } else {
+            for (idx, item) in self.batch_queue.iter().enumerate() {
+                let is_loaded = self.video_path == item.video_path;
+                let item_clone = item.clone();
+                let id_retry = item.id.clone();
+                let id_rm = item.id.clone();
+                let reveal_target = if self.batch_mode == "prepare" {
+                    item.translated_json
+                        .clone()
+                        .unwrap_or_else(|| item.output_path.clone())
+                } else {
+                    item.output_path.clone()
+                };
+
+                let status_tag = match item.status {
+                    BatchItemStatus::Pending => studio_tag("Pending", p.text_dim, p.bg_panel, p.border),
+                    BatchItemStatus::Running => studio_tag("Dubbing…", p.primary, p.primary_bg, p.primary_border),
+                    BatchItemStatus::Done => studio_tag("Done ✓", p.success, p.success_bg, p.success_border),
+                    BatchItemStatus::Error => studio_tag("Failed", p.error, p.error_bg, p.error_border),
+                };
+
+                list = list.child(
+                    studio_card(p)
+                        .when(item.status == BatchItemStatus::Running || is_loaded, |d| {
+                            d.border_color(p.primary_border)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(studio_tag(
+                                            format!("Ep {}", idx + 1),
+                                            if is_loaded { p.info } else { p.text_muted },
+                                            p.bg_panel,
+                                            p.border,
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .whitespace_nowrap()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(item.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(p.text_dim)
+                                                .child(format_file_size(item.size_bytes)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .whitespace_nowrap()
+                                                .text_size(px(11.0))
+                                                .text_color(p.text_dim)
+                                                .child(format!("→ {}", get_base_name(&item.output_path))),
+                                        )
+                                        .child(status_tag),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    studio_icon_btn(
+                                        SharedString::from(format!("bi-open-{idx}")),
+                                        "▶",
+                                        if is_loaded { PillVariant::PrimaryGhost } else { PillVariant::Default },
+                                        self.running && item.status == BatchItemStatus::Running,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_video_file(item_clone.video_path.clone(), cx);
+                                        if let Some(tj) = &item_clone.translated_json {
+                                            this.load_translated_json_from_path(tj.clone(), cx);
+                                        }
+                                        if item_clone.status == BatchItemStatus::Done
+                                            && std::path::Path::new(&item_clone.output_path).is_file()
+                                        {
+                                            this.finished_video = item_clone.output_path.clone();
+                                        }
+                                        this.show_batch_drawer = false;
+                                        cx.notify();
+                                    })),
+                                )
+                                .when(item.status == BatchItemStatus::Done, |d| {
+                                    d.child(
+                                        studio_icon_btn(
+                                            SharedString::from(format!("bi-rev-{idx}")),
+                                            "↗",
+                                            PillVariant::Default,
+                                            false,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Err(e) = backend::reveal_in_file_manager(&reveal_target) {
+                                                this.error_msg = e;
+                                                cx.notify();
+                                            }
+                                        })),
+                                    )
+                                })
+                                .when(
+                                    matches!(item.status, BatchItemStatus::Done | BatchItemStatus::Error)
+                                        && !self.batch_running,
+                                    |d| {
+                                        d.child(
+                                            studio_icon_btn(
+                                                SharedString::from(format!("bi-ret-{idx}")),
+                                                "↺",
+                                                PillVariant::Default,
+                                                false,
+                                                p,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(it) = this.batch_queue.iter_mut().find(|x| x.id == id_retry) {
+                                                    it.status = BatchItemStatus::Pending;
+                                                    it.error = None;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                        )
+                                    },
+                                )
+                                .child(
+                                    studio_icon_btn(
+                                        SharedString::from(format!("bi-rm-{idx}")),
+                                        "✕",
+                                        PillVariant::DangerGhost,
+                                        item.status == BatchItemStatus::Running,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.batch_queue.retain(|x| x.id != id_rm);
+                                        cx.notify();
+                                    })),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .id("batch-drawer-bg")
+            .absolute()
+            .inset_0()
+            .bg(neutral_overlay(0.4))
+            .flex()
+            .justify_end()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.show_batch_drawer = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(520.0))
+                    .h_full()
+                    .bg(p.bg_panel)
+                    .border_l_1()
+                    .border_color(p.border_bright)
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Header
+                    .child(
+                        div()
+                            .h(px(48.0))
+                            .px(px(14.0))
+                            .border_b_1()
+                            .border_color(p.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("Batch Folder Queue"),
+                                    )
+                                    .when(!self.batch_queue.is_empty(), |d| {
+                                        d.child(studio_tag(
+                                            format!("{} ep", self.batch_queue.len()),
+                                            p.info,
+                                            p.info_bg,
+                                            p.info_border,
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        studio_btn("batch-imp-dir", "Import Folder", PillVariant::Default, self.batch_running, p)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.import_batch_folder(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        studio_btn("batch-add-vids", "+ Videos", PillVariant::Default, self.batch_running, p)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.add_batch_videos(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        studio_icon_btn("batch-close", "✕", PillVariant::Subtle, false, p)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_batch_drawer = false;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    // Settings bar
+                    .child(
+                        div()
+                            .p(px(12.0))
+                            .border_b_1()
+                            .border_color(p.border)
+                            .bg(p.bg_elevated)
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(div().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).child("Pipeline Mode"))
+                                    .child(
+                                        div()
+                                            .p(px(2.0))
+                                            .rounded(px(7.0))
+                                            .bg(p.bg_segmented)
+                                            .flex()
+                                            .gap(px(2.0))
+                                            .child(
+                                                studio_segment_item("bm-full", "Full Dub (M1–M4)", self.batch_mode == "full", self.batch_running, p)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.batch_mode = "full".into();
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                studio_segment_item("bm-prep", "Prepare (M1–M2)", self.batch_mode == "prepare", self.batch_running, p)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.batch_mode = "prepare".into();
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(div().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).child("Output Folder"))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(p.text_dim)
+                                                    .child(if self.batch_output_dir.is_empty() {
+                                                        "Same as source video".to_string()
+                                                    } else {
+                                                        get_base_name(&self.batch_output_dir)
+                                                    }),
+                                            )
+                                            .child(
+                                                studio_btn("bm-out-dir", "Choose", PillVariant::Default, self.batch_running, p)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.pick_batch_output_dir(cx);
+                                                    })),
+                                            )
+                                            .when(!self.batch_output_dir.is_empty(), |d| {
+                                                d.child(
+                                                    studio_btn("bm-out-clr", "Reset", PillVariant::Subtle, self.batch_running, p)
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.batch_output_dir.clear();
+                                                            for it in &mut this.batch_queue {
+                                                                it.output_path = build_dub_output_path(&it.video_path, None);
+                                                            }
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .when(!self.batch_queue.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .justify_between()
+                                                .text_size(px(11.0))
+                                                .text_color(p.text_muted)
+                                                .child(format!("{pending} pending · {done} done · {errors} failed"))
+                                                .child(format!("{done}/{}", self.batch_queue.len())),
+                                        )
+                                        .child(studio_bar(pct, p.primary, p.border_bright, 5.0)),
+                                )
+                            }),
+                    )
+                    .child(list)
+                    // Footer
+                    .child(
+                        div()
+                            .h(px(48.0))
+                            .px(px(14.0))
+                            .border_t_1()
+                            .border_color(p.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(6.0))
+                                    .child(if self.batch_running {
+                                        studio_btn("bm-stop", "Stop After Current", PillVariant::Danger, false, p)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.batch_stop.store(true, Ordering::Release);
+                                                cx.notify();
+                                            }))
+                                    } else {
+                                        studio_btn(
+                                            "bm-start",
+                                            format!("⚡ Start Batch ({pending})"),
+                                            PillVariant::Primary,
+                                            self.running || pending == 0,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.start_batch(cx);
+                                        }))
+                                    })
+                                    .when(errors > 0 && !self.batch_running, |d| {
+                                        d.child(
+                                            studio_btn("bm-retry-err", format!("Retry Failed ({errors})"), PillVariant::Default, false, p)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    for it in &mut this.batch_queue {
+                                                        if it.status == BatchItemStatus::Error {
+                                                            it.status = BatchItemStatus::Pending;
+                                                            it.error = None;
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(6.0))
+                                    .when(done > 0 && !self.batch_running, |d| {
+                                        d.child(
+                                            studio_btn("bm-clr-done", "Clear Done", PillVariant::Default, false, p)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.batch_queue.retain(|x| x.status != BatchItemStatus::Done);
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
+                                    .when(!self.batch_queue.is_empty() && !self.batch_running, |d| {
+                                        d.child(
+                                            studio_btn("bm-clr-all", "Clear All", PillVariant::DangerGhost, false, p)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.batch_queue.clear();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_glossary_modal(&self, p: &StudioPalette, cx: &mut Context<Self>) -> AnyElement {
+        let valid_count = self.glossary_map().len();
+
+        let mut list = div()
+            .id("glossary-scroll")
+            .max_h(px(240.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(6.0));
+
+        if self.glossary_entries.is_empty() {
+            list = list.child(
+                div()
+                    .py(px(18.0))
+                    .text_center()
+                    .text_size(px(12.0))
+                    .text_color(p.text_dim)
+                    .child("No glossary terms yet (e.g. Xiao Ming → សៀវមីង)"),
+            );
+        } else {
+            for entry in &self.glossary_entries {
+                let del_id = entry.id.clone();
+                list = list.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(p.bg_elevated)
+                        .border_1()
+                        .border_color(p.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .text_size(px(12.5))
+                                .child(entry.source.clone())
+                                .child(div().text_color(p.text_dim).child("→"))
+                                .child(div().font_weight(FontWeight::MEDIUM).text_color(p.primary).child(entry.target.clone())),
+                        )
+                        .child(
+                            studio_icon_btn(
+                                SharedString::from(format!("gl-del-{}", entry.id)),
+                                "✕",
+                                PillVariant::DangerGhost,
+                                false,
+                                p,
+                            )
+                            .h(px(22.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.glossary_entries.retain(|e| e.id != del_id);
+                                this.storage.save_glossary(&this.glossary_entries);
+                                cx.notify();
+                            })),
+                        ),
+                );
+            }
+        }
+
+        modal_shell(
+            "glossary-modal",
+            580.0,
+            &format!("Khmer Translation Glossary ({valid_count} active)"),
+            p,
+            cx.listener(|this, _, _, cx| {
+                this.show_glossary_modal = false;
+                cx.notify();
+            }),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(p.text_muted)
+                        .child("Lock character names, titles, or recurring phrases so every episode uses consistent Khmer wording."),
+                )
+                // Add new term row
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().flex_1().child(Input::new(&self.glossary_src_input).xsmall()))
+                        .child(div().text_color(p.text_dim).child("→"))
+                        .child(div().flex_1().child(Input::new(&self.glossary_dst_input).xsmall()))
+                        .child(
+                            studio_btn("gl-add", "+ Add", PillVariant::Primary, false, p).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    let src = this.glossary_src_input.read(cx).value().trim().to_string();
+                                    let dst = this.glossary_dst_input.read(cx).value().trim().to_string();
+                                    if src.is_empty() || dst.is_empty() {
+                                        return;
+                                    }
+                                    this.glossary_entries.push(GlossaryEntry {
+                                        id: format!("g-{}", chrono::Utc::now().timestamp_millis()),
+                                        source: src,
+                                        target: dst,
+                                    });
+                                    this.storage.save_glossary(&this.glossary_entries);
+                                    this.glossary_src_input
+                                        .update(cx, |i, cx| i.set_value("", window, cx));
+                                    this.glossary_dst_input
+                                        .update(cx, |i, cx| i.set_value("", window, cx));
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                )
+                .child(list)
+                .child(
+                    div()
+                        .pt(px(6.0))
+                        .border_t_1()
+                        .border_color(p.border)
+                        .flex()
+                        .justify_between()
+                        .child(
+                            studio_btn(
+                                "gl-apply",
+                                "Apply to Current Lines",
+                                PillVariant::Default,
+                                self.segments.is_empty() || valid_count == 0,
+                                p,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.apply_glossary_to_current(cx);
+                            })),
+                        )
+                        .child(
+                            studio_btn("gl-done", "Done", PillVariant::Primary, false, p)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_glossary_modal = false;
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        )
+        .into_any_element()
+    }
+
+    fn render_settings_modal(
+        &self,
+        p: &StudioPalette,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tabs = [
+            (SettingsTab::General, "Studio & Defaults"),
+            (SettingsTab::Paths, "Project & Paths"),
+            (SettingsTab::Asr, "Cloud ASR"),
+            (SettingsTab::Llm, "AI LLM"),
+            (SettingsTab::Runtime, "Runtime & Updates"),
+        ];
+
+        let mut tab_bar = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .pb(px(8.0))
+            .border_b_1()
+            .border_color(p.border);
+        for (tab, lbl) in tabs {
+            let active = self.settings_tab == tab;
+            tab_bar = tab_bar.child(
+                studio_btn(
+                    SharedString::from(format!("stab-{lbl}")),
+                    lbl,
+                    if active { PillVariant::PrimaryGhost } else { PillVariant::Subtle },
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.settings_tab = tab;
+                    if tab == SettingsTab::Asr {
+                        this.sync_cloud_asr_inputs(window, cx);
+                    } else if tab == SettingsTab::Llm {
+                        this.sync_llm_inputs(window, cx);
+                    }
+                    cx.notify();
+                })),
+            );
+        }
+
+        let body: AnyElement = match self.settings_tab {
+            SettingsTab::General => div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    studio_card(p)
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child("Appearance"))
+                                .child(
+                                    studio_btn(
+                                        "set-theme-btn",
+                                        if self.theme == ThemeMode::Dark {
+                                            "Dark Mode (Switch to Light)"
+                                        } else {
+                                            "Light Mode (Switch to Dark)"
+                                        },
+                                        PillVariant::Default,
+                                        false,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_theme(window, cx);
+                                    })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_size(px(12.0)).child("Live Subtitle Overlay on Video Monitor"))
+                                .child(
+                                    studio_toggle("set-sub-ov", self.show_subtitle_overlay, false, p).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.show_subtitle_overlay = !this.show_subtitle_overlay;
+                                            cx.notify();
+                                        }),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_size(px(12.0)).child("Compact Script Mode (Collapse Timeline)"))
+                                .child(
+                                    studio_toggle("set-dock-col", self.dock_collapsed, false, p).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.dock_collapsed = !this.dock_collapsed;
+                                            cx.notify();
+                                        }),
+                                    ),
+                                ),
+                        ),
+                )
+                .child(
+                    studio_card(p)
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child("Pipeline Defaults"))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(6.0))
+                                        .child(
+                                            studio_btn("set-save-def", "Save Current as Default", PillVariant::PrimaryGhost, self.running, p)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.save_studio_defaults(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            studio_btn("set-rst-def", "Reset Factory Defaults", PillVariant::Default, self.running, p)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.reset_studio_defaults(cx);
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(p.text_muted)
+                                .child(format!(
+                                    "Active: {} ({}) · {} → km · {} · {} · Voice: {}",
+                                    self.asr_backend.label(),
+                                    self.asr_model,
+                                    self.source_lang,
+                                    self.translate_backend,
+                                    self.tts_backend,
+                                    edge_voice_label(&self.tts_voice)
+                                )),
+                        ),
+                )
+                .into_any_element(),
+
+            SettingsTab::Paths => div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(path_row(
+                    "Input Video",
+                    &self.video_path,
+                    "path-pick-vid",
+                    "Browse",
+                    p,
+                    cx.listener(|this, _, _, cx| this.pick_video(cx)),
+                ))
+                .child(path_row(
+                    "Output MP4 Path",
+                    &self.output_path,
+                    "path-pick-out",
+                    "Browse",
+                    p,
+                    cx.listener(|this, _, _, cx| this.pick_output_path(cx)),
+                ))
+                .child(path_row(
+                    "Translated JSON",
+                    &self.translated_json_path,
+                    "path-pick-json",
+                    "Load JSON",
+                    p,
+                    cx.listener(|this, _, _, cx| this.pick_translated_json(cx)),
+                ))
+                .child(
+                    div()
+                        .pt(px(8.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(p.text_dim)
+                                .child(format!(
+                                    "{} recent projects · {} glossary terms",
+                                    self.recent_sessions.len(),
+                                    self.glossary_entries.len()
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(6.0))
+                                .child(
+                                    studio_btn("path-clr-rec", "Clear Recent", PillVariant::Default, self.recent_sessions.is_empty(), p)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.recent_sessions.clear();
+                                            this.storage.save_recent_sessions(&[]);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    studio_btn("path-clr-sess", "New Workspace", PillVariant::DangerGhost, self.running, p)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_session(cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+
+            SettingsTab::Asr => {
+                let active_cloud = self.active_cloud_asr_backend();
+                let mut prov_row = div().flex().gap(px(6.0));
+                for b in [AsrBackend::Groq, AsrBackend::Openai, AsrBackend::Gemini] {
+                    prov_row = prov_row.child(
+                        studio_btn(
+                            SharedString::from(format!("casr-{}", b.as_str())),
+                            b.label(),
+                            if active_cloud == b { PillVariant::PrimaryGhost } else { PillVariant::Default },
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.asr_backend = b;
+                            this.sync_cloud_asr_inputs(window, cx);
+                            cx.notify();
+                        })),
+                    );
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(prov_row)
+                    .child(field_input("Model Name", &self.asr_model_input, p))
+                    .child(field_input("Base URL", &self.asr_url_input, p))
+                    .child(field_input("API Key (stored locally in config dir)", &self.asr_key_input, p))
+                    .into_any_element()
+            }
+
+            SettingsTab::Llm => {
+                let mut prov_row = div().flex().gap(px(6.0));
+                for prov in LlmProvider::ALL {
+                    prov_row = prov_row.child(
+                        studio_btn(
+                            SharedString::from(format!("llmp-{}", prov.as_str())),
+                            prov.label(),
+                            if self.llm_config.provider == prov { PillVariant::PrimaryGhost } else { PillVariant::Default },
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.llm_config.provider = prov;
+                            this.llm_config.base_url = prov.default_base_url().into();
+                            this.llm_config.model = prov.default_model().into();
+                            this.storage.save_llm_config(&this.llm_config);
+                            this.sync_llm_inputs(window, cx);
+                            cx.notify();
+                        })),
+                    );
+                }
+                let mut tone_row = div().flex().flex_wrap().gap(px(5.0));
+                for t in LlmTone::ALL {
+                    tone_row = tone_row.child(
+                        studio_btn(
+                            SharedString::from(format!("llmt-{}", t.as_str())),
+                            t.label(),
+                            if self.llm_config.tone == t { PillVariant::PrimaryGhost } else { PillVariant::Default },
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.llm_config.tone = t;
+                            this.storage.save_llm_config(&this.llm_config);
+                            cx.notify();
+                        })),
+                    );
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(prov_row)
+                    .child(field_input("Model", &self.llm_model_input, p))
+                    .child(field_input("Base URL", &self.llm_url_input, p))
+                    .child(field_input("API Key", &self.llm_key_input, p))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(div().text_size(px(11.5)).text_color(p.text_muted).child("Khmer Dubbing Tone"))
+                            .child(tone_row),
+                    )
+                    .into_any_element()
+            }
+
+            SettingsTab::Runtime => {
+                let env_summary = self
+                    .env_status
+                    .as_ref()
+                    .map(|e| e.setup_hint.clone())
+                    .unwrap_or_else(|| "Checking environment…".into());
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        studio_card(p)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child("Khmer Dub Studio (GPUI Native)"))
+                                    .child(studio_tag(
+                                        format!("v{}", env!("CARGO_PKG_VERSION")),
+                                        p.primary,
+                                        p.primary_bg,
+                                        p.primary_border,
+                                    )),
+                            )
+                            .child(div().text_size(px(12.0)).text_color(p.text_muted).child(env_summary))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(6.0))
+                                    .pt(px(4.0))
+                                    .child(
+                                        studio_btn("rt-recheck", "Re-check Environment", PillVariant::Default, self.setup_checking, p)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.recheck_environment(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        studio_btn("rt-wizard", "Open Setup Wizard", PillVariant::PrimaryGhost, false, p)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_settings_modal = false;
+                                                this.show_setup_wizard = true;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        studio_btn(
+                                            "rt-updates",
+                                            if self.checking_update { "Checking…" } else { "Check for Updates" },
+                                            PillVariant::Default,
+                                            self.checking_update,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.check_updates(cx);
+                                        })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        modal_shell(
+            "settings-modal",
+            660.0,
+            "Studio Settings & Runtime",
+            p,
+            cx.listener(|this, _, _, cx| {
+                this.show_settings_modal = false;
+                cx.notify();
+            }),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(tab_bar)
+                .child(body),
+        )
+        .into_any_element()
+    }
+
+    fn render_setup_wizard(&self, p: &StudioPalette, cx: &mut Context<Self>) -> AnyElement {
+        let busy = self.setup_checking || self.setup_installing.is_some();
+        let env = self.env_status.as_ref();
+        let missing_core = env.map(|e| !e.pipeline_ok || !e.python_ok || !e.ffmpeg_ok).unwrap_or(true);
+        let can_install_py = env.is_some_and(|e| {
+            e.pipeline_ok && (!e.python_ok || !e.missing_packages.is_empty()) && e.runtime_mode != "bundled"
+        });
+        let can_cuda = env.is_some_and(|e| {
+            e.pipeline_ok && e.python_ok && !e.gpu_name.is_empty() && !e.cuda_ok && e.runtime_mode != "bundled"
+        });
+
+        let mut content = div().flex().flex_col().gap(px(10.0));
+        content = content.child(
+            div()
+                .p(px(8.0))
+                .rounded(px(6.0))
+                .bg(if missing_core { p.warning_bg } else { p.success_bg })
+                .border_1()
+                .border_color(if missing_core { p.warning_border } else { p.success_border })
+                .text_size(px(12.0))
+                .text_color(if missing_core { p.warning } else { p.success })
+                .child(
+                    env.map(|e| e.setup_hint.clone())
+                        .unwrap_or_else(|| "Checking Python, ML packages, pipeline scripts, and FFmpeg…".into()),
+                ),
+        );
+
+        if !self.setup_error.is_empty() {
+            content = content.child(
+                div()
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(p.error_bg)
+                    .border_1()
+                    .border_color(p.error_border)
+                    .text_size(px(11.5))
+                    .text_color(p.error)
+                    .child(self.setup_error.clone()),
+            );
+        }
+
+        if let Some(e) = env {
+            content = content.child(
+                studio_card(p)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(kv_row("Runtime Mode", &e.runtime_mode, p))
+                    .child(kv_row("Pipeline Scripts", if e.pipeline_ok { "OK" } else { "Missing" }, p))
+                    .child(kv_row(
+                        "Python Core",
+                        if e.python_ok { "Ready" } else if e.python_found { "Missing Packages" } else { "Not Found" },
+                        p,
+                    ))
+                    .child(kv_row(
+                        "GPU / CUDA",
+                        if e.cuda_ok {
+                            "CUDA Active"
+                        } else if !e.gpu_name.is_empty() {
+                            &e.gpu_name
+                        } else {
+                            "CPU Mode"
+                        },
+                        p,
+                    ))
+                    .child(kv_row(
+                        "FFmpeg / FFprobe",
+                        if e.ffmpeg_ok && e.ffprobe_ok { "OK" } else { "Missing" },
+                        p,
+                    ))
+                    .child(kv_row(
+                        "Missing Packages",
+                        if e.missing_packages.is_empty() {
+                            "All Installed".to_string()
+                        } else {
+                            e.missing_packages.join(", ")
+                        }
+                        .as_str(),
+                        p,
+                    ))
+                    .child(kv_row("Python Executable", &e.python_path, p)),
+            );
+        }
+
+        if !self.setup_logs.is_empty() {
+            let mut pre = div()
+                .id("setup-logs-scroll")
+                .max_h(px(150.0))
+                .overflow_y_scroll()
+                .p(px(8.0))
+                .rounded(px(6.0))
+                .bg(p.bg_root)
+                .border_1()
+                .border_color(p.border)
+                .text_size(px(11.0))
+                .text_color(p.text_muted)
+                .flex()
+                .flex_col()
+                .gap(px(2.0));
+            for l in self.setup_logs.iter().rev().take(60).rev() {
+                pre = pre.child(l.clone());
+            }
+            content = content.child(pre);
+        }
+
+        content = content.child(
+            div()
+                .pt(px(6.0))
+                .border_t_1()
+                .border_color(p.border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(6.0))
+                        .child(
+                            studio_btn("sw-recheck", "Re-check", PillVariant::Default, busy, p)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.recheck_environment(cx);
+                                })),
+                        )
+                        .when(can_install_py, |d| {
+                            d.child(
+                                studio_btn(
+                                    "sw-inst-py",
+                                    if self.setup_installing.as_deref() == Some("python") {
+                                        "Installing…"
+                                    } else {
+                                        "Install / Repair Python Packages"
+                                    },
+                                    PillVariant::Primary,
+                                    busy,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.install_python_deps(cx);
+                                })),
+                            )
+                        })
+                        .when(can_cuda, |d| {
+                            d.child(
+                                studio_btn(
+                                    "sw-inst-cuda",
+                                    if self.setup_installing.as_deref() == Some("cuda") {
+                                        "Installing CUDA…"
+                                    } else {
+                                        "⚡ Enable CUDA"
+                                    },
+                                    PillVariant::PrimaryGhost,
+                                    busy,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.install_cuda(cx);
+                                })),
+                            )
+                        }),
+                )
+                .child(
+                    studio_btn(
+                        "sw-done",
+                        if missing_core { "Continue Anyway" } else { "Done" },
+                        if missing_core { PillVariant::Default } else { PillVariant::Primary },
+                        self.setup_installing.is_some(),
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.setup_installing.is_none() {
+                            this.show_setup_wizard = false;
+                            cx.notify();
+                        }
+                    })),
+                ),
+        );
+
+        modal_shell(
+            "setup-wizard-modal",
+            620.0,
+            "Runtime & Dependency Setup Wizard",
+            p,
+            cx.listener(|this, _, _, cx| {
+                if this.setup_installing.is_none() {
+                    this.show_setup_wizard = false;
+                    cx.notify();
+                }
+            }),
+            content,
+        )
+        .into_any_element()
+    }
+
+    fn render_save_profile_modal(&self, p: &StudioPalette, cx: &mut Context<Self>) -> AnyElement {
+        modal_shell(
+            "save-cast-modal",
+            400.0,
+            "Save Voice Cast Profile",
+            p,
+            cx.listener(|this, _, _, cx| {
+                this.show_save_profile_modal = false;
+                cx.notify();
+            }),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(p.text_muted)
+                        .child(format!(
+                            "Save the current default voice and {} speaker assignment(s) for reuse.",
+                            self.speaker_voices.len()
+                        )),
+                )
+                .child(Input::new(&self.save_profile_input).xsmall())
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(6.0))
+                        .child(
+                            studio_btn("sc-cancel", "Cancel", PillVariant::Default, false, p)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_save_profile_modal = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            studio_btn("sc-save", "Save Cast", PillVariant::Primary, false, p)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let name = this.save_profile_input.read(cx).value().trim().to_string();
+                                    if name.is_empty() {
+                                        return;
+                                    }
+                                    let entry = VoiceCastProfile {
+                                        id: format!("cast-{}", chrono::Utc::now().timestamp_millis()),
+                                        name: name.clone(),
+                                        default_voice: this.tts_voice.clone(),
+                                        speaker_voices: this.speaker_voices.clone(),
+                                        updated_at: chrono::Utc::now().timestamp_millis(),
+                                    };
+                                    this.voice_profiles
+                                        .retain(|v| !v.name.eq_ignore_ascii_case(&name));
+                                    this.voice_profiles.insert(0, entry);
+                                    this.storage.save_voice_profiles(&this.voice_profiles);
+                                    this.show_save_profile_modal = false;
+                                    this.status_label = format!("Saved voice cast \"{name}\"");
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        )
+        .into_any_element()
+    }
+
+    fn render_update_modal(&self, p: &StudioPalette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let info = self.update_info.as_ref()?.clone();
+        if !info.update_available {
+            return None;
+        }
+        let ver_skip = info.latest_version.clone();
+        let rel_url = info.release_url.clone();
+
+        Some(
+            modal_shell(
+                "update-modal",
+                460.0,
+                &format!("Update Available · v{} → v{}", info.current_version, info.latest_version),
+                p,
+                cx.listener(|this, _, _, cx| {
+                    this.show_update_modal = false;
+                    cx.notify();
+                }),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(p.text_muted)
+                            .child(format!(
+                                "A newer release ({}) is available ({}).",
+                                info.tag_name,
+                                format_update_bytes(info.asset_size)
+                            )),
+                    )
+                    .when(!info.notes.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .max_h(px(180.0))
+                                .p(px(8.0))
+                                .rounded(px(6.0))
+                                .bg(p.bg_elevated)
+                                .border_1()
+                                .border_color(p.border)
+                                .text_size(px(11.5))
+                                .text_color(p.text_main)
+                                .child(info.notes.clone()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .child(
+                                studio_btn("upd-skip", format!("Skip v{}", info.latest_version), PillVariant::Subtle, false, p)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.skipped_update_version = ver_skip.clone();
+                                        this.storage.save_skipped_update(&ver_skip);
+                                        this.show_update_modal = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(6.0))
+                                    .child(
+                                        studio_btn("upd-later", "Later", PillVariant::Default, false, p)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_update_modal = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        studio_btn("upd-open", "Open Release", PillVariant::Primary, rel_url.is_empty(), p)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.open_url(&rel_url);
+                                                this.show_update_modal = false;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element(),
+        )
+    }
+}
+
+fn popup_card(width: f32, p: &StudioPalette) -> Div {
+    div()
+        .w(px(width))
+        .max_h(px(420.0))
+        .bg(p.bg_panel)
+        .border_1()
+        .border_color(p.border_bright)
+        .rounded(px(9.0))
+        .p(px(6.0))
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+}
+
+fn menu_header(title: &str, p: &StudioPalette) -> Div {
+    div()
+        .px(px(8.0))
+        .py(px(3.0))
+        .text_size(px(10.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(p.text_dim)
+        .child(title.to_string())
+}
+
+fn modal_shell(
+    id: &'static str,
+    width: f32,
+    title: &str,
+    p: &StudioPalette,
+    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    body: Div,
+) -> Stateful<Div> {
+    let on_close = std::rc::Rc::new(on_close);
+    let on_close_btn = on_close.clone();
+    div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .bg(neutral_overlay(0.5))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .w(px(width))
+                .max_w(px(720.0))
+                .bg(p.bg_panel)
+                .border_1()
+                .border_color(p.border_bright)
+                .rounded(px(11.0))
+                .shadow_lg()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .h(px(44.0))
+                        .px(px(16.0))
+                        .border_b_1()
+                        .border_color(p.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_main)
+                                .child(title.to_string()),
+                        )
+                        .child(
+                            studio_icon_btn(
+                                SharedString::from(format!("{id}-x")),
+                                "✕",
+                                PillVariant::Subtle,
+                                false,
+                                p,
+                            )
+                            .on_click(move |ev, window, cx| on_close_btn(ev, window, cx)),
+                        ),
+                )
+                .child(div().p(px(16.0)).child(body)),
+        )
+}
+
+fn field_input(label: &str, state: &Entity<InputState>, p: &StudioPalette) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(p.text_muted)
+                .child(label.to_string()),
+        )
+        .child(Input::new(state).xsmall())
+}
+
+fn kv_row(k: &str, v: &str, p: &StudioPalette) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .text_size(px(11.5))
+        .child(div().text_color(p.text_dim).child(k.to_string()))
+        .child(
+            div()
+                .text_color(p.text_main)
+                .font_weight(FontWeight::MEDIUM)
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .child(v.to_string()),
+        )
+}
+
+fn path_row(
+    label: &str,
+    value: &str,
+    btn_id: &'static str,
+    btn_label: &'static str,
+    p: &StudioPalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    studio_card(p)
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(p.text_dim)
+                .child(label.to_string()),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_size(px(12.0))
+                        .text_color(if value.is_empty() { p.text_dim } else { p.text_main })
+                        .child(if value.is_empty() {
+                            "Not selected".to_string()
+                        } else {
+                            value.to_string()
+                        }),
+                )
+                .child(
+                    studio_btn(btn_id, btn_label, PillVariant::Default, false, p)
+                        .on_click(on_click),
+                ),
+        )
+}

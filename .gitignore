@@ -1,0 +1,27 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# Local media / models / runtime bundles
+models/
+runtime/
+samples/*.mp4
+samples/*.mov
+samples/*.mkv
+samples/*.wav
+samples/*.mp3
+samples/*.srt
+samples/*.vtt
+samples/*_work/
+samples/tts_segments*/
+
+# OS / Editor
+.DS_Store
+Thumbs.db

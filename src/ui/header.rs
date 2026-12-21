@@ -1,0 +1,557 @@
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::assets::STUDIO_LOGO_PATH;
+use crate::models::{format_elapsed_sec, get_base_name, ThemeMode};
+use crate::theme::StudioPalette;
+use crate::ui::widgets::{menu_row, studio_btn, studio_icon_btn, studio_tag, PillVariant};
+use crate::ui::{ActiveMenu, SettingsTab, StudioApp};
+
+impl StudioApp {
+    pub fn render_header(
+        &self,
+        p: &StudioPalette,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active_ep = self
+            .batch_queue
+            .iter()
+            .position(|i| i.video_path == self.video_path);
+
+        let file_subtitle = if !self.video_path.is_empty() {
+            get_base_name(&self.video_path)
+        } else if !self.translated_json_path.is_empty() {
+            get_base_name(&self.translated_json_path)
+        } else {
+            "No video loaded".to_string()
+        };
+
+        let is_busy = self.running || self.retranslating;
+        let has_err = !self.error_msg.is_empty() && !is_busy;
+        let (pill_fg, pill_bg, pill_border) = if is_busy {
+            (p.primary, p.primary_bg, p.primary_border)
+        } else if has_err {
+            (p.error, p.error_bg, p.error_border)
+        } else {
+            (p.success, p.success_bg, p.success_border)
+        };
+
+        let pill_text = if self.running && self.current_step > 0 {
+            format!(
+                "M{} · {} · {}",
+                self.current_step,
+                self.live_stage_detail
+                    .as_deref()
+                    .unwrap_or(&self.status_label),
+                format_elapsed_sec(self.run_elapsed_sec)
+            )
+        } else if self.retranslating {
+            format!(
+                "{} · {}",
+                self.status_label,
+                format_elapsed_sec(self.run_elapsed_sec)
+            )
+        } else if has_err {
+            "Error — view logs".to_string()
+        } else {
+            self.status_label.clone()
+        };
+
+        let has_video = !self.video_path.trim().is_empty();
+        let has_segments = !self.segments.is_empty();
+        let missing_deps = self.missing_deps();
+
+        div()
+            .h(px(52.0))
+            .flex_shrink_0()
+            .px(px(16.0))
+            .bg(p.bg_panel)
+            .border_b_1()
+            .border_color(p.border)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            // Left: Brand + File + Live Status Pill + Episode tag
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .min_w_0()
+                    .child(
+                        svg()
+                            .path(STUDIO_LOGO_PATH)
+                            .size(px(26.0))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_main)
+                                    .whitespace_nowrap()
+                                    .child("Khmer Dub Studio"),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(220.0))
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_dim)
+                                    .child(file_subtitle),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("hdr-status-pill")
+                            .cursor_pointer()
+                            .px(px(9.0))
+                            .py(px(3.0))
+                            .max_w(px(300.0))
+                            .rounded(px(999.0))
+                            .border_1()
+                            .border_color(pill_border)
+                            .bg(pill_bg)
+                            .text_color(pill_fg)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_logs_drawer = !this.show_logs_drawer;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .size(px(6.5))
+                                    .rounded(px(999.0))
+                                    .bg(pill_fg)
+                                    .flex_shrink_0(),
+                            )
+                            .child(pill_text),
+                    )
+                    .when_some(active_ep, |d, ep_idx| {
+                        d.child(
+                            div()
+                                .id("hdr-ep-tag")
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_batch_drawer = true;
+                                    cx.notify();
+                                }))
+                                .child(studio_tag(
+                                    format!("Ep {}/{}", ep_idx + 1, self.batch_queue.len()),
+                                    p.cyan,
+                                    p.cyan_bg,
+                                    p.info_border,
+                                )),
+                        )
+                    }),
+            )
+            // Right: Action toolbar
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_shrink_0()
+                    .child(
+                        studio_btn(
+                            "hdr-open-video",
+                            if has_video { "Change Video" } else { "Open Video" },
+                            if has_video {
+                                PillVariant::Default
+                            } else {
+                                PillVariant::Primary
+                            },
+                            self.running,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.running {
+                                this.pick_video(cx);
+                            }
+                        })),
+                    )
+                    .child(
+                        studio_btn(
+                            "hdr-project-menu",
+                            "Project ▾",
+                            if self.active_menu == Some(ActiveMenu::Project) {
+                                PillVariant::PrimaryGhost
+                            } else {
+                                PillVariant::Default
+                            },
+                            self.running,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.running {
+                                this.active_menu = if this.active_menu == Some(ActiveMenu::Project) {
+                                    None
+                                } else {
+                                    Some(ActiveMenu::Project)
+                                };
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .child(
+                        studio_btn(
+                            "hdr-batch-btn",
+                            if self.batch_queue.is_empty() {
+                                "Batch".to_string()
+                            } else {
+                                format!("Batch ({})", self.batch_queue.len())
+                            },
+                            if self.show_batch_drawer {
+                                PillVariant::PrimaryGhost
+                            } else {
+                                PillVariant::Default
+                            },
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_batch_drawer = !this.show_batch_drawer;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        studio_btn(
+                            "hdr-logs-btn",
+                            if self.running && !self.show_logs_drawer {
+                                "Logs •"
+                            } else {
+                                "Logs"
+                            },
+                            if self.show_logs_drawer {
+                                PillVariant::PrimaryGhost
+                            } else {
+                                PillVariant::Default
+                            },
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_logs_drawer = !this.show_logs_drawer;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        studio_icon_btn(
+                            "hdr-theme-toggle",
+                            if self.theme == ThemeMode::Dark {
+                                "☀"
+                            } else {
+                                "☾"
+                            },
+                            PillVariant::Default,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_theme(window, cx);
+                        })),
+                    )
+                    .child(
+                        studio_btn(
+                            "hdr-settings-btn",
+                            "Settings",
+                            if missing_deps {
+                                PillVariant::DangerGhost
+                            } else if self.show_settings_modal {
+                                PillVariant::PrimaryGhost
+                            } else {
+                                PillVariant::Default
+                            },
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.settings_tab = SettingsTab::General;
+                            this.sync_cloud_asr_inputs(window, cx);
+                            this.sync_llm_inputs(window, cx);
+                            this.show_settings_modal = true;
+                            cx.notify();
+                        })),
+                    )
+                    .when(
+                        self.update_info.as_ref().is_some_and(|u| u.update_available),
+                        |d| {
+                            d.child(
+                                studio_btn(
+                                    "hdr-update-btn",
+                                    "Update",
+                                    PillVariant::PrimaryGhost,
+                                    false,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_update_modal = true;
+                                    cx.notify();
+                                })),
+                            )
+                        },
+                    )
+                    .when(has_video, |d| {
+                        d.child(
+                            studio_btn(
+                                "hdr-primary-cta",
+                                if self.running {
+                                    "Working…"
+                                } else if has_segments {
+                                    "Export Dub"
+                                } else {
+                                    "Create Transcript"
+                                },
+                                PillVariant::Primary,
+                                self.running,
+                                p,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.running {
+                                    let mode = if this.segments.is_empty() {
+                                        "prepare"
+                                    } else {
+                                        "render"
+                                    };
+                                    this.run_pipeline(mode, cx);
+                                }
+                            })),
+                        )
+                    }),
+            )
+    }
+
+    pub fn render_banners(
+        &self,
+        p: &StudioPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut container = div().flex().flex_col();
+
+        if self.missing_deps() {
+            if let Some(env) = &self.env_status {
+                let mut msg = String::from("Runtime check: ");
+                if !env.pipeline_ok {
+                    msg.push_str("pipeline/run_all.py missing. ");
+                }
+                if !env.python_ok {
+                    msg.push_str(&format!(
+                        "Python dependencies missing for '{}'. ",
+                        env.python_path
+                    ));
+                }
+                if !env.ffmpeg_ok {
+                    msg.push_str("FFmpeg not found on PATH.");
+                }
+                container = container.child(
+                    div()
+                        .px(px(16.0))
+                        .py(px(6.0))
+                        .bg(p.warning_bg)
+                        .border_b_1()
+                        .border_color(p.warning_border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(p.warning)
+                                .child(msg),
+                        )
+                        .child(
+                            studio_btn(
+                                "banner-setup-wizard",
+                                "Setup Wizard",
+                                PillVariant::PrimaryGhost,
+                                false,
+                                p,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_setup_wizard = true;
+                                cx.notify();
+                            })),
+                        ),
+                );
+            }
+        }
+
+        if !self.error_msg.is_empty() {
+            container = container.child(
+                div()
+                    .px(px(16.0))
+                    .py(px(6.0))
+                    .bg(p.error_bg)
+                    .border_b_1()
+                    .border_color(p.error_border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.0))
+                            .text_color(p.error)
+                            .child(self.error_msg.clone()),
+                    )
+                    .child(
+                        studio_icon_btn(
+                            "banner-dismiss-err",
+                            "✕",
+                            PillVariant::DangerGhost,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.error_msg.clear();
+                            cx.notify();
+                        })),
+                    ),
+            );
+        }
+
+        container
+    }
+
+    pub fn render_project_menu_card(
+        &self,
+        p: &StudioPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut card = div()
+            .w(px(260.0))
+            .bg(p.bg_panel)
+            .border_1()
+            .border_color(p.border_bright)
+            .rounded(px(8.0))
+            .p(px(6.0))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(2.0));
+
+        card = card
+            .child(
+                menu_row("pm-load-json", "Load translated JSON…", self.running, false, p)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.active_menu = None;
+                        this.pick_translated_json(cx);
+                    })),
+            )
+            .child(
+                menu_row(
+                    "pm-import-sub",
+                    "Import subtitle (.srt/.vtt)…",
+                    self.running || self.importing_subs,
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.active_menu = None;
+                    this.pick_import_subtitle(cx);
+                })),
+            )
+            .child(
+                menu_row("pm-batch", "Batch / folder import…", false, false, p).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.active_menu = None;
+                        this.show_batch_drawer = true;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(div().h(px(1.0)).my(px(4.0)).bg(p.border))
+            .child(
+                menu_row(
+                    "pm-export-proj",
+                    "Export Project (.kdub.json)",
+                    self.running || self.segments.is_empty(),
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.active_menu = None;
+                    this.export_project_file(cx);
+                })),
+            )
+            .child(
+                menu_row("pm-import-proj", "Import Project (.kdub.json)", self.running, false, p)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.active_menu = None;
+                        this.import_project_file(cx);
+                    })),
+            )
+            .child(div().h(px(1.0)).my(px(4.0)).bg(p.border))
+            .child(
+                menu_row(
+                    "pm-new",
+                    "New workspace",
+                    self.running || (self.video_path.is_empty() && self.translated_json_path.is_empty()),
+                    true,
+                    p,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.active_menu = None;
+                    this.clear_session(cx);
+                })),
+            );
+
+        if !self.recent_sessions.is_empty() {
+            card = card.child(div().h(px(1.0)).my(px(4.0)).bg(p.border)).child(
+                div()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .text_size(px(10.5))
+                    .text_color(p.text_dim)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("RECENT PROJECTS"),
+            );
+            for (idx, sess) in self.recent_sessions.iter().take(5).enumerate() {
+                let s_clone = sess.clone();
+                let label = format!(
+                    "{}{}",
+                    sess.name,
+                    if !sess.finished_video.is_empty() {
+                        " · ✓"
+                    } else {
+                        ""
+                    }
+                );
+                card = card.child(
+                    menu_row(
+                        SharedString::from(format!("pm-recent-{idx}")),
+                        label,
+                        self.running,
+                        false,
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.active_menu = None;
+                        this.apply_session(s_clone.clone(), cx);
+                    })),
+                );
+            }
+        }
+
+        card
+    }
+}

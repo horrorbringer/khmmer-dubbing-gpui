@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="kds-bg" x1="4" y1="4" x2="60" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1C1C20" />
+      <stop offset="55%" stop-color="#111113" />
+      <stop offset="100%" stop-color="#09090B" />
+    </linearGradient>
+    <radialGradient id="kds-glow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(32 24) rotate(90) scale(30)">
+      <stop offset="0%" stop-color="#FAB283" stop-opacity="0.18" />
+      <stop offset="100%" stop-color="#FAB283" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="kds-gold" x1="32" y1="16" x2="32" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDD2B5" />
+      <stop offset="50%" stop-color="#FAB283" />
+      <stop offset="100%" stop-color="#E08B55" />
+    </linearGradient>
+  </defs>
+  <rect x="2.5" y="2.5" width="59" height="59" rx="13" fill="url(#kds-bg)" />
+  <rect x="2.5" y="2.5" width="59" height="59" rx="13" fill="url(#kds-glow)" />
+  <rect x="3" y="3" width="58" height="58" rx="12.5" stroke="#3F3F46" stroke-opacity="0.85" stroke-width="1.2" />
+  <path d="M20.5 17 L48.5 32 L20.5 47 Z" fill="#FAB283" fill-opacity="0.1" />
+  <rect x="15.375" y="26.25" width="4.25" height="13.5" rx="2.125" fill="#A1A1AA" />
+  <rect x="22.625" y="21.5" width="4.25" height="23" rx="2.125" fill="#EDEDED" />
+  <rect x="29.875" y="16.25" width="4.25" height="33.5" rx="2.125" fill="url(#kds-gold)" />
+  <rect x="37.125" y="21.5" width="4.25" height="23" rx="2.125" fill="#EDEDED" />
+  <rect x="44.375" y="26.25" width="4.25" height="13.5" rx="2.125" fill="#A1A1AA" />
+  <path d="M32 10.2 L33.7 12.6 L32 14.3 L30.3 12.6 Z" fill="#FAB283" />
+</svg>

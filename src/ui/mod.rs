@@ -1,0 +1,3166 @@
+pub mod header;
+pub mod modals;
+pub mod monitor_pane;
+pub mod script_pane;
+pub mod timeline_dock;
+pub mod widgets;
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::{h_resizable, resizable_panel, v_resizable, ResizableState};
+use gpui_kit::*;
+
+use crate::backend::{self, StudioStorage};
+use crate::media::{AudioPreviewPlayer, VideoPlayer};
+use crate::models::*;
+use crate::theme::{apply_studio_theme, StudioPalette, KHMER_FONT_FAMILY};
+
+gpui_kit::actions!(
+    studio,
+    [
+        PlayPause,
+        UndoEdit,
+        RedoEdit,
+        JumpNextWarning,
+        CloseOverlay,
+    ]
+);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitorMode {
+    Original,
+    Dubbed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    General,
+    Paths,
+    Asr,
+    Llm,
+    Runtime,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveMenu {
+    Project,
+    Tools,
+    SourceLang,
+    AsrBackend,
+    AsrModel,
+    TranslateBackend,
+    TtsBackend,
+    PlaybackRate,
+    MixPresets,
+    SubFormat,
+    SubFontSize,
+    SubMargin,
+    VoiceCast,
+    SpeakerVoice(String),
+    MergeSpeaker(String),
+    RowSpeaker(usize),
+    RowActions(usize),
+    EmbeddedSubTrack,
+}
+
+#[derive(Debug, Clone)]
+pub enum TimelineDragKind {
+    Move {
+        idx: usize,
+        initial_start: f64,
+        duration: f64,
+        origin_x: f32,
+        recorded_undo: bool,
+    },
+    TrimStart {
+        idx: usize,
+        initial_start: f64,
+        initial_end: f64,
+        origin_x: f32,
+        recorded_undo: bool,
+    },
+    TrimEnd {
+        idx: usize,
+        initial_start: f64,
+        initial_end: f64,
+        origin_x: f32,
+        recorded_undo: bool,
+    },
+    Scrub,
+}
+
+pub struct StudioApp {
+    pub focus_handle: FocusHandle,
+    pub storage: StudioStorage,
+    pub theme: ThemeMode,
+
+    // Media & paths
+    pub video_path: String,
+    pub output_path: String,
+    pub translated_json_path: String,
+    pub finished_video: String,
+    pub finished_subtitles: String,
+
+    // Pipeline & tool settings
+    pub asr_backend: AsrBackend,
+    pub asr_model: String,
+    pub asr_cloud_configs: AsrCloudConfigs,
+    pub source_lang: String,
+    pub diarize: bool,
+    pub num_speakers: String,
+    pub translate_backend: String,
+    pub tts_backend: String,
+    pub tts_voice: String,
+    pub bg_volume: f64,
+    pub duck: bool,
+    pub remove_vocals: bool,
+    pub dub_volume: f64,
+    pub normalize_dub: bool,
+    pub fit_gaps: bool,
+    pub subtitle_format: String,
+    pub dual_subtitles: bool,
+    pub burn_subtitles: bool,
+    pub subtitle_font_size: u32,
+    pub subtitle_margin_v: u32,
+    pub subtitle_box: bool,
+    pub subtitle_position: SubtitlePosition,
+    pub subtitle_style: SubtitleStyle,
+    pub blur_region: BlurRegion,
+    pub show_subtitle_overlay: bool,
+    pub dock_collapsed: bool,
+
+    // Script & speakers
+    pub segments: Vec<Segment>,
+    pub undo_stack: Vec<Vec<Segment>>,
+    pub redo_stack: Vec<Vec<Segment>>,
+    pub embedded_subs: Vec<EmbeddedSubtitleStream>,
+    pub selected_sub_stream: usize,
+    pub importing_subs: bool,
+    pub custom_speakers: Vec<String>,
+    pub speaker_voices: HashMap<String, String>,
+    pub speaker_voices_edited: bool,
+    pub voice_profiles: Vec<VoiceCastProfile>,
+    pub renaming_speaker: Option<String>,
+    pub previewing_speaker: Option<String>,
+    pub previewing_idx: Option<usize>,
+    pub preview_all_running: bool,
+    pub preview_all_stop: Arc<AtomicBool>,
+    pub preview_meta: HashMap<usize, PreviewMeta>,
+    pub retranslating: bool,
+    pub retranslating_idx: Option<usize>,
+    pub mix_preview_loading: bool,
+    pub mix_preview_playing: bool,
+    pub tuning_row_idx: Option<usize>,
+
+    // Pipeline runtime state
+    pub running: bool,
+    pub running_mode: Option<String>,
+    pub can_retry_translate: bool,
+    pub current_step: u32,
+    pub status_label: String,
+    pub run_started_at: Option<Instant>,
+    pub run_elapsed_sec: u64,
+    pub live_stage_detail: Option<String>,
+    pub live_sub_fraction: Option<f64>,
+    pub logs: Vec<String>,
+    pub error_msg: String,
+    pub render_qc: Option<RenderQc>,
+
+    // Environment & updates
+    pub env_status: Option<EnvStatus>,
+    pub setup_checking: bool,
+    pub setup_installing: Option<String>,
+    pub setup_logs: Vec<String>,
+    pub setup_error: String,
+    pub setup_auto_prompted: bool,
+    pub update_info: Option<UpdateInfo>,
+    pub checking_update: bool,
+    pub skipped_update_version: String,
+
+    // Studio UI state
+    pub monitor_mode: MonitorMode,
+    pub active_index: Option<usize>,
+    pub search_query: String,
+    pub warnings_only: bool,
+    pub speaker_filter: Option<String>,
+    pub show_replace_bar: bool,
+    pub find_text: String,
+    pub replace_text: String,
+    pub show_speaker_bar: bool,
+    pub active_menu: Option<ActiveMenu>,
+    pub show_logs_drawer: bool,
+    pub show_batch_drawer: bool,
+    pub show_glossary_modal: bool,
+    pub show_settings_modal: bool,
+    pub settings_tab: SettingsTab,
+    pub show_setup_wizard: bool,
+    pub show_save_profile_modal: bool,
+    pub show_update_modal: bool,
+
+    // Persisted collections
+    pub recent_sessions: Vec<StudioSession>,
+    pub glossary_entries: Vec<GlossaryEntry>,
+    pub llm_config: LlmConfig,
+
+    // Batch queue
+    pub batch_queue: Vec<BatchQueueItem>,
+    pub batch_mode: String,
+    pub batch_output_dir: String,
+    pub batch_running: bool,
+    pub batch_stop: Arc<AtomicBool>,
+
+    // Native GStreamer Video / Audio
+    pub video_player: VideoPlayer,
+    pub audio_player: AudioPreviewPlayer,
+    pub current_frame: Option<Arc<RenderImage>>,
+    pub stale_frames: Vec<Arc<RenderImage>>,
+    pub is_playing: bool,
+    pub current_time: f64,
+    pub video_duration: f64,
+    pub playback_rate: f64,
+    pub is_muted: bool,
+    pub video_natural_size: (u32, u32),
+    pub waveform_peaks: Vec<f64>,
+    pub waveform_duration: f64,
+
+    // Video cut/trim & timeline
+    pub cut_ranges: Vec<CutRange>,
+    pub pending_cut_start: Option<f64>,
+    pub cutting_video: bool,
+    pub px_per_sec: f32,
+    pub timeline_drag: Option<TimelineDragKind>,
+    pub snap_guide_time: Option<f64>,
+    pub timeline_bounds: Bounds<Pixels>,
+    pub scrubber_bounds: Bounds<Pixels>,
+
+    // Resizable panel states
+    pub outer_split: Entity<ResizableState>,
+    pub top_split: Entity<ResizableState>,
+    pub dock_split: Entity<ResizableState>,
+    pub script_scroll_handle: UniformListScrollHandle,
+
+    // Native GPUI text inputs
+    pub search_input: Entity<InputState>,
+    pub find_input: Entity<InputState>,
+    pub replace_input: Entity<InputState>,
+    pub active_km_input: Entity<InputState>,
+    pub active_start_input: Entity<InputState>,
+    pub active_end_input: Entity<InputState>,
+    pub rename_speaker_input: Entity<InputState>,
+    pub save_profile_input: Entity<InputState>,
+    pub glossary_src_input: Entity<InputState>,
+    pub glossary_dst_input: Entity<InputState>,
+    pub asr_model_input: Entity<InputState>,
+    pub asr_url_input: Entity<InputState>,
+    pub asr_key_input: Entity<InputState>,
+    pub llm_model_input: Entity<InputState>,
+    pub llm_url_input: Entity<InputState>,
+    pub llm_key_input: Entity<InputState>,
+
+    _subscriptions: Vec<Subscription>,
+}
+
+impl StudioApp {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let storage = StudioStorage::default();
+        let theme = storage.load_theme();
+        let defaults = storage.load_defaults();
+        let asr_cloud_configs = storage.load_asr_cloud_configs();
+        let llm_config = storage.load_llm_config();
+        let glossary_entries = storage.load_glossary();
+        let voice_profiles = storage.load_voice_profiles();
+        let recent_sessions = storage.load_recent_sessions();
+        let skipped_update_version = storage.load_skipped_update();
+
+        apply_studio_theme(theme, Some(window), cx);
+
+        let outer_split = cx.new(|_| ResizableState::default());
+        let top_split = cx.new(|_| ResizableState::default());
+        let dock_split = cx.new(|_| ResizableState::default());
+
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search source or Khmer…"));
+        let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find Khmer text…"));
+        let replace_input = cx.new(|cx| InputState::new(window, cx).placeholder("Replace with…"));
+        let active_km_input = cx.new(|cx| InputState::new(window, cx).placeholder("Enter Khmer dub text…"));
+        let active_start_input = cx.new(|cx| InputState::new(window, cx).placeholder("0.0"));
+        let active_end_input = cx.new(|cx| InputState::new(window, cx).placeholder("2.0"));
+        let rename_speaker_input = cx.new(|cx| InputState::new(window, cx).placeholder("Speaker name…"));
+        let save_profile_input = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Drama Cast A"));
+        let glossary_src_input = cx.new(|cx| InputState::new(window, cx).placeholder("Source term (e.g. Xiao Ming)"));
+        let glossary_dst_input = cx.new(|cx| InputState::new(window, cx).placeholder("Khmer term (e.g. សៀវមីង)"));
+
+        let active_cloud_asr = match defaults.asr_backend {
+            AsrBackend::Local => AsrBackend::Groq,
+            other => other,
+        };
+        let asr_cfg = asr_cloud_configs
+            .get(active_cloud_asr)
+            .cloned()
+            .unwrap_or_else(|| AsrCloudConfigs::default().groq);
+
+        let asr_model_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Cloud ASR model")
+                .default_value(asr_cfg.model.clone())
+        });
+        let asr_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://api.groq.com/openai/v1")
+                .default_value(asr_cfg.base_url.clone())
+        });
+        let asr_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("API key…")
+                .masked(true)
+                .default_value(asr_cfg.api_key.clone())
+        });
+
+        let llm_model_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("gemini-2.5-flash")
+                .default_value(llm_config.model.clone())
+        });
+        let llm_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("API Base URL")
+                .default_value(llm_config.base_url.clone())
+        });
+        let llm_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("API key…")
+                .masked(true)
+                .default_value(llm_config.api_key.clone())
+        });
+
+        let mut subs = Vec::new();
+        subs.push(cx.subscribe(&search_input, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.search_query = input.read(cx).value().to_string();
+                cx.notify();
+            }
+        }));
+        subs.push(cx.subscribe(&find_input, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.find_text = input.read(cx).value().to_string();
+                cx.notify();
+            }
+        }));
+        subs.push(cx.subscribe(&replace_input, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.replace_text = input.read(cx).value().to_string();
+                cx.notify();
+            } else if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.replace_all_khmer(cx);
+            }
+        }));
+        subs.push(cx.subscribe(&active_km_input, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                if let Some(idx) = this.active_index {
+                    let next_text = input.read(cx).value().to_string();
+                    if let Some(seg) = this.segments.get_mut(idx) {
+                        if seg.km_text != next_text {
+                            seg.km_text = next_text;
+                            this.preview_meta.remove(&idx);
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+        }));
+        subs.push(cx.subscribe(&active_start_input, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                if let Some(idx) = this.active_index {
+                    if let Ok(val) = input.read(cx).value().trim().parse::<f64>() {
+                        if let Some(seg) = this.segments.get(idx) {
+                            let end = seg.end;
+                            this.update_segment_timing(idx, val.max(0.0), end, true, cx);
+                        }
+                    }
+                }
+            }
+        }));
+        subs.push(cx.subscribe(&active_end_input, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                if let Some(idx) = this.active_index {
+                    if let Ok(val) = input.read(cx).value().trim().parse::<f64>() {
+                        if let Some(seg) = this.segments.get(idx) {
+                            let start = seg.start;
+                            this.update_segment_timing(idx, start, val.max(start + 0.1), true, cx);
+                        }
+                    }
+                }
+            }
+        }));
+        subs.push(cx.subscribe(&asr_model_input, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let b = this.active_cloud_asr_backend();
+                if let Some(cfg) = this.asr_cloud_configs.get_mut(b) {
+                    cfg.model = input.read(cx).value().to_string();
+                    this.storage.save_asr_cloud_configs(&this.asr_cloud_configs);
+                    cx.notify();
+                }
+            }
+        }));
+        subs.push(cx.subscribe(&asr_url_input, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let b = this.active_cloud_asr_backend();
+                if let Some(cfg) = this.asr_cloud_configs.get_mut(b) {
+                    cfg.base_url = input.read(cx).value().to_string();
+                    this.storage.save_asr_cloud_configs(&this.asr_cloud_configs);
+                    cx.notify();
+                }
+            }
+        }));
+        subs.push(cx.subscribe(&asr_key_input, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let b = this.active_cloud_asr_backend();
+                if let Some(cfg) = this.asr_cloud_configs.get_mut(b) {
+                    cfg.api_key = input.read(cx).value().to_string();
+                    this.storage.save_asr_cloud_configs(&this.asr_cloud_configs);
+                    cx.notify();
+                }
+            }
+        }));
+        subs.push(cx.subscribe(&llm_model_input, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.llm_config.model = input.read(cx).value().to_string();
+                this.storage.save_llm_config(&this.llm_config);
+                cx.notify();
+            }
+        }));
+        subs.push(cx.subscribe(&llm_url_input, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.llm_config.base_url = input.read(cx).value().to_string();
+                this.storage.save_llm_config(&this.llm_config);
+                cx.notify();
+            }
+        }));
+        subs.push(cx.subscribe(&llm_key_input, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.llm_config.api_key = input.read(cx).value().to_string();
+                this.storage.save_llm_config(&this.llm_config);
+                cx.notify();
+            }
+        }));
+
+        let mut speaker_voices = HashMap::new();
+        speaker_voices.insert("SPEAKER_00".to_string(), defaults.tts_voice.clone());
+
+        let mut app = Self {
+            focus_handle: cx.focus_handle(),
+            storage,
+            theme,
+            video_path: String::new(),
+            output_path: String::new(),
+            translated_json_path: String::new(),
+            finished_video: String::new(),
+            finished_subtitles: String::new(),
+            asr_backend: defaults.asr_backend,
+            asr_model: defaults.asr_model,
+            asr_cloud_configs,
+            source_lang: defaults.source_lang,
+            diarize: defaults.diarize,
+            num_speakers: defaults.num_speakers,
+            translate_backend: defaults.translate_backend,
+            tts_backend: defaults.tts_backend,
+            tts_voice: defaults.tts_voice,
+            bg_volume: defaults.bg_volume,
+            duck: defaults.duck,
+            remove_vocals: defaults.remove_vocals,
+            dub_volume: defaults.dub_volume,
+            normalize_dub: defaults.normalize_dub,
+            fit_gaps: defaults.fit_gaps,
+            subtitle_format: defaults.subtitle_format,
+            dual_subtitles: defaults.dual_subtitles,
+            burn_subtitles: defaults.burn_subtitles,
+            subtitle_font_size: defaults.subtitle_font_size,
+            subtitle_margin_v: defaults.subtitle_margin_v,
+            subtitle_box: defaults.subtitle_box,
+            subtitle_position: defaults.subtitle_position,
+            subtitle_style: defaults.subtitle_style,
+            blur_region: BlurRegion::default(),
+            show_subtitle_overlay: defaults.show_subtitle_overlay,
+            dock_collapsed: defaults.dock_collapsed,
+            segments: Vec::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            embedded_subs: Vec::new(),
+            selected_sub_stream: 0,
+            importing_subs: false,
+            custom_speakers: Vec::new(),
+            speaker_voices,
+            speaker_voices_edited: false,
+            voice_profiles,
+            renaming_speaker: None,
+            previewing_speaker: None,
+            previewing_idx: None,
+            preview_all_running: false,
+            preview_all_stop: Arc::new(AtomicBool::new(false)),
+            preview_meta: HashMap::new(),
+            retranslating: false,
+            retranslating_idx: None,
+            mix_preview_loading: false,
+            mix_preview_playing: false,
+            tuning_row_idx: None,
+            running: false,
+            running_mode: None,
+            can_retry_translate: false,
+            current_step: 0,
+            status_label: "Ready".to_string(),
+            run_started_at: None,
+            run_elapsed_sec: 0,
+            live_stage_detail: None,
+            live_sub_fraction: None,
+            logs: Vec::new(),
+            error_msg: String::new(),
+            render_qc: None,
+            env_status: None,
+            setup_checking: false,
+            setup_installing: None,
+            setup_logs: Vec::new(),
+            setup_error: String::new(),
+            setup_auto_prompted: false,
+            update_info: None,
+            checking_update: false,
+            skipped_update_version,
+            monitor_mode: MonitorMode::Original,
+            active_index: None,
+            search_query: String::new(),
+            warnings_only: false,
+            speaker_filter: None,
+            show_replace_bar: false,
+            find_text: String::new(),
+            replace_text: String::new(),
+            show_speaker_bar: false,
+            active_menu: None,
+            show_logs_drawer: false,
+            show_batch_drawer: false,
+            show_glossary_modal: false,
+            show_settings_modal: false,
+            settings_tab: SettingsTab::General,
+            show_setup_wizard: false,
+            show_save_profile_modal: false,
+            show_update_modal: false,
+            recent_sessions,
+            glossary_entries,
+            llm_config,
+            batch_queue: Vec::new(),
+            batch_mode: "full".to_string(),
+            batch_output_dir: String::new(),
+            batch_running: false,
+            batch_stop: Arc::new(AtomicBool::new(false)),
+            video_player: VideoPlayer::new(),
+            audio_player: AudioPreviewPlayer::new(),
+            current_frame: None,
+            stale_frames: Vec::new(),
+            is_playing: false,
+            current_time: 0.0,
+            video_duration: 0.0,
+            playback_rate: 1.0,
+            is_muted: false,
+            video_natural_size: (0, 0),
+            waveform_peaks: Vec::new(),
+            waveform_duration: 0.0,
+            cut_ranges: Vec::new(),
+            pending_cut_start: None,
+            cutting_video: false,
+            px_per_sec: 56.0,
+            timeline_drag: None,
+            snap_guide_time: None,
+            timeline_bounds: Bounds::default(),
+            scrubber_bounds: Bounds::default(),
+            outer_split,
+            top_split,
+            dock_split,
+            script_scroll_handle: UniformListScrollHandle::new(),
+            search_input,
+            find_input,
+            replace_input,
+            active_km_input,
+            active_start_input,
+            active_end_input,
+            rename_speaker_input,
+            save_profile_input,
+            glossary_src_input,
+            glossary_dst_input,
+            asr_model_input,
+            asr_url_input,
+            asr_key_input,
+            llm_model_input,
+            llm_url_input,
+            llm_key_input,
+            _subscriptions: subs,
+        };
+
+        app.recheck_environment(cx);
+        app.start_media_tick_loop(cx);
+        app
+    }
+
+    pub fn palette(&self) -> StudioPalette {
+        StudioPalette::for_mode(self.theme)
+    }
+
+    pub fn active_cloud_asr_backend(&self) -> AsrBackend {
+        match self.asr_backend {
+            AsrBackend::Local => AsrBackend::Groq,
+            other => other,
+        }
+    }
+
+    pub fn speakers(&self) -> Vec<String> {
+        let mut set: HashSet<String> = self.custom_speakers.iter().cloned().collect();
+        for seg in &self.segments {
+            if !seg.speaker.is_empty() {
+                set.insert(seg.speaker.clone());
+            }
+        }
+        if set.is_empty() {
+            set.insert("SPEAKER_00".to_string());
+        }
+        let mut list: Vec<String> = set.into_iter().collect();
+        list.sort();
+        list
+    }
+
+    pub fn speaker_line_counts(&self) -> HashMap<String, usize> {
+        let mut counts = HashMap::new();
+        for seg in &self.segments {
+            let key = if seg.speaker.is_empty() {
+                "SPEAKER_00".to_string()
+            } else {
+                seg.speaker.clone()
+            };
+            *counts.entry(key).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    pub fn warning_indices(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        for (idx, seg) in self.segments.iter().enumerate() {
+            if get_segment_warning(seg, self.preview_meta.get(&idx), self.segments.get(idx + 1))
+                .is_some()
+            {
+                out.push(idx);
+            }
+        }
+        out
+    }
+
+    pub fn filtered_row_indices(&self) -> Vec<usize> {
+        let q = self.search_query.trim().to_ascii_lowercase();
+        let mut rows = Vec::new();
+        for (idx, seg) in self.segments.iter().enumerate() {
+            if !matches_speaker_filter(&seg.speaker, self.speaker_filter.as_deref()) {
+                continue;
+            }
+            if self.warnings_only
+                && get_segment_warning(seg, self.preview_meta.get(&idx), self.segments.get(idx + 1))
+                    .is_none()
+            {
+                continue;
+            }
+            if !q.is_empty() {
+                let hit = seg.km_text.to_ascii_lowercase().contains(&q)
+                    || seg.source_text.to_ascii_lowercase().contains(&q)
+                    || seg.speaker.to_ascii_lowercase().contains(&q);
+                if !hit {
+                    continue;
+                }
+            }
+            rows.push(idx);
+        }
+        rows
+    }
+
+    pub fn active_video_path(&self) -> &str {
+        if self.monitor_mode == MonitorMode::Dubbed && !self.finished_video.is_empty() {
+            &self.finished_video
+        } else {
+            &self.video_path
+        }
+    }
+
+    pub fn active_playback_segment(&self) -> Option<&Segment> {
+        self.segments
+            .iter()
+            .find(|s| self.current_time >= s.start && self.current_time <= s.end)
+    }
+
+    pub fn preview_overlay_segment(&self) -> Option<&Segment> {
+        if let Some(seg) = self.active_playback_segment() {
+            return Some(seg);
+        }
+        if !self.is_playing && self.burn_subtitles {
+            return self
+                .segments
+                .iter()
+                .find(|s| !s.km_text.trim().is_empty() || !s.source_text.trim().is_empty());
+        }
+        None
+    }
+
+    pub fn glossary_map(&self) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        for e in &self.glossary_entries {
+            let src = e.source.trim();
+            let dst = e.target.trim();
+            if !src.is_empty() && !dst.is_empty() {
+                map.insert(src.to_string(), dst.to_string());
+            }
+        }
+        map
+    }
+
+    pub fn missing_deps(&self) -> bool {
+        self.env_status
+            .as_ref()
+            .is_some_and(|e| !e.python_ok || !e.ffmpeg_ok || !e.pipeline_ok)
+    }
+
+    pub fn live_progress_pct(&self) -> u32 {
+        let total = if self.running_mode.as_deref() == Some("prepare") {
+            2
+        } else {
+            STAGES.len() as u32
+        };
+        compute_pipeline_progress_pct(self.current_step, total, self.live_sub_fraction)
+    }
+
+    fn start_media_tick_loop(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let tick_ms = this
+                    .read_with(cx, |app, _| {
+                        if app.is_playing || app.running || app.retranslating || app.mix_preview_playing {
+                            33u64 // ~30 FPS video & live timer cadence
+                        } else if !app.active_video_path().is_empty() && app.current_frame.is_none() {
+                            60u64 // waiting for initial preroll frame
+                        } else {
+                            250u64 // low-power idle check
+                        }
+                    })
+                    .unwrap_or(250);
+
+                cx.background_executor()
+                    .timer(Duration::from_millis(tick_ms))
+                    .await;
+
+                let alive = this
+                    .update(cx, |app, cx| {
+                        let mut changed = false;
+
+                        // Poll GStreamer video frame & position
+                        let (pos, dur, next_frame) = app.video_player.poll_state();
+                        if let Some((img, w, h)) = next_frame {
+                            if let Some(old) = app.current_frame.replace(img) {
+                                app.stale_frames.push(old);
+                            }
+                            if (w, h) != app.video_natural_size {
+                                app.video_natural_size = (w, h);
+                            }
+                            changed = true;
+                        }
+                        if (pos - app.current_time).abs() > 0.02 {
+                            app.current_time = pos;
+                            changed = true;
+                        }
+                        if dur > 0.0 && (dur - app.video_duration).abs() > 0.05 {
+                            app.video_duration = dur;
+                            changed = true;
+                        }
+                        let gst_playing = app.video_player.is_playing();
+                        if gst_playing != app.is_playing {
+                            app.is_playing = gst_playing;
+                            changed = true;
+                        }
+
+                        // Sync mix preview audio playing flag
+                        if app.mix_preview_playing && !app.audio_player.is_playing() {
+                            app.mix_preview_playing = false;
+                            changed = true;
+                        }
+
+                        // Update elapsed pipeline timer
+                        if let Some(started) = app.run_started_at {
+                            if app.running || app.retranslating {
+                                let elapsed = started.elapsed().as_secs();
+                                if elapsed != app.run_elapsed_sec {
+                                    app.run_elapsed_sec = elapsed;
+                                    changed = true;
+                                }
+                            }
+                        }
+
+                        if changed {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme = match self.theme {
+            ThemeMode::Dark => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Dark,
+        };
+        self.storage.save_theme(self.theme);
+        apply_studio_theme(self.theme, Some(window), cx);
+        cx.notify();
+    }
+
+    pub fn open_video_file(&mut self, path: String, cx: &mut Context<Self>) {
+        if path.trim().is_empty() {
+            return;
+        }
+        self.video_path = path.clone();
+        self.output_path = build_dub_output_path(&path, None);
+        self.finished_video.clear();
+        self.finished_subtitles.clear();
+        self.render_qc = None;
+        self.monitor_mode = MonitorMode::Original;
+        self.cut_ranges.clear();
+        self.pending_cut_start = None;
+        self.current_time = 0.0;
+        self.video_duration = 0.0;
+        self.waveform_peaks.clear();
+        self.waveform_duration = 0.0;
+        self.embedded_subs.clear();
+        self.error_msg.clear();
+        self.status_label = format!("Loaded {}", get_base_name(&path));
+
+        self.load_monitor_media(&path);
+        self.record_recent_session();
+
+        // Extract waveform & probe embedded subtitles asynchronously
+        let media_for_wf = path.clone();
+        cx.spawn(async move |this, cx| {
+            let wf = cx
+                .background_executor()
+                .spawn(async move { backend::extract_waveform(&media_for_wf, 360) })
+                .await;
+            if let Ok(res) = wf {
+                let _ = this.update(cx, |app, cx| {
+                    app.waveform_peaks = res.peaks;
+                    app.waveform_duration = res.duration;
+                    if app.video_duration <= 0.0 && res.duration > 0.0 {
+                        app.video_duration = res.duration;
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+
+        let media_for_subs = path;
+        cx.spawn(async move |this, cx| {
+            let subs = cx
+                .background_executor()
+                .spawn(async move { backend::probe_video_subtitles(&media_for_subs) })
+                .await;
+            if let Ok(streams) = subs {
+                let _ = this.update(cx, |app, cx| {
+                    if let Some(first_text) = streams.iter().find(|s| s.is_text) {
+                        app.selected_sub_stream = first_text.stream_index;
+                    }
+                    app.embedded_subs = streams;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+
+        cx.notify();
+    }
+
+    pub fn load_monitor_media(&mut self, path: &str) {
+        if let Some(old) = self.current_frame.take() {
+            self.stale_frames.push(old);
+        }
+        if path.trim().is_empty() {
+            self.video_player.close();
+            self.is_playing = false;
+            return;
+        }
+        match self.video_player.open(path) {
+            Ok(()) => {
+                self.video_player.set_muted(self.is_muted);
+                self.video_player.set_rate(self.playback_rate);
+                self.video_duration = self.video_player.duration();
+                self.current_time = 0.0;
+                self.is_playing = false;
+            }
+            Err(e) => {
+                self.error_msg = format!("Video playback error: {e}");
+            }
+        }
+    }
+
+    pub fn set_monitor_mode(&mut self, mode: MonitorMode, cx: &mut Context<Self>) {
+        if mode == MonitorMode::Dubbed && self.finished_video.is_empty() {
+            return;
+        }
+        if self.monitor_mode == mode {
+            return;
+        }
+        let pos = self.current_time;
+        self.monitor_mode = mode;
+        let path = self.active_video_path().to_string();
+        self.load_monitor_media(&path);
+        if pos > 0.05 {
+            self.video_player.seek(pos);
+            self.current_time = pos;
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_play_pause(&mut self, cx: &mut Context<Self>) {
+        if self.active_video_path().is_empty() {
+            return;
+        }
+        self.is_playing = self.video_player.toggle_play();
+        cx.notify();
+    }
+
+    pub fn seek_video(&mut self, time: f64, cx: &mut Context<Self>) {
+        let max_d = self.video_duration.max(self.waveform_duration).max(0.1);
+        let clamped = time.clamp(0.0, max_d);
+        self.video_player.seek(clamped);
+        self.current_time = clamped;
+        cx.notify();
+    }
+
+    pub fn set_playback_rate(&mut self, rate: f64, cx: &mut Context<Self>) {
+        self.playback_rate = rate;
+        self.video_player.set_rate(rate);
+        cx.notify();
+    }
+
+    pub fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        self.is_muted = !self.is_muted;
+        self.video_player.set_muted(self.is_muted);
+        cx.notify();
+    }
+
+    pub fn select_segment(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if idx >= self.segments.len() {
+            return;
+        }
+        self.active_index = Some(idx);
+        let seg = self.segments[idx].clone();
+        self.active_km_input
+            .update(cx, |inp, cx| inp.set_value(seg.km_text, window, cx));
+        self.active_start_input
+            .update(cx, |inp, cx| inp.set_value(format!("{:.1}", seg.start), window, cx));
+        self.active_end_input
+            .update(cx, |inp, cx| inp.set_value(format!("{:.1}", seg.end), window, cx));
+
+        let filtered = self.filtered_row_indices();
+        if let Some(pos) = filtered.iter().position(|&i| i == idx) {
+            self.script_scroll_handle
+                .scroll_to_item(pos, ScrollStrategy::Center);
+        }
+        cx.notify();
+    }
+
+    pub fn push_undo_snapshot(&mut self) {
+        self.undo_stack.push(self.segments.clone());
+        if self.undo_stack.len() > 60 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running || self.retranslating {
+            return;
+        }
+        if let Some(prev) = self.undo_stack.pop() {
+            self.redo_stack.push(self.segments.clone());
+            self.segments = prev;
+            self.preview_meta.clear();
+            if let Some(idx) = self.active_index {
+                if idx < self.segments.len() {
+                    self.select_segment(idx, window, cx);
+                } else {
+                    self.active_index = None;
+                }
+            }
+            self.status_label = "Undid last edit".to_string();
+            cx.notify();
+        }
+    }
+
+    pub fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running || self.retranslating {
+            return;
+        }
+        if let Some(next) = self.redo_stack.pop() {
+            self.undo_stack.push(self.segments.clone());
+            self.segments = next;
+            self.preview_meta.clear();
+            if let Some(idx) = self.active_index {
+                if idx < self.segments.len() {
+                    self.select_segment(idx, window, cx);
+                } else {
+                    self.active_index = None;
+                }
+            }
+            self.status_label = "Redid edit".to_string();
+            cx.notify();
+        }
+    }
+
+    pub fn update_segment_timing(
+        &mut self,
+        idx: usize,
+        start: f64,
+        end: f64,
+        record_history: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if idx >= self.segments.len() {
+            return;
+        }
+        if record_history {
+            self.push_undo_snapshot();
+        }
+        let s = (start.max(0.0) * 100.0).round() / 100.0;
+        let e = (end.max(s + 0.15) * 100.0).round() / 100.0;
+        self.segments[idx].start = s;
+        self.segments[idx].end = e;
+        self.preview_meta.remove(&idx);
+        cx.notify();
+    }
+
+    pub fn add_segment_after(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.push_undo_snapshot();
+        let (start, end, speaker) = if let Some(cur) = self.segments.get(idx) {
+            let next_start = self.segments.get(idx + 1).map(|n| n.start);
+            let s = (cur.end + 0.05).max(0.0);
+            let e = match next_start {
+                Some(ns) if ns > s + 0.3 => (s + 2.0).min(ns - 0.05),
+                _ => s + 2.0,
+            };
+            (
+                (s * 100.0).round() / 100.0,
+                (e * 100.0).round() / 100.0,
+                cur.speaker.clone(),
+            )
+        } else {
+            (0.0, 2.0, "SPEAKER_00".to_string())
+        };
+        let insert_at = (idx + 1).min(self.segments.len());
+        self.segments.insert(
+            insert_at,
+            Segment {
+                start,
+                end,
+                speaker,
+                source_text: String::new(),
+                km_text: String::new(),
+                rate: None,
+                pitch: None,
+            },
+        );
+        self.preview_meta.clear();
+        self.select_segment(insert_at, window, cx);
+    }
+
+    pub fn split_segment(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(seg) = self.segments.get(idx).cloned() else {
+            return;
+        };
+        let dur = seg.end - seg.start;
+        if dur < 0.4 {
+            return;
+        }
+        let mid = if self.current_time > seg.start + 0.18 && self.current_time < seg.end - 0.18 {
+            self.current_time
+        } else {
+            seg.start + dur / 2.0
+        };
+        let mid = (mid * 100.0).round() / 100.0;
+        let ratio = ((mid - seg.start) / dur).clamp(0.15, 0.85);
+        let (src_a, src_b) = split_text_near_ratio(&seg.source_text, ratio);
+        let (km_a, km_b) = split_text_near_ratio(&seg.km_text, ratio);
+
+        self.push_undo_snapshot();
+        self.segments[idx].end = mid;
+        self.segments[idx].source_text = src_a;
+        self.segments[idx].km_text = km_a;
+        self.segments.insert(
+            idx + 1,
+            Segment {
+                start: mid,
+                end: seg.end,
+                speaker: seg.speaker,
+                source_text: src_b,
+                km_text: km_b,
+                rate: seg.rate,
+                pitch: seg.pitch,
+            },
+        );
+        self.preview_meta.clear();
+        self.select_segment(idx + 1, window, cx);
+    }
+
+    pub fn merge_segment_with_next(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if idx + 1 >= self.segments.len() {
+            return;
+        }
+        self.push_undo_snapshot();
+        let next = self.segments.remove(idx + 1);
+        let cur = &mut self.segments[idx];
+        cur.end = cur.end.max(next.end);
+        if !next.source_text.trim().is_empty() {
+            if !cur.source_text.trim().is_empty() {
+                cur.source_text.push(' ');
+            }
+            cur.source_text.push_str(next.source_text.trim());
+        }
+        if !next.km_text.trim().is_empty() {
+            if !cur.km_text.trim().is_empty() {
+                cur.km_text.push(' ');
+            }
+            cur.km_text.push_str(next.km_text.trim());
+        }
+        self.preview_meta.clear();
+        self.select_segment(idx, window, cx);
+    }
+
+    pub fn remove_segment(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.segments.len() <= 1 || idx >= self.segments.len() {
+            return;
+        }
+        self.push_undo_snapshot();
+        self.segments.remove(idx);
+        self.preview_meta.clear();
+        let next_idx = idx.min(self.segments.len().saturating_sub(1));
+        self.select_segment(next_idx, window, cx);
+    }
+
+    pub fn auto_fix_timing(&mut self, cx: &mut Context<Self>) {
+        let (fixed, count) = auto_fix_timing_overlaps(&self.segments, 0.02, 0.25);
+        if count == 0 {
+            return;
+        }
+        self.push_undo_snapshot();
+        self.segments = fixed;
+        self.preview_meta.clear();
+        self.status_label = format!(
+            "Fixed timing on {count} line{}",
+            if count == 1 { "" } else { "s" }
+        );
+        cx.notify();
+    }
+
+    pub fn auto_fit_warnings(&mut self, cx: &mut Context<Self>) {
+        let warn_idxs = self.warning_indices();
+        if warn_idxs.is_empty() {
+            return;
+        }
+        self.push_undo_snapshot();
+        let mut adjusted = 0;
+        let len = self.segments.len();
+        for idx in warn_idxs {
+            let next_start = if idx + 1 < len {
+                Some(self.segments[idx + 1].start)
+            } else {
+                None
+            };
+            let seg = &mut self.segments[idx];
+            if let Some(ns) = next_start {
+                let gap = ns - seg.end;
+                if gap > 0.12 {
+                    let expand = (gap - 0.06).min(0.8);
+                    seg.end = ((seg.end + expand) * 100.0).round() / 100.0;
+                    adjusted += 1;
+                }
+            }
+        }
+        self.preview_meta.clear();
+        self.status_label = format!("Expanded tight slots on {adjusted} warning line(s)");
+        cx.notify();
+    }
+
+    pub fn replace_all_khmer(&mut self, cx: &mut Context<Self>) {
+        let (next, lines, hits) = find_and_replace_khmer_text(
+            &self.segments,
+            &self.find_text,
+            &self.replace_text,
+            self.speaker_filter.as_deref(),
+        );
+        if hits == 0 {
+            return;
+        }
+        self.push_undo_snapshot();
+        self.segments = next;
+        self.preview_meta.clear();
+        self.status_label = format!(
+            "Replaced {hits} match{} in {lines} line{}",
+            if hits == 1 { "" } else { "es" },
+            if lines == 1 { "" } else { "s" }
+        );
+        cx.notify();
+    }
+
+    pub fn jump_next_warning(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let warns = self.warning_indices();
+        if warns.is_empty() {
+            return;
+        }
+        let next = match self.active_index {
+            Some(cur) => warns
+                .iter()
+                .copied()
+                .find(|&i| i > cur)
+                .unwrap_or(warns[0]),
+            None => warns[0],
+        };
+        self.select_segment(next, window, cx);
+        if let Some(seg) = self.segments.get(next) {
+            self.seek_video(seg.start, cx);
+        }
+    }
+
+    pub fn apply_glossary_to_current(&mut self, cx: &mut Context<Self>) {
+        let pairs: Vec<(String, String)> = self
+            .glossary_entries
+            .iter()
+            .filter_map(|e| {
+                let s = e.source.trim();
+                let t = e.target.trim();
+                if !s.is_empty() && !t.is_empty() {
+                    Some((s.to_string(), t.to_string()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if pairs.is_empty() || self.segments.is_empty() {
+            return;
+        }
+        self.push_undo_snapshot();
+        let mut updated = 0;
+        for seg in &mut self.segments {
+            let orig = seg.km_text.clone();
+            let mut next = orig.clone();
+            for (src, dst) in &pairs {
+                next = next.replace(src.as_str(), dst.as_str());
+            }
+            if next != orig {
+                seg.km_text = next;
+                updated += 1;
+            }
+        }
+        self.preview_meta.clear();
+        self.status_label = format!("Applied glossary to {updated} line(s)");
+        cx.notify();
+    }
+
+    pub fn add_speaker(&mut self, cx: &mut Context<Self>) {
+        let existing = self.speakers();
+        let mut n = existing.len();
+        let mut candidate = format!("SPEAKER_{n:02}");
+        while existing.contains(&candidate) {
+            n += 1;
+            candidate = format!("SPEAKER_{n:02}");
+        }
+        self.custom_speakers.push(candidate.clone());
+        let voice_id = EDGE_VOICES[n % EDGE_VOICES.len()].id.to_string();
+        self.speaker_voices.insert(candidate.clone(), voice_id);
+        self.speaker_voices_edited = true;
+        self.status_label = format!("Added speaker {candidate}");
+        cx.notify();
+    }
+
+    pub fn save_studio_defaults(&mut self, cx: &mut Context<Self>) {
+        let defaults = StudioToolDefaults {
+            asr_backend: self.asr_backend,
+            asr_model: self.asr_model.clone(),
+            source_lang: self.source_lang.clone(),
+            diarize: self.diarize,
+            num_speakers: self.num_speakers.clone(),
+            translate_backend: self.translate_backend.clone(),
+            tts_backend: self.tts_backend.clone(),
+            tts_voice: self.tts_voice.clone(),
+            bg_volume: self.bg_volume,
+            duck: self.duck,
+            remove_vocals: self.remove_vocals,
+            dub_volume: self.dub_volume,
+            normalize_dub: self.normalize_dub,
+            fit_gaps: self.fit_gaps,
+            subtitle_format: self.subtitle_format.clone(),
+            dual_subtitles: self.dual_subtitles,
+            burn_subtitles: self.burn_subtitles,
+            subtitle_font_size: self.subtitle_font_size,
+            subtitle_margin_v: self.subtitle_margin_v,
+            subtitle_box: self.subtitle_box,
+            subtitle_position: self.subtitle_position,
+            subtitle_style: self.subtitle_style,
+            show_subtitle_overlay: self.show_subtitle_overlay,
+            dock_collapsed: self.dock_collapsed,
+        };
+        self.storage.save_defaults(&defaults);
+        self.status_label = "Saved current studio settings as default".to_string();
+        cx.notify();
+    }
+
+    pub fn reset_studio_defaults(&mut self, cx: &mut Context<Self>) {
+        let d = StudioToolDefaults::default();
+        self.asr_backend = d.asr_backend;
+        self.asr_model = d.asr_model.clone();
+        self.source_lang = d.source_lang.clone();
+        self.diarize = d.diarize;
+        self.num_speakers = d.num_speakers.clone();
+        self.translate_backend = d.translate_backend.clone();
+        self.tts_backend = d.tts_backend.clone();
+        self.tts_voice = d.tts_voice.clone();
+        self.bg_volume = d.bg_volume;
+        self.duck = d.duck;
+        self.remove_vocals = d.remove_vocals;
+        self.dub_volume = d.dub_volume;
+        self.normalize_dub = d.normalize_dub;
+        self.fit_gaps = d.fit_gaps;
+        self.subtitle_format = d.subtitle_format.clone();
+        self.dual_subtitles = d.dual_subtitles;
+        self.burn_subtitles = d.burn_subtitles;
+        self.subtitle_font_size = d.subtitle_font_size;
+        self.subtitle_margin_v = d.subtitle_margin_v;
+        self.subtitle_box = d.subtitle_box;
+        self.subtitle_position = d.subtitle_position;
+        self.subtitle_style = d.subtitle_style;
+        self.show_subtitle_overlay = d.show_subtitle_overlay;
+        self.dock_collapsed = d.dock_collapsed;
+        self.storage.save_defaults(&d);
+        self.status_label = "Reset studio settings to factory defaults".to_string();
+        cx.notify();
+    }
+
+    pub fn clear_session(&mut self, cx: &mut Context<Self>) {
+        self.video_player.close();
+        self.audio_player.stop();
+        if let Some(old) = self.current_frame.take() {
+            self.stale_frames.push(old);
+        }
+        self.video_path.clear();
+        self.output_path.clear();
+        self.translated_json_path.clear();
+        self.finished_video.clear();
+        self.finished_subtitles.clear();
+        self.segments.clear();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.preview_meta.clear();
+        self.embedded_subs.clear();
+        self.waveform_peaks.clear();
+        self.waveform_duration = 0.0;
+        self.cut_ranges.clear();
+        self.pending_cut_start = None;
+        self.active_index = None;
+        self.current_time = 0.0;
+        self.video_duration = 0.0;
+        self.is_playing = false;
+        self.render_qc = None;
+        self.error_msg.clear();
+        self.current_step = 0;
+        self.status_label = "Ready".to_string();
+        cx.notify();
+    }
+
+    pub fn record_recent_session(&mut self) {
+        if self.video_path.trim().is_empty() && self.translated_json_path.trim().is_empty() {
+            return;
+        }
+        let id = if !self.video_path.is_empty() {
+            self.video_path.clone()
+        } else {
+            self.translated_json_path.clone()
+        };
+        let name = get_base_name(&id);
+        let entry = StudioSession {
+            id: id.clone(),
+            name,
+            updated_at: chrono::Utc::now().timestamp_millis(),
+            video_path: self.video_path.clone(),
+            output_path: self.output_path.clone(),
+            translated_json_path: self.translated_json_path.clone(),
+            finished_video: self.finished_video.clone(),
+            asr_backend: self.asr_backend,
+            asr_model: self.asr_model.clone(),
+            source_lang: self.source_lang.clone(),
+            diarize: self.diarize,
+            num_speakers: self.num_speakers.clone(),
+            translate_backend: self.translate_backend.clone(),
+            tts_backend: self.tts_backend.clone(),
+            tts_voice: self.tts_voice.clone(),
+            speaker_voices: self.speaker_voices.clone(),
+            bg_volume: self.bg_volume,
+            duck: self.duck,
+            remove_vocals: self.remove_vocals,
+            dub_volume: self.dub_volume,
+            normalize_dub: self.normalize_dub,
+            fit_gaps: self.fit_gaps,
+            subtitle_format: self.subtitle_format.clone(),
+            dual_subtitles: self.dual_subtitles,
+            burn_subtitles: self.burn_subtitles,
+            subtitle_font_size: self.subtitle_font_size,
+            subtitle_margin_v: self.subtitle_margin_v,
+            subtitle_box: self.subtitle_box,
+            subtitle_position: self.subtitle_position,
+            subtitle_style: self.subtitle_style,
+        };
+        self.recent_sessions.retain(|s| s.id != id);
+        self.recent_sessions.insert(0, entry);
+        self.recent_sessions.truncate(12);
+        self.storage.save_recent_sessions(&self.recent_sessions);
+    }
+
+    pub fn apply_session(&mut self, session: StudioSession, cx: &mut Context<Self>) {
+        self.asr_backend = session.asr_backend;
+        self.asr_model = session.asr_model;
+        self.source_lang = session.source_lang;
+        self.diarize = session.diarize;
+        self.num_speakers = session.num_speakers;
+        self.translate_backend = session.translate_backend;
+        self.tts_backend = session.tts_backend;
+        self.tts_voice = session.tts_voice;
+        if !session.speaker_voices.is_empty() {
+            self.speaker_voices = session.speaker_voices;
+        }
+        self.bg_volume = session.bg_volume;
+        self.duck = session.duck;
+        self.remove_vocals = session.remove_vocals;
+        self.dub_volume = session.dub_volume;
+        self.normalize_dub = session.normalize_dub;
+        self.fit_gaps = session.fit_gaps;
+        self.subtitle_format = session.subtitle_format;
+        self.dual_subtitles = session.dual_subtitles;
+        self.burn_subtitles = session.burn_subtitles;
+        self.subtitle_font_size = session.subtitle_font_size;
+        self.subtitle_margin_v = session.subtitle_margin_v;
+        self.subtitle_box = session.subtitle_box;
+        self.subtitle_position = session.subtitle_position;
+        self.subtitle_style = session.subtitle_style;
+
+        if !session.video_path.is_empty() {
+            self.open_video_file(session.video_path, cx);
+        }
+        if !session.output_path.is_empty() {
+            self.output_path = session.output_path;
+        }
+        if !session.finished_video.is_empty() && PathBuf::from(&session.finished_video).is_file() {
+            self.finished_video = session.finished_video;
+        }
+        if !session.translated_json_path.is_empty()
+            && PathBuf::from(&session.translated_json_path).is_file()
+        {
+            self.load_translated_json_from_path(session.translated_json_path, cx);
+        }
+        cx.notify();
+    }
+
+    // ---- Native Async File Dialogs ----
+
+    pub fn pick_video(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select input video".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(first) = paths.into_iter().next() {
+                    let path_str = first.to_string_lossy().into_owned();
+                    let _ = this.update(cx, |app, cx| app.open_video_file(path_str, cx));
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn pick_output_path(&mut self, cx: &mut Context<Self>) {
+        let dir = PathBuf::from(&self.output_path)
+            .parent()
+            .map(PathBuf::from)
+            .or_else(|| {
+                PathBuf::from(&self.video_path)
+                    .parent()
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| dirs::video_dir().unwrap_or_else(|| PathBuf::from(".")));
+        let suggested = if !self.output_path.is_empty() {
+            get_base_name(&self.output_path)
+        } else {
+            "dubbed_km.mp4".to_string()
+        };
+        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let path_str = path.to_string_lossy().into_owned();
+                let _ = this.update(cx, |app, cx| {
+                    app.output_path = path_str;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn pick_translated_json(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Load translated JSON".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(first) = paths.into_iter().next() {
+                    let path_str = first.to_string_lossy().into_owned();
+                    let _ = this.update(cx, |app, cx| {
+                        app.load_translated_json_from_path(path_str, cx)
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn load_translated_json_from_path(&mut self, path: String, cx: &mut Context<Self>) {
+        match backend::load_translated_json(&path) {
+            Ok(raw) => {
+                let segs: Vec<Segment> = raw
+                    .get("segments")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                self.translated_json_path = path.clone();
+                self.segments = segs;
+                self.undo_stack.clear();
+                self.redo_stack.clear();
+                self.preview_meta.clear();
+                self.active_index = None;
+                self.error_msg.clear();
+                self.status_label = format!(
+                    "Loaded {} lines from {}",
+                    self.segments.len(),
+                    get_base_name(&path)
+                );
+                self.record_recent_session();
+            }
+            Err(e) => {
+                self.error_msg = e;
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn pick_import_subtitle(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import subtitle (.srt, .vtt, .ass)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(first) = paths.into_iter().next() {
+                    let sub_path = first.to_string_lossy().into_owned();
+                    let _ = this.update(cx, |app, cx| app.run_import_subtitle_file(sub_path, cx));
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn run_import_subtitle_file(&mut self, sub_path: String, cx: &mut Context<Self>) {
+        self.importing_subs = true;
+        self.error_msg.clear();
+        self.status_label = format!("Importing {}…", get_base_name(&sub_path));
+        cx.notify();
+
+        let video_opt = (!self.video_path.trim().is_empty()).then(|| self.video_path.clone());
+        let backend_name = self.translate_backend.clone();
+        let src_lang = Some(self.source_lang.clone());
+        let glossary = self.glossary_json_value();
+        let llm = self.llm_json_value();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    backend::import_subtitle_file(
+                        &sub_path,
+                        video_opt.as_deref(),
+                        "translate",
+                        &backend_name,
+                        src_lang.as_deref(),
+                        glossary.as_ref(),
+                        llm.as_ref(),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.importing_subs = false;
+                match res {
+                    Ok(imported) => {
+                        app.translated_json_path = imported.translated_json;
+                        app.segments = imported.segments;
+                        app.preview_meta.clear();
+                        app.status_label =
+                            format!("Imported {} subtitle lines", app.segments.len());
+                    }
+                    Err(e) => {
+                        app.error_msg = e;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn run_import_embedded_track(&mut self, stream_index: usize, cx: &mut Context<Self>) {
+        if self.video_path.trim().is_empty() {
+            return;
+        }
+        self.importing_subs = true;
+        self.error_msg.clear();
+        self.status_label = format!("Extracting embedded track #{stream_index}…");
+        cx.notify();
+
+        let video = self.video_path.clone();
+        let backend_name = self.translate_backend.clone();
+        let src_lang = Some(self.source_lang.clone());
+        let glossary = self.glossary_json_value();
+        let llm = self.llm_json_value();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    backend::extract_embedded_subtitle(
+                        &video,
+                        stream_index,
+                        "translate",
+                        &backend_name,
+                        src_lang.as_deref(),
+                        glossary.as_ref(),
+                        llm.as_ref(),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.importing_subs = false;
+                match res {
+                    Ok(imported) => {
+                        app.translated_json_path = imported.translated_json;
+                        app.segments = imported.segments;
+                        app.preview_meta.clear();
+                        app.status_label = format!(
+                            "Imported {} lines from track #{stream_index}",
+                            app.segments.len()
+                        );
+                    }
+                    Err(e) => app.error_msg = e,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ---- Pipeline & Backend Tasks ----
+
+    fn glossary_json_value(&self) -> Option<serde_json::Value> {
+        let map = self.glossary_map();
+        if map.is_empty() {
+            None
+        } else {
+            serde_json::to_value(map).ok()
+        }
+    }
+
+    fn llm_json_value(&self) -> Option<serde_json::Value> {
+        if self.translate_backend == "llm" {
+            serde_json::to_value(&self.llm_config).ok()
+        } else {
+            None
+        }
+    }
+
+    fn effective_asr_config(&self) -> (String, Option<String>, Option<serde_json::Value>) {
+        if self.asr_backend == AsrBackend::Local {
+            return (self.asr_model.clone(), None, None);
+        }
+        let cfg = self
+            .asr_cloud_configs
+            .get(self.asr_backend)
+            .cloned()
+            .unwrap_or_else(|| AsrCloudConfigs::default().groq);
+        let mut api_key = cfg.api_key.clone();
+        if api_key.trim().is_empty()
+            && self.asr_backend == AsrBackend::Gemini
+            && self.llm_config.provider == LlmProvider::Gemini
+        {
+            api_key = self.llm_config.api_key.clone();
+        }
+        let val = serde_json::json!({
+            "model": cfg.model,
+            "baseUrl": cfg.base_url,
+            "apiKey": api_key,
+        });
+        (cfg.model, Some(cfg.base_url), Some(val))
+    }
+
+    pub fn build_dubbing_options(
+        &self,
+        mode: &str,
+        video_override: Option<String>,
+        output_override: Option<String>,
+    ) -> DubbingOptions {
+        let (asr_model, asr_base_url, asr_config) = self.effective_asr_config();
+        let num_speakers = self.num_speakers.trim().parse::<u32>().ok().filter(|&n| n > 0);
+        let speaker_voices = if self.speaker_voices.is_empty() {
+            None
+        } else {
+            serde_json::to_value(&self.speaker_voices).ok()
+        };
+        let blur_region = if self.blur_region.enabled {
+            serde_json::to_value(self.blur_region).ok()
+        } else {
+            None
+        };
+        let video_path = video_override.unwrap_or_else(|| self.video_path.clone());
+        let output_path = output_override.or_else(|| {
+            if self.output_path.trim().is_empty() {
+                None
+            } else {
+                Some(self.output_path.clone())
+            }
+        });
+        let translated_json_path = if mode == "render" && !self.translated_json_path.trim().is_empty() {
+            Some(self.translated_json_path.clone())
+        } else {
+            None
+        };
+        DubbingOptions {
+            video_path,
+            output_path,
+            mode: Some(mode.to_string()),
+            translated_json_path,
+            asr_backend: self.asr_backend.as_str().to_string(),
+            asr_model,
+            asr_base_url,
+            asr_config,
+            source_lang: Some(self.source_lang.clone()),
+            diarize: self.diarize,
+            num_speakers,
+            translate_backend: self.translate_backend.clone(),
+            glossary: self.glossary_json_value(),
+            llm_config: self.llm_json_value(),
+            tts_backend: self.tts_backend.clone(),
+            voice: self.tts_voice.clone(),
+            speaker_voices,
+            bg_volume: self.bg_volume,
+            duck: self.duck,
+            remove_vocals: self.remove_vocals,
+            dub_volume: self.dub_volume,
+            normalize_dub: self.normalize_dub,
+            subtitle_format: if self.subtitle_format == "none" {
+                None
+            } else {
+                Some(self.subtitle_format.clone())
+            },
+            dual_subtitles: self.dual_subtitles,
+            burn_subtitles: self.burn_subtitles,
+            subtitle_font_size: self.subtitle_font_size,
+            subtitle_margin_v: self.subtitle_margin_v,
+            subtitle_box: self.subtitle_box,
+            subtitle_position: self.subtitle_position.as_str().to_string(),
+            subtitle_style: Some(self.subtitle_style.as_str().to_string()),
+            blur_region,
+            fit_gaps: self.fit_gaps,
+        }
+    }
+
+    pub fn run_pipeline(&mut self, mode: &str, cx: &mut Context<Self>) {
+        if self.running || self.video_path.trim().is_empty() {
+            return;
+        }
+        // Save edited segments back to translated_json before render
+        if mode == "render" && !self.translated_json_path.trim().is_empty() && !self.segments.is_empty() {
+            if let Err(e) = backend::save_translated_segments(&self.translated_json_path, &self.segments) {
+                self.error_msg = e;
+                cx.notify();
+                return;
+            }
+        }
+
+        let options = self.build_dubbing_options(mode, None, None);
+        let mode_owned = mode.to_string();
+        self.running = true;
+        self.running_mode = Some(mode_owned.clone());
+        self.can_retry_translate = false;
+        self.error_msg.clear();
+        self.current_step = if mode == "render" { 3 } else { 1 };
+        self.run_started_at = Some(Instant::now());
+        self.run_elapsed_sec = 0;
+        self.live_stage_detail = None;
+        self.live_sub_fraction = None;
+        self.status_label = match mode {
+            "prepare" => "Transcribing & translating…".to_string(),
+            "render" => "Rendering Khmer dub…".to_string(),
+            _ => "Running full dub pipeline…".to_string(),
+        };
+        self.logs.push(format!("--- Starting pipeline ({mode}) ---"));
+        cx.notify();
+
+        let (tx, rx) = std::sync::mpsc::channel::<PipelineEvent>();
+        let bg_task = cx.background_executor().spawn(async move {
+            backend::execute_pipeline(options, move |ev| {
+                let _ = tx.send(ev);
+            })
+        });
+
+        cx.spawn(async move |this, cx| {
+            // Poll event channel while pipeline runs
+            let mut bg = Some(bg_task);
+            loop {
+                while let Ok(ev) = rx.try_recv() {
+                    let _ = this.update(cx, |app, cx| {
+                        match ev {
+                            PipelineEvent::Log(line) => {
+                                let (detail, frac) = parse_realtime_pipeline_log(&line);
+                                if let Some(d) = detail {
+                                    app.live_stage_detail = Some(d);
+                                }
+                                if let Some(f) = frac {
+                                    app.live_sub_fraction = Some(f);
+                                }
+                                app.logs.push(line);
+                                if app.logs.len() > 2000 {
+                                    app.logs.drain(0..500);
+                                }
+                            }
+                            PipelineEvent::Stage(st) => {
+                                app.current_step = st.step;
+                                app.status_label = st.label;
+                                app.live_stage_detail = None;
+                                app.live_sub_fraction = None;
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+
+                if bg.as_ref().is_none() {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+
+                // Try polling completion non-blockingly via futures-lite? Simpler: check if channel disconnected!
+                match rx.try_recv() {
+                    Ok(ev) => {
+                        let _ = this.update(cx, |app, cx| {
+                            match ev {
+                                PipelineEvent::Log(line) => app.logs.push(line),
+                                PipelineEvent::Stage(st) => {
+                                    app.current_step = st.step;
+                                    app.status_label = st.label;
+                                }
+                            }
+                            cx.notify();
+                        });
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let res = bg.take().unwrap().await;
+                        let _ = this.update(cx, |app, cx| {
+                            app.running = false;
+                            app.running_mode = None;
+                            app.run_started_at = None;
+                            app.live_stage_detail = None;
+                            app.live_sub_fraction = None;
+                            match res {
+                                Ok(result) => {
+                                    if let Some(tj) = result.translated_json {
+                                        app.translated_json_path = tj;
+                                    }
+                                    if let Some(segs) = result.segments {
+                                        app.segments = segs;
+                                        app.preview_meta.clear();
+                                    }
+                                    if !app.speaker_voices_edited {
+                                        let auto_voices = resolve_speaker_voices_from_genders(
+                                            result.speaker_genders.as_ref(),
+                                            result.speaker_pitches.as_ref(),
+                                        );
+                                        for (k, v) in auto_voices {
+                                            app.speaker_voices.insert(k, v);
+                                        }
+                                    }
+                                    if let Some(subp) = result.subtitles_path {
+                                        app.finished_subtitles = subp;
+                                    }
+                                    if let Some(qc) = result.qc {
+                                        app.render_qc = Some(qc);
+                                    }
+                                    if let Some(out_vid) = result.output_video {
+                                        app.finished_video = out_vid.clone();
+                                        app.current_step = 4;
+                                        app.status_label =
+                                            format!("Dubbed: {}", get_base_name(&out_vid));
+                                        app.set_monitor_mode(MonitorMode::Dubbed, cx);
+                                    } else if mode_owned == "prepare" {
+                                        app.current_step = 2;
+                                        app.status_label = format!(
+                                            "Prepared {} lines",
+                                            app.segments.len()
+                                        );
+                                    }
+                                    app.record_recent_session();
+                                }
+                                Err(err) => {
+                                    if app.current_step == 2 && mode_owned == "prepare" {
+                                        app.can_retry_translate = true;
+                                    }
+                                    app.error_msg = err;
+                                    app.status_label = "Pipeline failed".to_string();
+                                }
+                            }
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn preview_segment(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(seg) = self.segments.get(idx).cloned() else {
+            return;
+        };
+        if seg.km_text.trim().is_empty() {
+            return;
+        }
+        let voice = self
+            .speaker_voices
+            .get(&seg.speaker)
+            .cloned()
+            .unwrap_or_else(|| self.tts_voice.clone());
+        let backend_name = self.tts_backend.clone();
+        let slot_dur = (seg.end - seg.start).max(0.1);
+        self.previewing_idx = Some(idx);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    backend::preview_segment_tts(
+                        &seg.km_text,
+                        slot_dur,
+                        &backend_name,
+                        &voice,
+                        seg.rate,
+                        seg.pitch,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.previewing_idx = None;
+                match res {
+                    Ok(pr) => {
+                        app.preview_meta.insert(
+                            idx,
+                            PreviewMeta {
+                                duration: pr.duration,
+                                tempo: pr.tempo,
+                            },
+                        );
+                        if let Err(e) = app.audio_player.play(&pr.wav_path) {
+                            app.error_msg = e;
+                        }
+                    }
+                    Err(e) => app.error_msg = e,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn preview_speaker_voice(&mut self, speaker: String, cx: &mut Context<Self>) {
+        let sample = get_speaker_preview_sample_text(&self.segments, &speaker);
+        let voice = self
+            .speaker_voices
+            .get(&speaker)
+            .cloned()
+            .unwrap_or_else(|| self.tts_voice.clone());
+        let backend_name = self.tts_backend.clone();
+        self.previewing_speaker = Some(speaker);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    backend::preview_segment_tts(&sample, 0.0, &backend_name, &voice, None, None)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.previewing_speaker = None;
+                match res {
+                    Ok(pr) => {
+                        if let Err(e) = app.audio_player.play(&pr.wav_path) {
+                            app.error_msg = e;
+                        }
+                    }
+                    Err(e) => app.error_msg = e,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn preview_all_segments(&mut self, cx: &mut Context<Self>) {
+        if self.preview_all_running || self.segments.is_empty() {
+            return;
+        }
+        self.preview_all_running = true;
+        self.preview_all_stop.store(false, Ordering::Release);
+        self.status_label = "Checking TTS speed for all lines…".to_string();
+        cx.notify();
+
+        let items: Vec<serde_json::Value> = self
+            .segments
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.km_text.trim().is_empty())
+            .map(|(idx, s)| {
+                let voice = self
+                    .speaker_voices
+                    .get(&s.speaker)
+                    .cloned()
+                    .unwrap_or_else(|| self.tts_voice.clone());
+                serde_json::json!({
+                    "index": idx,
+                    "text": s.km_text,
+                    "slot_duration": (s.end - s.start).max(0.1),
+                    "voice": voice,
+                    "rate": s.rate.unwrap_or(0),
+                    "pitch": s.pitch.unwrap_or(0),
+                })
+            })
+            .collect();
+        let backend_name = self.tts_backend.clone();
+        let default_voice = self.tts_voice.clone();
+        let stop_flag = Arc::clone(&self.preview_all_stop);
+
+        cx.spawn(async move |this, cx| {
+            for chunk in items.chunks(12) {
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let batch = chunk.to_vec();
+                let b = backend_name.clone();
+                let v = default_voice.clone();
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { backend::preview_segments_batch(&batch, &b, &v) })
+                    .await;
+                let ok = this
+                    .update(cx, |app, cx| match res {
+                        Ok(list) => {
+                            for item in list {
+                                app.preview_meta.insert(
+                                    item.index,
+                                    PreviewMeta {
+                                        duration: item.duration,
+                                        tempo: item.tempo,
+                                    },
+                                );
+                            }
+                            cx.notify();
+                        }
+                        Err(e) => {
+                            app.error_msg = e;
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |app, cx| {
+                app.preview_all_running = false;
+                app.status_label = format!("Checked {} lines", app.preview_meta.len());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn preview_dub_mix(&mut self, cx: &mut Context<Self>) {
+        if self.mix_preview_playing {
+            self.audio_player.stop();
+            self.mix_preview_playing = false;
+            cx.notify();
+            return;
+        }
+        if self.mix_preview_loading
+            || self.video_path.trim().is_empty()
+            || self.translated_json_path.trim().is_empty()
+        {
+            return;
+        }
+        if let Err(e) = backend::save_translated_segments(&self.translated_json_path, &self.segments) {
+            self.error_msg = e;
+            cx.notify();
+            return;
+        }
+        let opts = MixPreviewOptions {
+            video_path: self.video_path.clone(),
+            translated_json: self.translated_json_path.clone(),
+            tts_backend: self.tts_backend.clone(),
+            voice: self.tts_voice.clone(),
+            speaker_voices: serde_json::to_value(&self.speaker_voices).ok(),
+            bg_volume: self.bg_volume,
+            duck: self.duck,
+            remove_vocals: self.remove_vocals,
+            dub_volume: self.dub_volume,
+            normalize_dub: self.normalize_dub,
+            fit_gaps: self.fit_gaps,
+        };
+        self.mix_preview_loading = true;
+        self.status_label = "Rendering Khmer mix preview…".to_string();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { backend::preview_dub_mix(&opts) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.mix_preview_loading = false;
+                match res {
+                    Ok(mix) => {
+                        app.status_label = format!(
+                            "Playing mix preview ({:.1}s · {} lines)",
+                            mix.duration, mix.segment_count
+                        );
+                        match app.audio_player.play(&mix.output_wav) {
+                            Ok(()) => app.mix_preview_playing = true,
+                            Err(e) => app.error_msg = e,
+                        }
+                    }
+                    Err(e) => app.error_msg = e,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn retranslate(&mut self, indices: Option<Vec<usize>>, tone_override: Option<LlmTone>, cx: &mut Context<Self>) {
+        if self.retranslating || self.running || self.translated_json_path.trim().is_empty() {
+            return;
+        }
+        if let Err(e) = backend::save_translated_segments(&self.translated_json_path, &self.segments) {
+            self.error_msg = e;
+            cx.notify();
+            return;
+        }
+
+        self.retranslating = true;
+        self.retranslating_idx = indices.as_ref().and_then(|v| if v.len() == 1 { Some(v[0]) } else { None });
+        self.run_started_at = Some(Instant::now());
+        self.run_elapsed_sec = 0;
+        self.error_msg.clear();
+        self.status_label = "Re-translating to Khmer…".to_string();
+        cx.notify();
+
+        let tj = self.translated_json_path.clone();
+        let backend_name = self.translate_backend.clone();
+        let src_lang = Some(self.source_lang.clone());
+        let glossary = self.glossary_json_value();
+        let llm = if backend_name == "llm" {
+            let mut cfg = self.llm_config.clone();
+            if let Some(t) = tone_override {
+                cfg.tone = t;
+            }
+            serde_json::to_value(cfg).ok()
+        } else {
+            None
+        };
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    backend::retranslate_segments(
+                        &tj,
+                        &backend_name,
+                        src_lang.as_deref(),
+                        glossary.as_ref(),
+                        llm.as_ref(),
+                        indices.as_deref(),
+                        |_| {},
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.retranslating = false;
+                app.retranslating_idx = None;
+                app.run_started_at = None;
+                match res {
+                    Ok(rt) => {
+                        app.push_undo_snapshot();
+                        app.segments = rt.segments;
+                        app.preview_meta.clear();
+                        app.status_label = format!("Re-translated via {}", rt.backend);
+                    }
+                    Err(e) => app.error_msg = e,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn export_subtitles_now(&mut self, format: &str, cx: &mut Context<Self>) {
+        if self.translated_json_path.trim().is_empty() || self.segments.is_empty() {
+            return;
+        }
+        let _ = backend::save_translated_segments(&self.translated_json_path, &self.segments);
+        let dir = PathBuf::from(&self.video_path)
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let stem = get_base_name(&self.video_path)
+            .rsplit_once('.')
+            .map(|(s, _)| s.to_string())
+            .unwrap_or_else(|| "subtitles".to_string());
+        let suggested = format!("{stem}_km.{format}");
+        let fmt = format.to_string();
+        let tj = self.translated_json_path.clone();
+        let dual = self.dual_subtitles;
+        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let out_str = path.to_string_lossy().into_owned();
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { backend::export_subtitles_file(&tj, &out_str, &fmt, dual) })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    match res {
+                        Ok(out) => {
+                            app.finished_subtitles = out.clone();
+                            app.status_label = format!("Exported {}", get_base_name(&out));
+                        }
+                        Err(e) => app.error_msg = e,
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn export_audio_now(&mut self, format: &str, cx: &mut Context<Self>) {
+        let src = if !self.finished_video.is_empty() {
+            self.finished_video.clone()
+        } else {
+            self.video_path.clone()
+        };
+        if src.trim().is_empty() {
+            return;
+        }
+        let dir = PathBuf::from(&src)
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let stem = get_base_name(&src)
+            .rsplit_once('.')
+            .map(|(s, _)| s.to_string())
+            .unwrap_or_else(|| "audio".to_string());
+        let suggested = format!("{stem}.{format}");
+        let fmt = format.to_string();
+        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let out_str = path.to_string_lossy().into_owned();
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { backend::export_audio_track(&src, &out_str, &fmt) })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    match res {
+                        Ok(out) => app.status_label = format!("Exported {}", get_base_name(&out)),
+                        Err(e) => app.error_msg = e,
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn export_vertical_short_now(&mut self, cx: &mut Context<Self>) {
+        let src = if !self.finished_video.is_empty() {
+            self.finished_video.clone()
+        } else {
+            self.video_path.clone()
+        };
+        if src.trim().is_empty() {
+            return;
+        }
+        let dir = PathBuf::from(&src)
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let stem = get_base_name(&src)
+            .rsplit_once('.')
+            .map(|(s, _)| s.to_string())
+            .unwrap_or_else(|| "short".to_string());
+        let suggested = format!("{stem}_9x16_short.mp4");
+        let attach_subs = !( !self.finished_video.is_empty() && self.burn_subtitles )
+            && !self.segments.is_empty()
+            && !self.translated_json_path.trim().is_empty();
+        if attach_subs {
+            let _ = backend::save_translated_segments(&self.translated_json_path, &self.segments);
+        }
+        let tj = if attach_subs {
+            Some(self.translated_json_path.clone())
+        } else {
+            None
+        };
+        let dual = self.dual_subtitles;
+        let font_size = self.subtitle_font_size.max(22);
+        let sub_box = self.subtitle_style == SubtitleStyle::Karaoke || self.subtitle_box;
+        let style = if self.subtitle_style == SubtitleStyle::Classic {
+            "capcut".to_string()
+        } else {
+            self.subtitle_style.as_str().to_string()
+        };
+        let blur = if self.blur_region.enabled {
+            serde_json::to_value(self.blur_region).ok()
+        } else {
+            None
+        };
+
+        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let out_str = path.to_string_lossy().into_owned();
+                let _ = this.update(cx, |app, cx| {
+                    app.status_label = "Exporting 9:16 vertical short…".to_string();
+                    cx.notify();
+                });
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        backend::export_vertical_short(
+                            &src,
+                            &out_str,
+                            tj.as_deref(),
+                            dual,
+                            font_size,
+                            sub_box,
+                            Some(&style),
+                            blur.as_ref(),
+                        )
+                    })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    match res {
+                        Ok(out) => app.status_label = format!("Exported 9:16: {}", get_base_name(&out)),
+                        Err(e) => app.error_msg = e,
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn export_project_file(&mut self, cx: &mut Context<Self>) {
+        if self.segments.is_empty() {
+            return;
+        }
+        let dir = PathBuf::from(&self.video_path)
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let stem = get_base_name(&self.video_path)
+            .rsplit_once('.')
+            .map(|(s, _)| s.to_string())
+            .unwrap_or_else(|| "khmer_project".to_string());
+        let suggested = format!("{stem}.kdub.json");
+        let payload = KhmerDubProjectFile {
+            format: "khmer-dubbing-project".into(),
+            version: 1,
+            exported_at: chrono::Utc::now().to_rfc3339(),
+            video_name: get_base_name(&self.video_path),
+            video_path: (!self.video_path.is_empty()).then(|| self.video_path.clone()),
+            segments: self.segments.clone(),
+            speaker_voices: self.speaker_voices.clone(),
+            tts_backend: Some(self.tts_backend.clone()),
+            tts_voice: Some(self.tts_voice.clone()),
+            bg_volume: Some(self.bg_volume),
+            dub_volume: Some(self.dub_volume),
+            duck: Some(self.duck),
+            remove_vocals: Some(self.remove_vocals),
+            normalize_dub: Some(self.normalize_dub),
+            burn_subtitles: Some(self.burn_subtitles),
+            dual_subtitles: Some(self.dual_subtitles),
+            subtitle_font_size: Some(self.subtitle_font_size),
+            subtitle_margin_v: Some(self.subtitle_margin_v),
+            subtitle_box: Some(self.subtitle_box),
+            subtitle_position: Some(self.subtitle_position),
+            diarize: Some(self.diarize),
+            num_speakers: Some(self.num_speakers.clone()),
+        };
+        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let p_str = path.to_string_lossy().into_owned();
+                let res = serde_json::to_value(&payload)
+                    .map_err(|e| e.to_string())
+                    .and_then(|v| backend::save_project_json(&p_str, &v));
+                let _ = this.update(cx, |app, cx| {
+                    match res {
+                        Ok(()) => app.status_label = format!("Exported {}", get_base_name(&p_str)),
+                        Err(e) => app.error_msg = e,
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn import_project_file(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import Khmer Dubbing Project (.kdub.json)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(first) = paths.into_iter().next() {
+                    let path_str = first.to_string_lossy().into_owned();
+                    let _ = this.update(cx, |app, cx| {
+                        match backend::load_translated_json(&path_str)
+                            .and_then(|raw| KhmerDubProjectFile::parse_value(&raw))
+                        {
+                            Ok(proj) => {
+                                if !app.segments.is_empty() {
+                                    app.push_undo_snapshot();
+                                }
+                                app.segments = proj.segments;
+                                if !proj.speaker_voices.is_empty() {
+                                    app.speaker_voices = proj.speaker_voices;
+                                    app.speaker_voices_edited = true;
+                                }
+                                if let Some(b) = proj.tts_backend {
+                                    app.tts_backend = b;
+                                }
+                                if let Some(v) = proj.tts_voice {
+                                    app.tts_voice = v;
+                                }
+                                if let Some(v) = proj.bg_volume {
+                                    app.bg_volume = v;
+                                }
+                                if let Some(v) = proj.dub_volume {
+                                    app.dub_volume = v;
+                                }
+                                if let Some(v) = proj.duck {
+                                    app.duck = v;
+                                }
+                                if let Some(v) = proj.remove_vocals {
+                                    app.remove_vocals = v;
+                                }
+                                if let Some(v) = proj.normalize_dub {
+                                    app.normalize_dub = v;
+                                }
+                                if let Some(v) = proj.burn_subtitles {
+                                    app.burn_subtitles = v;
+                                }
+                                if let Some(v) = proj.dual_subtitles {
+                                    app.dual_subtitles = v;
+                                }
+                                if let Some(v) = proj.subtitle_font_size {
+                                    app.subtitle_font_size = v;
+                                }
+                                if let Some(v) = proj.subtitle_margin_v {
+                                    app.subtitle_margin_v = v;
+                                }
+                                if let Some(v) = proj.subtitle_box {
+                                    app.subtitle_box = v;
+                                }
+                                if let Some(v) = proj.subtitle_position {
+                                    app.subtitle_position = v;
+                                }
+                                if let Some(v) = proj.diarize {
+                                    app.diarize = v;
+                                }
+                                if let Some(v) = proj.num_speakers {
+                                    app.num_speakers = v;
+                                }
+                                app.speaker_filter = None;
+                                app.error_msg.clear();
+                                app.status_label = format!(
+                                    "Imported {} lines from {}",
+                                    app.segments.len(),
+                                    get_base_name(&path_str)
+                                );
+                            }
+                            Err(e) => app.error_msg = e,
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    // ---- Video Cut / Trim ----
+
+    pub fn mark_cut_start(&mut self, cx: &mut Context<Self>) {
+        if self.video_path.trim().is_empty() || self.running || self.cutting_video {
+            return;
+        }
+        let t = (self.current_time * 100.0).round() / 100.0;
+        self.pending_cut_start = Some(t);
+        self.status_label = format!("Cut start marked at {}", format_timecode(t));
+        cx.notify();
+    }
+
+    pub fn mark_cut_end(&mut self, cx: &mut Context<Self>) {
+        let Some(p_start) = self.pending_cut_start else {
+            return;
+        };
+        let start = p_start.min(self.current_time);
+        let end = p_start.max(self.current_time);
+        if end - start < 0.1 {
+            return;
+        }
+        let total_dur = self.video_duration.max(self.waveform_duration).max(end);
+        let mut next = self.cut_ranges.clone();
+        next.push(CutRange { start, end });
+        self.cut_ranges = merge_cut_ranges(&next, total_dur);
+        self.pending_cut_start = None;
+        self.status_label = format!(
+            "Marked cut {} – {}",
+            format_timecode(start),
+            format_timecode(end)
+        );
+        cx.notify();
+    }
+
+    pub fn cut_intro(&mut self, cx: &mut Context<Self>) {
+        if self.video_path.trim().is_empty() || self.current_time < 0.2 {
+            return;
+        }
+        let total_dur = self.video_duration.max(self.waveform_duration).max(self.current_time);
+        let mut next = self.cut_ranges.clone();
+        next.push(CutRange {
+            start: 0.0,
+            end: self.current_time,
+        });
+        self.cut_ranges = merge_cut_ranges(&next, total_dur);
+        self.pending_cut_start = None;
+        cx.notify();
+    }
+
+    pub fn cut_outro(&mut self, cx: &mut Context<Self>) {
+        let total_dur = self.video_duration.max(self.waveform_duration);
+        if self.video_path.trim().is_empty() || total_dur - self.current_time < 0.2 {
+            return;
+        }
+        let mut next = self.cut_ranges.clone();
+        next.push(CutRange {
+            start: self.current_time,
+            end: total_dur,
+        });
+        self.cut_ranges = merge_cut_ranges(&next, total_dur);
+        self.pending_cut_start = None;
+        cx.notify();
+    }
+
+    pub fn apply_cuts(&mut self, cx: &mut Context<Self>) {
+        if self.video_path.trim().is_empty()
+            || self.cut_ranges.is_empty()
+            || self.running
+            || self.cutting_video
+        {
+            return;
+        }
+        let src = self.video_path.clone();
+        let dir = PathBuf::from(&src)
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let stem = get_base_name(&src)
+            .rsplit_once('.')
+            .map(|(s, _)| s.to_string())
+            .unwrap_or_else(|| "video".to_string());
+        let suggested = format!("{stem}_trimmed.mp4");
+        let ranges: Vec<(f64, f64)> = self.cut_ranges.iter().map(|r| (r.start, r.end)).collect();
+        let has_subs = !self.segments.is_empty() && !self.translated_json_path.trim().is_empty();
+        if has_subs {
+            let _ = backend::save_translated_segments(&self.translated_json_path, &self.segments);
+        }
+        let tj = has_subs.then(|| self.translated_json_path.clone());
+        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let out_str = path.to_string_lossy().into_owned();
+                let _ = this.update(cx, |app, cx| {
+                    app.cutting_video = true;
+                    app.status_label = format!("Cutting {} part(s) from video…", ranges.len());
+                    cx.notify();
+                });
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        backend::cut_video_parts(&src, &out_str, &ranges, tj.as_deref())
+                    })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    app.cutting_video = false;
+                    match res {
+                        Ok(cut) => {
+                            if let Some(oj) = cut.output_json {
+                                app.translated_json_path = oj;
+                            }
+                            if let Some(segs) = cut.segments {
+                                app.push_undo_snapshot();
+                                app.segments = segs;
+                            }
+                            let msg = format!(
+                                "Trimmed video (-{:.1}s, kept {:.1}s)",
+                                cut.removed_duration, cut.kept_duration
+                            );
+                            app.open_video_file(cut.output_video, cx);
+                            app.status_label = msg;
+                        }
+                        Err(e) => app.error_msg = e,
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    // ---- Batch Queue ----
+
+    pub fn import_batch_folder(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select folder of videos".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(folder) = paths.into_iter().next() {
+                    let folder_str = folder.to_string_lossy().into_owned();
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { backend::list_folder_videos(&folder_str) })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        match res {
+                            Ok(videos) => app.enqueue_batch_videos(videos, cx),
+                            Err(e) => app.error_msg = e,
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn add_batch_videos(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Add video files to batch queue".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let items: Vec<FolderVideoItem> = paths
+                    .into_iter()
+                    .map(|p| FolderVideoItem {
+                        name: get_base_name(&p.to_string_lossy()),
+                        size_bytes: std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0),
+                        path: p.to_string_lossy().into_owned(),
+                    })
+                    .collect();
+                let _ = this.update(cx, |app, cx| app.enqueue_batch_videos(items, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn enqueue_batch_videos(&mut self, videos: Vec<FolderVideoItem>, cx: &mut Context<Self>) {
+        let existing: HashSet<String> = self
+            .batch_queue
+            .iter()
+            .map(|i| i.video_path.clone())
+            .collect();
+        let out_dir = (!self.batch_output_dir.trim().is_empty()).then(|| self.batch_output_dir.as_str());
+        for v in videos {
+            if existing.contains(&v.path) {
+                continue;
+            }
+            let out = build_dub_output_path(&v.path, out_dir);
+            self.batch_queue.push(BatchQueueItem {
+                id: format!("ep-{}-{}", chrono::Utc::now().timestamp_millis(), self.batch_queue.len()),
+                video_path: v.path,
+                output_path: out,
+                name: v.name,
+                size_bytes: Some(v.size_bytes),
+                status: BatchItemStatus::Pending,
+                error: None,
+                translated_json: None,
+                subtitles_path: None,
+            });
+        }
+        self.batch_queue
+            .sort_by(|a, b| compare_episode_names(&a.name, &b.name));
+        cx.notify();
+    }
+
+    pub fn pick_batch_output_dir(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose batch output folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(dir) = paths.into_iter().next() {
+                    let dir_str = dir.to_string_lossy().into_owned();
+                    let _ = this.update(cx, |app, cx| {
+                        app.batch_output_dir = dir_str.clone();
+                        for item in &mut app.batch_queue {
+                            item.output_path = build_dub_output_path(&item.video_path, Some(&dir_str));
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn start_batch(&mut self, cx: &mut Context<Self>) {
+        if self.batch_running || self.running {
+            return;
+        }
+        self.batch_running = true;
+        self.batch_stop.store(false, Ordering::Release);
+        let stop_flag = Arc::clone(&self.batch_stop);
+        let mode = self.batch_mode.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let next_job = this
+                    .update(cx, |app, cx| {
+                        let idx = app
+                            .batch_queue
+                            .iter()
+                            .position(|i| i.status == BatchItemStatus::Pending)?;
+                        app.batch_queue[idx].status = BatchItemStatus::Running;
+                        app.batch_queue[idx].error = None;
+                        let item = app.batch_queue[idx].clone();
+                        let opts = app.build_dubbing_options(
+                            &mode,
+                            Some(item.video_path.clone()),
+                            Some(item.output_path.clone()),
+                        );
+                        app.status_label = format!("Batch: {}", item.name);
+                        cx.notify();
+                        Some((item.id, opts))
+                    })
+                    .ok()
+                    .flatten();
+
+                let Some((item_id, opts)) = next_job else {
+                    break;
+                };
+
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { backend::execute_pipeline(opts, |_| {}) })
+                    .await;
+
+                let alive = this
+                    .update(cx, |app, cx| {
+                        if let Some(item) = app.batch_queue.iter_mut().find(|i| i.id == item_id) {
+                            match res {
+                                Ok(r) => {
+                                    item.status = BatchItemStatus::Done;
+                                    item.translated_json = r.translated_json;
+                                    item.subtitles_path = r.subtitles_path;
+                                    if let Some(v) = r.output_video {
+                                        item.output_path = v;
+                                    }
+                                }
+                                Err(e) => {
+                                    item.status = BatchItemStatus::Error;
+                                    item.error = Some(e);
+                                }
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |app, cx| {
+                app.batch_running = false;
+                app.status_label = "Batch queue finished".to_string();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ---- Runtime & Updates ----
+
+    pub fn recheck_environment(&mut self, cx: &mut Context<Self>) {
+        self.setup_checking = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async move { backend::inspect_environment() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.setup_checking = false;
+                let missing = !status.python_ok || !status.ffmpeg_ok || !status.pipeline_ok;
+                app.env_status = Some(status);
+                if missing && !app.setup_auto_prompted {
+                    app.setup_auto_prompted = true;
+                    app.show_setup_wizard = true;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn install_python_deps(&mut self, cx: &mut Context<Self>) {
+        if self.setup_installing.is_some() {
+            return;
+        }
+        self.setup_installing = Some("python".into());
+        self.setup_error.clear();
+        self.setup_logs
+            .push("Starting Python environment & package installation…".into());
+        cx.notify();
+
+        let (tx, rx) = std::sync::mpsc::channel::<SetupEvent>();
+        let bg = cx.background_executor().spawn(async move {
+            backend::install_python_dependencies(move |ev| {
+                let _ = tx.send(ev);
+            })
+        });
+
+        cx.spawn(async move |this, cx| {
+            let mut task = Some(bg);
+            loop {
+                while let Ok(ev) = rx.try_recv() {
+                    let _ = this.update(cx, |app, cx| {
+                        app.setup_logs.push(ev.message);
+                        cx.notify();
+                    });
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                if matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)) {
+                    let res = task.take().unwrap().await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.setup_installing = None;
+                        match res {
+                            Ok(status) => app.env_status = Some(status),
+                            Err(e) => app.setup_error = e,
+                        }
+                        cx.notify();
+                    });
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn install_cuda(&mut self, cx: &mut Context<Self>) {
+        if self.setup_installing.is_some() {
+            return;
+        }
+        self.setup_installing = Some("cuda".into());
+        self.setup_error.clear();
+        self.setup_logs
+            .push("Installing PyTorch CUDA runtime & onnxruntime-gpu…".into());
+        cx.notify();
+
+        let (tx, rx) = std::sync::mpsc::channel::<SetupEvent>();
+        let bg = cx.background_executor().spawn(async move {
+            backend::install_cuda_runtime(move |ev| {
+                let _ = tx.send(ev);
+            })
+        });
+
+        cx.spawn(async move |this, cx| {
+            let mut task = Some(bg);
+            loop {
+                while let Ok(ev) = rx.try_recv() {
+                    let _ = this.update(cx, |app, cx| {
+                        app.setup_logs.push(ev.message);
+                        cx.notify();
+                    });
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                if matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)) {
+                    let res = task.take().unwrap().await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.setup_installing = None;
+                        match res {
+                            Ok(status) => app.env_status = Some(status),
+                            Err(e) => app.setup_error = e,
+                        }
+                        cx.notify();
+                    });
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn check_updates(&mut self, cx: &mut Context<Self>) {
+        if self.checking_update {
+            return;
+        }
+        self.checking_update = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { backend::check_for_updates() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.checking_update = false;
+                match res {
+                    Ok(info) => {
+                        let prompt = should_prompt_update_modal(Some(&info), &app.skipped_update_version);
+                        app.update_info = Some(info);
+                        if prompt {
+                            app.show_update_modal = true;
+                        }
+                    }
+                    Err(e) => app.error_msg = e,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn sync_cloud_asr_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let b = self.active_cloud_asr_backend();
+        if let Some(cfg) = self.asr_cloud_configs.get(b).cloned() {
+            self.asr_model_input
+                .update(cx, |i, cx| i.set_value(cfg.model, window, cx));
+            self.asr_url_input
+                .update(cx, |i, cx| i.set_value(cfg.base_url, window, cx));
+            self.asr_key_input
+                .update(cx, |i, cx| i.set_value(cfg.api_key, window, cx));
+        }
+    }
+
+    pub fn sync_llm_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cfg = self.llm_config.clone();
+        self.llm_model_input
+            .update(cx, |i, cx| i.set_value(cfg.model, window, cx));
+        self.llm_url_input
+            .update(cx, |i, cx| i.set_value(cfg.base_url, window, cx));
+        self.llm_key_input
+            .update(cx, |i, cx| i.set_value(cfg.api_key, window, cx));
+    }
+}
+
+impl Focusable for StudioApp {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for StudioApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Drop replaced GPU video textures cleanly on render so VRAM stays constant
+        for old_img in self.stale_frames.drain(..) {
+            let _ = window.drop_image(old_img);
+        }
+
+        let p = self.palette();
+        let dock_collapsed = self.dock_collapsed;
+
+        let top_workspace = h_resizable("studio-top-split")
+            .with_state(&self.top_split)
+            .child(
+                resizable_panel()
+                    .size(px(390.0))
+                    .size_range(px(290.0)..px(640.0))
+                    .child(self.render_monitor_pane(&p, window, cx)),
+            )
+            .child(
+                resizable_panel()
+                    .child(self.render_script_pane(&p, window, cx)),
+            );
+
+        let workspace_body: AnyElement = if dock_collapsed {
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .p(px(10.0))
+                .child(div().flex_1().min_h_0().child(top_workspace))
+                .child(
+                    div()
+                        .h(px(38.0))
+                        .flex_shrink_0()
+                        .child(self.render_timeline_dock(&p, window, cx)),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .p(px(10.0))
+                .child(
+                    v_resizable("studio-outer-split")
+                        .with_state(&self.outer_split)
+                        .child(resizable_panel().child(top_workspace))
+                        .child(
+                            resizable_panel()
+                                .size(px(268.0))
+                                .size_range(px(192.0)..px(460.0))
+                                .child(self.render_timeline_dock(&p, window, cx)),
+                        ),
+                )
+                .into_any_element()
+        };
+
+        div()
+            .id("studio-root")
+            .key_context("Studio")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &PlayPause, _, cx| {
+                this.toggle_play_pause(cx);
+            }))
+            .on_action(cx.listener(|this, _: &UndoEdit, window, cx| {
+                this.undo(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RedoEdit, window, cx| {
+                this.redo(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &JumpNextWarning, window, cx| {
+                this.jump_next_warning(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| {
+                this.active_menu = None;
+                this.tuning_row_idx = None;
+                this.show_settings_modal = false;
+                this.show_glossary_modal = false;
+                this.show_batch_drawer = false;
+                this.show_logs_drawer = false;
+                this.show_save_profile_modal = false;
+                this.show_update_modal = false;
+                if this.setup_installing.is_none() {
+                    this.show_setup_wizard = false;
+                }
+                cx.notify();
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                this.handle_global_mouse_move(ev, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _, cx| {
+                    if this.timeline_drag.is_some() {
+                        this.timeline_drag = None;
+                        this.snap_guide_time = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(p.bg_root)
+            .text_color(p.text_main)
+            .font_family(KHMER_FONT_FAMILY)
+            .relative()
+            .overflow_hidden()
+            .child(self.render_header(&p, window, cx))
+            .child(self.render_banners(&p, cx))
+            .child(workspace_body)
+            .children(self.render_active_menu_overlay(&p, window, cx))
+            .children(self.render_overlays(&p, window, cx))
+    }
+}

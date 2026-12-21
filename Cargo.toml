@@ -1,0 +1,19 @@
+[package]
+name = "khmer-dub-studio"
+version = "0.2.0"
+edition = "2024"
+description = "Lightweight native GPUI desktop studio for local Khmer video dubbing"
+
+[dependencies]
+gpui-kit = "1.1.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+dirs = "6"
+image = { version = "0.25", default-features = false, features = ["png"] }
+smallvec = "1"
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+gstreamer-video = "0.25"
+parking_lot = "0.12"
+chrono = { version = "0.4", features = ["serde"] }

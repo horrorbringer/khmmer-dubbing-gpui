@@ -1,0 +1,1453 @@
+use gpui_kit::component::input::Input;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::models::*;
+use crate::theme::{color_with_alpha, StudioPalette};
+use crate::ui::widgets::{
+    studio_bar, studio_btn, studio_icon_btn, studio_tag, PillVariant,
+};
+use crate::ui::{ActiveMenu, SettingsTab, StudioApp};
+
+impl StudioApp {
+    pub fn render_script_pane(
+        &self,
+        p: &StudioPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let speakers = self.speakers();
+        let speaker_counts = self.speaker_line_counts();
+        let warning_indices = self.warning_indices();
+        let timing_issues = count_timing_issues(&self.segments);
+        let filtered_rows = self.filtered_row_indices();
+        let translated_count = self
+            .segments
+            .iter()
+            .filter(|s| !s.km_text.trim().is_empty())
+            .count();
+
+        let src_lang_label = SOURCE_LANGUAGES
+            .iter()
+            .find(|(id, _)| *id == self.source_lang)
+            .map(|(_, l)| *l)
+            .unwrap_or("Auto-detect");
+        let translate_label = TRANSLATE_BACKENDS
+            .iter()
+            .find(|(id, _)| *id == self.translate_backend)
+            .map(|(_, l)| *l)
+            .unwrap_or("NLLB-200");
+        let tts_label = TTS_BACKENDS
+            .iter()
+            .find(|(id, _)| *id == self.tts_backend)
+            .map(|(_, l)| *l)
+            .unwrap_or("Edge Neural TTS");
+
+        let asr_needs_key = self.asr_backend != AsrBackend::Local
+            && self
+                .asr_cloud_configs
+                .get(self.asr_backend)
+                .map(|c| c.api_key.trim().is_empty())
+                .unwrap_or(true)
+            && !(self.asr_backend == AsrBackend::Gemini
+                && self.llm_config.provider == LlmProvider::Gemini
+                && !self.llm_config.api_key.trim().is_empty());
+
+        let llm_needs_key = self.translate_backend == "llm"
+            && self.llm_config.provider.needs_key()
+            && self.llm_config.api_key.trim().is_empty();
+
+        let has_video = !self.video_path.trim().is_empty();
+        let has_segments = !self.segments.is_empty();
+        let has_text_embedded_subs = self.embedded_subs.iter().any(|s| s.is_text);
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(p.bg_panel)
+            .border_1()
+            .border_color(p.border)
+            .rounded(px(10.0))
+            .overflow_hidden()
+            // 1. ENGINE BAR
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(p.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .child(
+                                studio_btn(
+                                    "eng-src-lang",
+                                    format!("{src_lang_label} ▾"),
+                                    PillVariant::Default,
+                                    self.running,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_menu(ActiveMenu::SourceLang, cx);
+                                })),
+                            )
+                            .child(studio_tag("→ Khmer", p.success, p.success_bg, p.success_border))
+                            .child(
+                                studio_btn(
+                                    "eng-asr-backend",
+                                    format!("{} ▾", self.asr_backend.label()),
+                                    PillVariant::Default,
+                                    self.running,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_menu(ActiveMenu::AsrBackend, cx);
+                                })),
+                            )
+                            .when(self.asr_backend == AsrBackend::Local, |d| {
+                                d.child(
+                                    studio_btn(
+                                        "eng-asr-model",
+                                        format!("Whisper: {} ▾", self.asr_model),
+                                        PillVariant::Default,
+                                        self.running,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_menu(ActiveMenu::AsrModel, cx);
+                                    })),
+                                )
+                            })
+                            .when(self.asr_backend != AsrBackend::Local, |d| {
+                                d.child(
+                                    studio_btn(
+                                        "eng-asr-cfg",
+                                        "ASR Key",
+                                        if asr_needs_key {
+                                            PillVariant::PrimaryGhost
+                                        } else {
+                                            PillVariant::Default
+                                        },
+                                        false,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.settings_tab = SettingsTab::Asr;
+                                        this.sync_cloud_asr_inputs(window, cx);
+                                        this.show_settings_modal = true;
+                                        cx.notify();
+                                    })),
+                                )
+                            })
+                            .child(
+                                studio_btn(
+                                    "eng-translate",
+                                    format!("{translate_label} ▾"),
+                                    PillVariant::Default,
+                                    self.running,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_menu(ActiveMenu::TranslateBackend, cx);
+                                })),
+                            )
+                            .when(self.translate_backend == "llm", |d| {
+                                d.child(
+                                    studio_btn(
+                                        "eng-llm-cfg",
+                                        "LLM",
+                                        if llm_needs_key {
+                                            PillVariant::PrimaryGhost
+                                        } else {
+                                            PillVariant::Default
+                                        },
+                                        false,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.settings_tab = SettingsTab::Llm;
+                                        this.sync_llm_inputs(window, cx);
+                                        this.show_settings_modal = true;
+                                        cx.notify();
+                                    })),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                studio_btn(
+                                    "eng-auto-dub",
+                                    if self.running && self.running_mode.as_deref() == Some("full") {
+                                        "Dubbing…"
+                                    } else {
+                                        "⚡ Auto-Dub"
+                                    },
+                                    PillVariant::Default,
+                                    self.running || !has_video,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.run_pipeline("full", cx);
+                                })),
+                            )
+                            .when(has_segments, |d| {
+                                d.child(
+                                    studio_btn(
+                                        "eng-retranscribe",
+                                        "Re-transcribe",
+                                        PillVariant::Default,
+                                        self.running || !has_video,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_pipeline("prepare", cx);
+                                    })),
+                                )
+                            })
+                            .when(!has_segments && self.can_retry_translate, |d| {
+                                d.child(
+                                    studio_btn(
+                                        "eng-retry-translate",
+                                        "Retry Translate",
+                                        PillVariant::Primary,
+                                        self.running || !has_video,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_pipeline("prepare", cx);
+                                    })),
+                                )
+                            }),
+                    ),
+            )
+            // 2. SCRIPT & VOICE TOOLBAR
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(p.border)
+                    .bg(p.bg_elevated)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .w(px(178.0))
+                                    .child(Input::new(&self.search_input).xsmall().cleanable(true)),
+                            )
+                            .child(
+                                studio_btn(
+                                    "tb-replace",
+                                    "Replace",
+                                    if self.show_replace_bar {
+                                        PillVariant::PrimaryGhost
+                                    } else {
+                                        PillVariant::Default
+                                    },
+                                    !has_segments,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.segments.is_empty() {
+                                        return;
+                                    }
+                                    this.show_replace_bar = !this.show_replace_bar;
+                                    if this.show_replace_bar
+                                        && this.find_text.is_empty()
+                                        && !this.search_query.trim().is_empty()
+                                    {
+                                        let q = this.search_query.trim().to_string();
+                                        this.find_text = q.clone();
+                                        this.find_input
+                                            .update(cx, |i, cx| i.set_value(q, window, cx));
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                studio_btn(
+                                    "tb-warnings",
+                                    format!("⚠ Warnings ({})", warning_indices.len()),
+                                    if self.warnings_only {
+                                        PillVariant::DangerGhost
+                                    } else {
+                                        PillVariant::Default
+                                    },
+                                    !has_segments,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if !this.segments.is_empty() {
+                                        this.warnings_only = !this.warnings_only;
+                                        cx.notify();
+                                    }
+                                })),
+                            )
+                            .when(!warning_indices.is_empty(), |d| {
+                                d.child(
+                                    studio_icon_btn(
+                                        "tb-jump-warn",
+                                        "◎",
+                                        PillVariant::Default,
+                                        false,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.jump_next_warning(window, cx);
+                                    })),
+                                )
+                            })
+                            .when(timing_issues > 0, |d| {
+                                d.child(
+                                    studio_btn(
+                                        "tb-fix-timing",
+                                        format!("Fix Timing ({timing_issues})"),
+                                        PillVariant::PrimaryGhost,
+                                        self.running,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.auto_fix_timing(cx);
+                                    })),
+                                )
+                            })
+                            .when_some(self.speaker_filter.clone(), |d, spk| {
+                                let cnt = speaker_counts.get(&spk).copied().unwrap_or(0);
+                                d.child(
+                                    studio_btn(
+                                        "tb-clear-spk-filter",
+                                        format!("{spk} ({cnt}) ✕"),
+                                        PillVariant::PrimaryGhost,
+                                        false,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.speaker_filter = None;
+                                        cx.notify();
+                                    })),
+                                )
+                            })
+                            .child(
+                                studio_btn(
+                                    "tb-tts-backend",
+                                    format!("{tts_label} ▾"),
+                                    PillVariant::Default,
+                                    self.running,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_menu(ActiveMenu::TtsBackend, cx);
+                                })),
+                            )
+                            .when(self.tts_backend == "edge", |d| {
+                                d.child(
+                                    studio_btn(
+                                        "tb-voices-bar",
+                                        format!("Voices ({})", speakers.len()),
+                                        if self.show_speaker_bar {
+                                            PillVariant::PrimaryGhost
+                                        } else {
+                                            PillVariant::Default
+                                        },
+                                        false,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_speaker_bar = !this.show_speaker_bar;
+                                        cx.notify();
+                                    })),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                studio_icon_btn(
+                                    "tb-undo",
+                                    "↶",
+                                    PillVariant::Default,
+                                    self.running || self.retranslating || self.undo_stack.is_empty(),
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.undo(window, cx);
+                                })),
+                            )
+                            .child(
+                                studio_icon_btn(
+                                    "tb-redo",
+                                    "↷",
+                                    PillVariant::Default,
+                                    self.running || self.retranslating || self.redo_stack.is_empty(),
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.redo(window, cx);
+                                })),
+                            )
+                            .child(
+                                studio_btn(
+                                    "tb-tools-menu",
+                                    "Tools ▾",
+                                    if self.active_menu == Some(ActiveMenu::Tools) {
+                                        PillVariant::PrimaryGhost
+                                    } else {
+                                        PillVariant::Default
+                                    },
+                                    self.running,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_menu(ActiveMenu::Tools, cx);
+                                })),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_dim)
+                                    .whitespace_nowrap()
+                                    .child(format!("{}/{}", filtered_rows.len(), self.segments.len())),
+                            ),
+                    ),
+            )
+            // 3. COLLAPSIBLE FIND & REPLACE BAR
+            .when(self.show_replace_bar && has_segments, |d| {
+                let (lines, hits) = count_khmer_matches(
+                    &self.segments,
+                    &self.find_text,
+                    self.speaker_filter.as_deref(),
+                );
+                d.child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .flex_shrink_0()
+                        .border_b_1()
+                        .border_color(p.border)
+                        .bg(p.bg_panel)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .w(px(175.0))
+                                        .child(Input::new(&self.find_input).xsmall().cleanable(true)),
+                                )
+                                .child(
+                                    div().w(px(175.0)).child(
+                                        Input::new(&self.replace_input).xsmall().cleanable(true),
+                                    ),
+                                )
+                                .child(
+                                    studio_btn(
+                                        "fr-replace-all",
+                                        if hits > 0 {
+                                            format!("Replace All ({hits})")
+                                        } else {
+                                            "Replace All".to_string()
+                                        },
+                                        PillVariant::Primary,
+                                        self.running
+                                            || self.find_text.is_empty()
+                                            || self.find_text == self.replace_text
+                                            || hits == 0,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.replace_all_khmer(cx);
+                                    })),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_dim)
+                                        .child(if !self.find_text.is_empty() {
+                                            format!("{hits} match(es) in {lines} line(s)")
+                                        } else {
+                                            "Ctrl+Z to undo".to_string()
+                                        }),
+                                ),
+                        )
+                        .child(
+                            studio_btn("fr-close", "Close", PillVariant::Subtle, false, p)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_replace_bar = false;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            // 4. COLLAPSIBLE SPEAKER & VOICE CAST BAR
+            .when(self.show_speaker_bar && self.tts_backend == "edge", |d| {
+                d.child(self.render_speaker_bar(&speakers, &speaker_counts, p, cx))
+            })
+            // 5. EMBEDDED SUBTITLE TRACK BANNER
+            .when(has_text_embedded_subs && !has_segments && !self.running, |d| {
+                let text_tracks: Vec<_> = self
+                    .embedded_subs
+                    .iter()
+                    .filter(|s| s.is_text)
+                    .collect();
+                let selected_label = text_tracks
+                    .iter()
+                    .find(|s| s.stream_index == self.selected_sub_stream)
+                    .or_else(|| text_tracks.first())
+                    .map(|s| {
+                        format!(
+                            "#{} {} ({})",
+                            s.stream_index,
+                            if s.language.is_empty() { "und" } else { &s.language },
+                            s.codec_name
+                        )
+                    })
+                    .unwrap_or_default();
+                let target_idx = self.selected_sub_stream;
+                d.child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .flex_shrink_0()
+                        .border_b_1()
+                        .border_color(p.info_border)
+                        .bg(p.info_bg)
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(p.text_main)
+                                .child(format!(
+                                    "Found {} embedded subtitle track(s):",
+                                    text_tracks.len()
+                                )),
+                        )
+                        .child(
+                            studio_btn(
+                                "emb-sub-track",
+                                format!("{selected_label} ▾"),
+                                PillVariant::Default,
+                                self.importing_subs,
+                                p,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_menu(ActiveMenu::EmbeddedSubTrack, cx);
+                            })),
+                        )
+                        .child(
+                            studio_btn(
+                                "emb-sub-import",
+                                if self.importing_subs {
+                                    "Importing…"
+                                } else {
+                                    "Import Track (Skip ASR)"
+                                },
+                                PillVariant::Primary,
+                                self.importing_subs,
+                                p,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.run_import_embedded_track(target_idx, cx);
+                            })),
+                        ),
+                )
+            })
+            // 6. LIVE PIPELINE PROGRESS BANNER
+            .when(self.running && has_segments, |d| {
+                let pct = self.live_progress_pct();
+                let detail = self
+                    .live_stage_detail
+                    .as_deref()
+                    .unwrap_or(&self.status_label);
+                d.child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .flex_shrink_0()
+                        .border_b_1()
+                        .border_color(p.primary_border)
+                        .bg(p.primary_bg)
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.primary)
+                                .child(format!(
+                                    "Stage {}/{} · {} · {}",
+                                    self.current_step.max(1),
+                                    STAGES.len(),
+                                    detail,
+                                    format_elapsed_sec(self.run_elapsed_sec)
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .max_w(px(220.0))
+                                .ml_auto()
+                                .child(studio_bar(pct as f32 / 100.0, p.primary, p.border_bright, 5.0)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(p.primary)
+                                .child(format!("{pct}%")),
+                        ),
+                )
+            })
+            // 7. TABLE COLUMN HEADER
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(p.border)
+                    .bg(p.bg_elevated)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_dim)
+                    .child(div().w(px(34.0)).child("#"))
+                    .child(div().w(px(108.0)).child("START / END"))
+                    .child(div().w(px(124.0)).child("SPEAKER"))
+                    .child(div().flex_1().child("DUB TEXT (KHMER)"))
+                    .child(div().w(px(96.0)).text_right().child("AUDIO")),
+            )
+            // 8. VIRTUALIZED SCRIPT LIST OR EMPTY STATE
+            .child(self.render_script_list(&filtered_rows, &speakers, p, window, cx))
+            // 9. FOOTER LEGEND
+            .when(has_segments, |d| {
+                let ready_count = translated_count.saturating_sub(warning_indices.len());
+                let warn_count = warning_indices.len();
+                d.child(
+                    div()
+                        .h(px(30.0))
+                        .px(px(12.0))
+                        .flex_shrink_0()
+                        .border_t_1()
+                        .border_color(p.border)
+                        .bg(p.bg_elevated)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(11.0))
+                        .text_color(p.text_dim)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(14.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div().size(px(7.0)).rounded(px(999.0)).bg(p.success),
+                                        )
+                                        .child(format!("Ready ({ready_count})")),
+                                )
+                                .child(
+                                    div()
+                                        .id("footer-warn-jump")
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .when(warn_count > 0, |el| {
+                                            el.cursor_pointer().text_color(p.error).on_click(
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.jump_next_warning(window, cx);
+                                                }),
+                                            )
+                                        })
+                                        .child(div().size(px(7.0)).rounded(px(999.0)).bg(
+                                            if warn_count > 0 {
+                                                p.error
+                                            } else {
+                                                p.border_bright
+                                            },
+                                        ))
+                                        .child(format!("Needs attention ({warn_count})")),
+                                ),
+                        )
+                        .child(format!(
+                            "Showing {}/{} lines · {} speaker{}",
+                            filtered_rows.len(),
+                            self.segments.len(),
+                            speakers.len(),
+                            if speakers.len() == 1 { "" } else { "s" }
+                        )),
+                )
+            })
+    }
+
+    fn render_speaker_bar(
+        &self,
+        speakers: &[String],
+        counts: &std::collections::HashMap<String, usize>,
+        p: &StudioPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut chips = div().flex().items_center().flex_wrap().gap(px(6.0));
+        for spk in speakers {
+            let pal = get_speaker_palette(spk, speakers);
+            let voice = self
+                .speaker_voices
+                .get(spk)
+                .map(|s| s.as_str())
+                .unwrap_or(&self.tts_voice);
+            let v_label = edge_voice_label(voice);
+            let cnt = counts.get(spk).copied().unwrap_or(0);
+            let is_filtered = self.speaker_filter.as_deref() == Some(spk.as_str());
+            let is_renaming = self.renaming_speaker.as_deref() == Some(spk.as_str());
+            let is_previewing = self.previewing_speaker.as_deref() == Some(spk.as_str());
+
+            let spk_for_filter = spk.clone();
+            let spk_for_voice = spk.clone();
+            let spk_for_prev = spk.clone();
+            let spk_for_ren = spk.clone();
+            let spk_for_merge = spk.clone();
+
+            let mut chip = div()
+                .px(px(7.0))
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(if is_filtered {
+                    p.primary
+                } else {
+                    color_with_alpha(pal.border, 0.55)
+                })
+                .bg(if p.is_dark {
+                    color_with_alpha(pal.bg_dark, pal.bg_dark_alpha)
+                } else {
+                    color_with_alpha(pal.bg_light, pal.bg_light_alpha)
+                })
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(div().size(px(7.0)).rounded(px(999.0)).bg(rgb(pal.dot)));
+
+            if is_renaming {
+                let old = spk.clone();
+                chip = chip
+                    .child(
+                        div()
+                            .w(px(110.0))
+                            .child(Input::new(&self.rename_speaker_input).xsmall()),
+                    )
+                    .child(
+                        studio_icon_btn(
+                            SharedString::from(format!("spk-ren-ok-{spk}")),
+                            "✓",
+                            PillVariant::Primary,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let new_name = this.rename_speaker_input.read(cx).value().to_string();
+                            let existing = this.speakers();
+                            match rename_speaker_in_segments(&this.segments, &old, &new_name, &existing) {
+                                Ok((next_segs, _, dst)) => {
+                                    this.push_undo_snapshot();
+                                    this.segments = next_segs;
+                                    if let Some(v) = this.speaker_voices.remove(&old) {
+                                        this.speaker_voices.insert(dst.clone(), v);
+                                    }
+                                    for cs in &mut this.custom_speakers {
+                                        if cs == &old {
+                                            *cs = dst.clone();
+                                        }
+                                    }
+                                    if this.speaker_filter.as_deref() == Some(old.as_str()) {
+                                        this.speaker_filter = Some(dst.clone());
+                                    }
+                                    this.renaming_speaker = None;
+                                    this.status_label = format!("Renamed {old} → {dst}");
+                                }
+                                Err(e) => this.error_msg = e,
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        studio_icon_btn(
+                            SharedString::from(format!("spk-ren-cancel-{spk}")),
+                            "✕",
+                            PillVariant::Subtle,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.renaming_speaker = None;
+                            cx.notify();
+                        })),
+                    );
+            } else {
+                chip = chip
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("spk-flt-{spk}")))
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_main)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.speaker_filter =
+                                    if this.speaker_filter.as_deref() == Some(spk_for_filter.as_str()) {
+                                        None
+                                    } else {
+                                        Some(spk_for_filter.clone())
+                                    };
+                                cx.notify();
+                            }))
+                            .child(format!("{spk} ({cnt})")),
+                    )
+                    .child(
+                        studio_btn(
+                            SharedString::from(format!("spk-voice-{spk}")),
+                            format!("{v_label} ▾"),
+                            PillVariant::Default,
+                            self.running,
+                            p,
+                        )
+                        .h(px(22.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_menu(ActiveMenu::SpeakerVoice(spk_for_voice.clone()), cx);
+                        })),
+                    )
+                    .child(
+                        studio_icon_btn(
+                            SharedString::from(format!("spk-prev-{spk}")),
+                            if is_previewing { "…" } else { "▶" },
+                            PillVariant::PrimaryGhost,
+                            self.running || is_previewing,
+                            p,
+                        )
+                        .h(px(22.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.preview_speaker_voice(spk_for_prev.clone(), cx);
+                        })),
+                    )
+                    .child(
+                        studio_icon_btn(
+                            SharedString::from(format!("spk-ren-{spk}")),
+                            "✎",
+                            PillVariant::Subtle,
+                            self.running,
+                            p,
+                        )
+                        .h(px(22.0))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.renaming_speaker = Some(spk_for_ren.clone());
+                            this.rename_speaker_input
+                                .update(cx, |i, cx| i.set_value(spk_for_ren.clone(), window, cx));
+                            cx.notify();
+                        })),
+                    )
+                    .when(speakers.len() > 1, |d| {
+                        d.child(
+                            studio_icon_btn(
+                                SharedString::from(format!("spk-mrg-{spk}")),
+                                "⇄",
+                                PillVariant::Subtle,
+                                self.running,
+                                p,
+                            )
+                            .h(px(22.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_menu(ActiveMenu::MergeSpeaker(spk_for_merge.clone()), cx);
+                            })),
+                        )
+                    });
+            }
+
+            chips = chips.child(chip);
+        }
+
+        div()
+            .px(px(12.0))
+            .py(px(6.0))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(p.border)
+            .bg(p.bg_panel)
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap(px(8.0))
+            .child(chips)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        studio_btn(
+                            "spk-cast-menu",
+                            if self.voice_profiles.is_empty() {
+                                "Cast ▾".to_string()
+                            } else {
+                                format!("Cast ({}) ▾", self.voice_profiles.len())
+                            },
+                            PillVariant::Default,
+                            self.running,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_menu(ActiveMenu::VoiceCast, cx);
+                        })),
+                    )
+                    .child(
+                        studio_btn("spk-add-btn", "+ Speaker", PillVariant::Default, self.running, p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.add_speaker(cx);
+                            })),
+                    ),
+            )
+    }
+
+    fn render_script_list(
+        &self,
+        filtered_rows: &[usize],
+        speakers: &[String],
+        p: &StudioPalette,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.segments.is_empty() {
+            let has_video = !self.video_path.trim().is_empty();
+            return div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.0))
+                .p(px(24.0))
+                .when(self.running, |d| {
+                    let pct = self.live_progress_pct();
+                    d.child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.primary)
+                            .child(format!(
+                                "Stage {}/{} · {}",
+                                self.current_step.max(1),
+                                STAGES.len(),
+                                self.live_stage_detail
+                                    .as_deref()
+                                    .unwrap_or(&self.status_label)
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w(px(280.0))
+                            .child(studio_bar(pct as f32 / 100.0, p.primary, p.border_bright, 6.0)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.text_dim)
+                            .child(
+                                self.logs
+                                    .last()
+                                    .cloned()
+                                    .unwrap_or_else(|| "Running Python pipeline…".into()),
+                            ),
+                    )
+                    .child(
+                        studio_btn("empty-open-logs", "View Live Logs", PillVariant::Default, false, p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_logs_drawer = true;
+                                cx.notify();
+                            })),
+                    )
+                })
+                .when(!self.running, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_main)
+                            .child(if has_video {
+                                "Video loaded — ready to transcribe & translate"
+                            } else {
+                                "No Khmer script loaded yet"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(p.text_dim)
+                            .child("Open a video to run M1–M2, load a translated JSON, or import an SRT/VTT file."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .mt(px(4.0))
+                            .when(!has_video, |row| {
+                                row.child(
+                                    studio_btn("empty-pick-vid", "Open Video", PillVariant::Primary, false, p)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pick_video(cx);
+                                        })),
+                                )
+                            })
+                            .when(has_video, |row| {
+                                row.child(
+                                    studio_btn(
+                                        "empty-transcribe",
+                                        "Create Transcript (M1–M2)",
+                                        PillVariant::Primary,
+                                        false,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_pipeline("prepare", cx);
+                                    })),
+                                )
+                            })
+                            .child(
+                                studio_btn("empty-load-json", "Load JSON", PillVariant::Default, false, p)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pick_translated_json(cx);
+                                    })),
+                            )
+                            .child(
+                                studio_btn("empty-import-sub", "Import Subtitle", PillVariant::Default, false, p)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pick_import_subtitle(cx);
+                                    })),
+                            ),
+                    )
+                })
+                .into_any_element();
+        }
+
+        if filtered_rows.is_empty() {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(p.text_muted)
+                        .child("No script lines match the current filter."),
+                )
+                .child(
+                    studio_btn("empty-reset-flt", "Reset Filters", PillVariant::PrimaryGhost, false, p)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.search_query.clear();
+                            this.warnings_only = false;
+                            this.speaker_filter = None;
+                            this.search_input
+                                .update(cx, |i, cx| i.set_value("", window, cx));
+                            cx.notify();
+                        })),
+                )
+                .into_any_element();
+        }
+
+        let rows_owned = filtered_rows.to_vec();
+        let speakers_owned = speakers.to_vec();
+        let row_count = rows_owned.len();
+        let p_copy = *p;
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .child(
+                uniform_list(
+                    "script-uniform-list",
+                    row_count,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                        range
+                            .map(|vis_idx| {
+                                let idx = rows_owned[vis_idx];
+                                this.render_script_row(idx, &speakers_owned, &p_copy, cx)
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .size_full()
+                .track_scroll(&self.script_scroll_handle),
+            )
+            .into_any_element()
+    }
+
+    fn render_script_row(
+        &self,
+        idx: usize,
+        speakers: &[String],
+        p: &StudioPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(seg) = self.segments.get(idx) else {
+            return div().into_any_element();
+        };
+        let next_seg = self.segments.get(idx + 1);
+        let preview = self.preview_meta.get(&idx);
+        let warning = get_segment_warning(seg, preview, next_seg);
+        let slot_dur = (seg.end - seg.start).max(0.0);
+        let is_active = self.active_index == Some(idx);
+        let is_playing_here =
+            self.current_time >= seg.start && self.current_time <= seg.end && self.video_duration > 0.0;
+        let speaker_key = if seg.speaker.is_empty() {
+            "SPEAKER_00"
+        } else {
+            seg.speaker.as_str()
+        };
+        let pal = get_speaker_palette(speaker_key, speakers);
+        let spk_voice = self
+            .speaker_voices
+            .get(speaker_key)
+            .map(|s| s.as_str())
+            .unwrap_or(&self.tts_voice);
+        let voice_caption = if self.tts_backend == "edge" {
+            edge_voice_label(spk_voice).to_string()
+        } else if self.tts_backend == "gtts" {
+            "gTTS Khmer".to_string()
+        } else {
+            "MMS Offline".to_string()
+        };
+        let rate = seg.rate.unwrap_or(0);
+        let pitch = seg.pitch.unwrap_or(0);
+        let has_tuning = rate != 0 || pitch != 0;
+        let is_preview_loading = self.previewing_idx == Some(idx);
+        let is_retrans_loading = self.retranslating_idx == Some(idx);
+        let start_val = seg.start;
+
+        let row_bg = if is_active {
+            p.primary_bg
+        } else if is_playing_here {
+            p.info_bg
+        } else {
+            p.bg_panel
+        };
+
+        let dot_color = if warning.is_some() {
+            p.warning
+        } else if preview.is_some() {
+            p.success
+        } else {
+            p.border_bright
+        };
+
+        div()
+            .id(SharedString::from(format!("script-row-{idx}")))
+            .w_full()
+            .h(px(86.0))
+            .px(px(12.0))
+            .py(px(6.0))
+            .bg(row_bg)
+            .border_b_1()
+            .border_color(p.border)
+            .when(is_active, |d| d.border_l_2().border_color(p.primary))
+            .hover(|s| s.bg(if is_active { p.primary_bg } else { p.bg_hover }))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.select_segment(idx, window, cx);
+            }))
+            // Col 1: Index + Status dot
+            .child(
+                div()
+                    .w(px(34.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(div().size(px(6.5)).rounded(px(999.0)).bg(dot_color))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.text_muted)
+                            .child(format!("{}", idx + 1)),
+                    ),
+            )
+            // Col 2: Start / End + Slot Duration + Seek
+            .child(
+                div()
+                    .w(px(108.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(if is_active {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.active_start_input).xsmall()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.active_end_input).xsmall()),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.text_main)
+                            .child(format!("{:.1}s – {:.1}s", seg.start, seg.end))
+                            .into_any_element()
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_dim)
+                                    .child(format!("{slot_dur:.1}s")),
+                            )
+                            .child(
+                                studio_icon_btn(
+                                    SharedString::from(format!("row-seek-{idx}")),
+                                    "◎",
+                                    PillVariant::Subtle,
+                                    false,
+                                    p,
+                                )
+                                .h(px(18.0))
+                                .min_w(px(18.0))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.seek_video(start_val, cx);
+                                })),
+                            ),
+                    ),
+            )
+            // Col 3: Speaker selector + Voice label
+            .child(
+                div()
+                    .w(px(124.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .min_w_0()
+                    .child(
+                        studio_btn(
+                            SharedString::from(format!("row-spk-{idx}")),
+                            format!("{speaker_key} ▾"),
+                            PillVariant::Default,
+                            self.running,
+                            p,
+                        )
+                        .h(px(23.0))
+                        .justify_start()
+                        .border_color(color_with_alpha(pal.border, 0.5))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_menu(ActiveMenu::RowSpeaker(idx), cx);
+                        })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(p.text_dim)
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(voice_caption),
+                    ),
+            )
+            // Col 4: Source text + Editable Khmer text + Warning / TTS tags
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .when(!seg.source_text.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(p.text_dim)
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(seg.source_text.clone()),
+                        )
+                    })
+                    .child(if is_active {
+                        div()
+                            .w_full()
+                            .child(Input::new(&self.active_km_input).xsmall())
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w_full()
+                            .px(px(7.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(p.bg_elevated)
+                            .border_1()
+                            .border_color(p.border)
+                            .text_size(px(13.0))
+                            .text_color(if seg.km_text.trim().is_empty() {
+                                p.text_dim
+                            } else {
+                                p.text_main
+                            })
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(if seg.km_text.trim().is_empty() {
+                                "Click to enter Khmer dub text…".to_string()
+                            } else {
+                                seg.km_text.clone()
+                            })
+                            .into_any_element()
+                    })
+                    .when(warning.is_some() || preview.is_some(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .when_some(warning, |row, w| {
+                                    row.child(studio_tag(w, p.warning, p.warning_bg, p.warning_border))
+                                })
+                                .when_some(preview, |row, pr| {
+                                    let txt = if pr.tempo > 1.0 {
+                                        format!("TTS {:.2}s ({:.2}x)", pr.duration, pr.tempo)
+                                    } else {
+                                        format!("TTS {:.2}s", pr.duration)
+                                    };
+                                    row.child(studio_tag(txt, p.success, p.success_bg, p.success_border))
+                                }),
+                        )
+                    }),
+            )
+            // Col 5: Audio preview, Rate/Pitch tuning, Row Actions
+            .child(
+                div()
+                    .w(px(96.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(4.0))
+                    .child(
+                        studio_icon_btn(
+                            SharedString::from(format!("row-prev-{idx}")),
+                            if is_preview_loading { "…" } else { "▶" },
+                            PillVariant::PrimaryGhost,
+                            self.running
+                                || self.retranslating
+                                || is_preview_loading
+                                || seg.km_text.trim().is_empty(),
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.preview_segment(idx, cx);
+                        })),
+                    )
+                    .child(
+                        studio_icon_btn(
+                            SharedString::from(format!("row-tune-{idx}")),
+                            "⚙",
+                            if has_tuning || self.tuning_row_idx == Some(idx) {
+                                PillVariant::PrimaryGhost
+                            } else {
+                                PillVariant::Default
+                            },
+                            self.running,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.tuning_row_idx = if this.tuning_row_idx == Some(idx) {
+                                None
+                            } else {
+                                Some(idx)
+                            };
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        studio_icon_btn(
+                            SharedString::from(format!("row-more-{idx}")),
+                            if is_retrans_loading { "…" } else { "⋮" },
+                            PillVariant::Default,
+                            self.running || self.retranslating,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_menu(ActiveMenu::RowActions(idx), cx);
+                        })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub fn toggle_menu(&mut self, menu: ActiveMenu, cx: &mut Context<Self>) {
+        if self.active_menu.as_ref() == Some(&menu) {
+            self.active_menu = None;
+        } else {
+            self.active_menu = Some(menu);
+        }
+        cx.notify();
+    }
+}

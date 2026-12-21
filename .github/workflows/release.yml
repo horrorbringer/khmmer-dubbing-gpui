@@ -171,39 +171,75 @@ jobs:
             libasound2-dev
           pkg-config --modversion gstreamer-1.0 gstreamer-base-1.0 gstreamer-app-1.0 gstreamer-video-1.0
 
-      - name: Install system dependencies (macOS)
-        if: runner.os == 'macOS'
+      - name: Cache GStreamer installers
+        if: matrix.platform == 'macos-x86_64' || runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/gst-installers
+          key: gst-installers-${{ matrix.platform }}-${{ env.GST_VERSION }}-v1
+
+      - name: Install system dependencies (macOS ARM64)
+        if: matrix.platform == 'macos-arm64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install gstreamer pkg-config
+          BREW_PREFIX="$(brew --prefix)"
+          GST_PREFIX="$(brew --prefix gstreamer)"
+          PKG_CFG="${GST_PREFIX}/lib/pkgconfig:${BREW_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          DYLD_FALLBACK="${GST_PREFIX}/lib:${BREW_PREFIX}/lib:${DYLD_FALLBACK_LIBRARY_PATH:-}"
+          echo "PKG_CONFIG_PATH=${PKG_CFG}" >> "$GITHUB_ENV"
+          echo "DYLD_FALLBACK_LIBRARY_PATH=${DYLD_FALLBACK}" >> "$GITHUB_ENV"
+          PKG_CONFIG_PATH="${PKG_CFG}" pkg-config --modversion gstreamer-1.0 gstreamer-base-1.0 gstreamer-app-1.0 gstreamer-video-1.0
+
+      - name: Install system dependencies (macOS Intel)
+        if: matrix.platform == 'macos-x86_64'
         shell: bash
         run: |
           set -euo pipefail
           GST_VER="${GST_VERSION}"
           BASE_URL="https://gstreamer.freedesktop.org/data/pkg/osx/${GST_VER}"
-          RUNTIME_PKG="${RUNNER_TEMP}/gstreamer-1.0-${GST_VER}-universal.pkg"
-          DEVEL_PKG="${RUNNER_TEMP}/gstreamer-1.0-devel-${GST_VER}-universal.pkg"
+          CACHE_DIR="${HOME}/.cache/gst-installers"
+          mkdir -p "${CACHE_DIR}"
+          RUNTIME_PKG="${CACHE_DIR}/gstreamer-1.0-${GST_VER}-universal.pkg"
+          DEVEL_PKG="${CACHE_DIR}/gstreamer-1.0-devel-${GST_VER}-universal.pkg"
 
-          download_with_resume() {
+          download_fresh() {
             local url="$1"
             local out="$2"
+            if [[ -s "$out" ]]; then
+              echo "Using cached installer: ${out}"
+              return 0
+            fi
+            local part="${out}.part"
+            local waits=(10 20 30 45 60)
             local attempt rc
-            for attempt in 1 2 3 4 5; do
-              if curl --http1.1 -fsSL -C - --connect-timeout 30 --speed-limit 1024 --speed-time 30 "$url" -o "$out"; then
+            for attempt in 1 2 3 4 5 6; do
+              rm -f "$part"
+              local proto_args=()
+              if (( attempt % 2 == 1 )); then
+                proto_args=(--http1.1)
+              fi
+              if curl "${proto_args[@]}" -fsSL --connect-timeout 30 --max-time 600 "$url" -o "$part"; then
+                mv -f "$part" "$out"
                 return 0
               else
                 rc=$?
               fi
-              echo "::warning::Download attempt ${attempt} failed (exit ${rc}) for ${url}; retrying in $((attempt * 5))s..."
-              if [[ "$rc" -eq 33 ]]; then
-                rm -f "$out"
+              rm -f "$part"
+              if (( attempt == 6 )); then
+                echo "::error::Failed to download ${url} after 6 attempts (exit ${rc})."
+                return 1
               fi
-              sleep $((attempt * 5))
+              local wait_sec="${waits[$((attempt - 1))]}"
+              echo "::warning::Download attempt ${attempt} failed (exit ${rc}) for ${url}; retrying in ${wait_sec}s..."
+              sleep "$wait_sec"
             done
-            echo "::error::Failed to download ${url} after 5 attempts."
-            return 1
           }
 
-          echo "Downloading GStreamer ${GST_VER} universal macOS packages..."
-          download_with_resume "${BASE_URL}/gstreamer-1.0-${GST_VER}-universal.pkg" "${RUNTIME_PKG}"
-          download_with_resume "${BASE_URL}/gstreamer-1.0-devel-${GST_VER}-universal.pkg" "${DEVEL_PKG}"
+          echo "Ensuring GStreamer ${GST_VER} universal macOS packages..."
+          download_fresh "${BASE_URL}/gstreamer-1.0-${GST_VER}-universal.pkg" "${RUNTIME_PKG}"
+          download_fresh "${BASE_URL}/gstreamer-1.0-devel-${GST_VER}-universal.pkg" "${DEVEL_PKG}"
 
           sudo installer -pkg "${RUNTIME_PKG}" -target /
           sudo installer -pkg "${DEVEL_PKG}" -target /
@@ -248,27 +284,44 @@ jobs:
           $gstArch = "${{ matrix.gst_arch }}"
           $installerName = "gstreamer-1.0-msvc-${gstArch}-${gstVer}.exe"
           $downloadUrl = "https://gstreamer.freedesktop.org/data/pkg/windows/${gstVer}/msvc/${installerName}"
-          $installerPath = Join-Path $env:RUNNER_TEMP $installerName
+          $cacheDir = Join-Path $env:USERPROFILE ".cache\gst-installers"
+          New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+          $installerPath = Join-Path $cacheDir $installerName
+          $partPath = "${installerPath}.part"
           $installDir = "C:\gstreamer\1.0"
 
-          Write-Host "Downloading GStreamer ${gstVer} (${gstArch}) from ${downloadUrl}..."
-          for ($attempt = 1; $attempt -le 5; $attempt++) {
-            $prevPref = $ErrorActionPreference
-            $ErrorActionPreference = 'Continue'
-            & curl.exe --http1.1 -fsSL -C - --connect-timeout 30 --speed-limit 1024 --speed-time 30 $downloadUrl -o $installerPath
-            $rc = $LASTEXITCODE
-            $ErrorActionPreference = $prevPref
-            if ($rc -eq 0) {
-              break
+          if ((Test-Path $installerPath) -and ((Get-Item $installerPath).Length -gt 0)) {
+            Write-Host "Using cached GStreamer installer: ${installerPath}"
+          } else {
+            # Stagger Windows downloads so multiple runners do not hit Fastly simultaneously
+            $staggerSec = if ($gstArch -eq "arm64") { 25 } else { 10 }
+            Write-Host "Waiting ${staggerSec}s before downloading GStreamer ${gstVer} (${gstArch}) from ${downloadUrl}..."
+            Start-Sleep -Seconds $staggerSec
+
+            $waits = @(10, 20, 30, 45, 60)
+            for ($attempt = 1; $attempt -le 6; $attempt++) {
+              if (Test-Path $partPath) { Remove-Item -Force $partPath }
+              $curlArgs = @('-fsSL', '--connect-timeout', '30', '--max-time', '600', $downloadUrl, '-o', $partPath)
+              if ($attempt % 2 -eq 1) {
+                $curlArgs = @('--http1.1') + $curlArgs
+              }
+              $prevPref = $ErrorActionPreference
+              $ErrorActionPreference = 'Continue'
+              & curl.exe @curlArgs
+              $rc = $LASTEXITCODE
+              $ErrorActionPreference = $prevPref
+              if ($rc -eq 0 -and (Test-Path $partPath) -and ((Get-Item $partPath).Length -gt 0)) {
+                Move-Item -Force $partPath $installerPath
+                break
+              }
+              if (Test-Path $partPath) { Remove-Item -Force $partPath }
+              if ($attempt -eq 6) {
+                throw "Failed to download ${downloadUrl} after 6 attempts (curl exit ${rc})"
+              }
+              $waitSec = $waits[$attempt - 1]
+              Write-Warning "Download attempt ${attempt} failed (curl exit ${rc}); retrying in ${waitSec}s..."
+              Start-Sleep -Seconds $waitSec
             }
-            if ($attempt -eq 5) {
-              throw "Failed to download ${downloadUrl} after 5 attempts (curl exit ${rc})"
-            }
-            Write-Warning "Download attempt ${attempt} failed (curl exit ${rc}); retrying in $($attempt * 5)s..."
-            if ($rc -eq 33 -and (Test-Path $installerPath)) {
-              Remove-Item -Force $installerPath
-            }
-            Start-Sleep -Seconds ($attempt * 5)
           }
 
           Write-Host "Installing GStreamer silently to ${installDir}..."

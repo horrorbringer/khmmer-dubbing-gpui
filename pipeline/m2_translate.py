@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from pipeline.translate import BACKENDS, translate_transcript_data
+from pipeline.translate import BACKENDS, default_llm_cache_dir, translate_transcript_data
 
 
 def run_m2(
@@ -31,6 +31,11 @@ def run_m2(
         else resolved_input.with_name("translated_km.json")
     )
 
+    resolved_cache_dir = (
+        cache_dir
+        if cache_dir is not None
+        else (default_llm_cache_dir() if backend == "llm" else None)
+    )
     transcript_data = json.loads(resolved_input.read_text(encoding="utf-8"))
     translated_payload = translate_transcript_data(
         transcript_data,
@@ -39,7 +44,7 @@ def run_m2(
         backend=backend,
         glossary=glossary,
         llm_config=llm_config,
-        cache_dir=cache_dir,
+        cache_dir=resolved_cache_dir,
     )
 
     resolved_output.parent.mkdir(parents=True, exist_ok=True)

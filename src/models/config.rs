@@ -239,6 +239,33 @@ pub struct LlmConfig {
     pub model: String,
     pub api_key: String,
     pub tone: LlmTone,
+    #[serde(default = "default_llm_batch_size")]
+    pub batch_size: u32,
+    #[serde(default = "default_llm_min_interval_sec")]
+    pub min_request_interval_sec: f64,
+}
+
+fn default_llm_batch_size() -> u32 {
+    35
+}
+
+fn default_llm_min_interval_sec() -> f64 {
+    4.5
+}
+
+impl LlmConfig {
+    /// Serialize in snake_case for the Python pipeline (`KHMER_DUB_LLM_CONFIG`).
+    pub fn to_python_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "provider": self.provider.as_str(),
+            "base_url": self.base_url,
+            "model": self.model,
+            "api_key": self.api_key,
+            "tone": self.tone.as_str(),
+            "batch_size": self.batch_size.clamp(1, 60),
+            "min_request_interval_sec": self.min_request_interval_sec.clamp(0.0, 30.0),
+        })
+    }
 }
 
 impl Default for LlmConfig {
@@ -249,6 +276,8 @@ impl Default for LlmConfig {
             model: LlmProvider::Gemini.default_model().into(),
             api_key: String::new(),
             tone: LlmTone::Conversational,
+            batch_size: default_llm_batch_size(),
+            min_request_interval_sec: default_llm_min_interval_sec(),
         }
     }
 }
@@ -591,5 +620,19 @@ mod tests {
                 CutRange { start: 5.0, end: 8.0 },
             ]
         );
+    }
+
+    #[test]
+    fn llm_config_deserializes_legacy_json_and_exports_snake_case() {
+        let legacy = r#"{"provider":"gemini","baseUrl":"https://example.test","model":"gemini-2.5-flash","apiKey":"secret","tone":"conversational"}"#;
+        let cfg: LlmConfig = serde_json::from_str(legacy).expect("legacy config should parse");
+        assert_eq!(cfg.batch_size, 35);
+        assert!((cfg.min_request_interval_sec - 4.5).abs() < 0.001);
+
+        let py = cfg.to_python_json();
+        assert_eq!(py["api_key"], "secret");
+        assert_eq!(py["base_url"], "https://example.test");
+        assert_eq!(py["batch_size"], 35);
+        assert_eq!(py["min_request_interval_sec"], 4.5);
     }
 }

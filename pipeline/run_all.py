@@ -169,7 +169,9 @@ def _run_prepare(
         id="m2",
         label="Translating transcript to Khmer...",
     )
-    llm_cache_dir = Path(tempfile.gettempdir()) / "khmer_dub_mix_cache" / "llm_batches"
+    from pipeline.translate import default_llm_cache_dir
+
+    llm_cache_dir = default_llm_cache_dir()
     run_m2(
         transcript_path=transcript_json,
         output_path=translated_out,

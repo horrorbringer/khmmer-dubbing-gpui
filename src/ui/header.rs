@@ -1,10 +1,14 @@
+use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::assets::STUDIO_LOGO_PATH;
 use crate::models::{format_elapsed_sec, get_base_name, ThemeMode};
 use crate::theme::StudioPalette;
-use crate::ui::widgets::{menu_row, studio_btn, studio_icon_btn, studio_tag, PillVariant};
+use crate::ui::widgets::{
+    menu_row_icon, studio_btn, studio_btn_icon, studio_icon_btn_svg, studio_svg, studio_tag,
+    with_tooltip, PillVariant,
+};
 use crate::ui::{ActiveMenu, SettingsTab, StudioApp};
 
 impl StudioApp {
@@ -110,7 +114,7 @@ impl StudioApp {
                                     .child(file_subtitle),
                             ),
                     )
-                    .child(
+                    .child(with_tooltip(
                         div()
                             .id("hdr-status-pill")
                             .cursor_pointer()
@@ -142,7 +146,8 @@ impl StudioApp {
                                     .flex_shrink_0(),
                             )
                             .child(pill_text),
-                    )
+                        "Toggle live pipeline logs",
+                    ))
                     .when_some(active_ep, |d, ep_idx| {
                         d.child(
                             div()
@@ -168,9 +173,10 @@ impl StudioApp {
                     .items_center()
                     .gap(px(6.0))
                     .flex_shrink_0()
-                    .child(
-                        studio_btn(
+                    .child(with_tooltip(
+                        studio_btn_icon(
                             "hdr-open-video",
+                            IconName::FolderOpen,
                             if has_video { "Change Video" } else { "Open Video" },
                             if has_video {
                                 PillVariant::Default
@@ -185,11 +191,12 @@ impl StudioApp {
                                 this.pick_video(cx);
                             }
                         })),
-                    )
-                    .child(
+                        "Open a source video (or drag & drop anywhere)",
+                    ))
+                    .child(with_tooltip(
                         studio_btn(
                             "hdr-project-menu",
-                            "Project ▾",
+                            "Project",
                             if self.active_menu == Some(ActiveMenu::Project) {
                                 PillVariant::PrimaryGhost
                             } else {
@@ -198,20 +205,24 @@ impl StudioApp {
                             self.running,
                             p,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .child(studio_svg(IconName::ChevronDown, 11.5).text_color(
+                            if self.active_menu == Some(ActiveMenu::Project) {
+                                p.primary
+                            } else {
+                                p.text_dim
+                            },
+                        ))
+                        .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
                             if !this.running {
-                                this.active_menu = if this.active_menu == Some(ActiveMenu::Project) {
-                                    None
-                                } else {
-                                    Some(ActiveMenu::Project)
-                                };
-                                cx.notify();
+                                this.toggle_menu_at(ActiveMenu::Project, ev.position(), cx);
                             }
                         })),
-                    )
-                    .child(
-                        studio_btn(
+                        "Import/export projects, JSON scripts, subtitles & recent sessions",
+                    ))
+                    .child(with_tooltip(
+                        studio_btn_icon(
                             "hdr-batch-btn",
+                            IconName::Layers,
                             if self.batch_queue.is_empty() {
                                 "Batch".to_string()
                             } else {
@@ -229,10 +240,12 @@ impl StudioApp {
                             this.show_batch_drawer = !this.show_batch_drawer;
                             cx.notify();
                         })),
-                    )
-                    .child(
-                        studio_btn(
+                        "Batch dub multiple videos in a queue",
+                    ))
+                    .child(with_tooltip(
+                        studio_btn_icon(
                             "hdr-logs-btn",
+                            IconName::Terminal,
                             if self.running && !self.show_logs_drawer {
                                 "Logs •"
                             } else {
@@ -250,14 +263,15 @@ impl StudioApp {
                             this.show_logs_drawer = !this.show_logs_drawer;
                             cx.notify();
                         })),
-                    )
-                    .child(
-                        studio_icon_btn(
+                        "Show Python & FFmpeg console output",
+                    ))
+                    .child(with_tooltip(
+                        studio_icon_btn_svg(
                             "hdr-theme-toggle",
                             if self.theme == ThemeMode::Dark {
-                                "☀"
+                                IconName::Sun
                             } else {
-                                "☾"
+                                IconName::Moon
                             },
                             PillVariant::Default,
                             false,
@@ -266,11 +280,16 @@ impl StudioApp {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.toggle_theme(window, cx);
                         })),
-                    )
-                    .child(
-                        studio_btn(
+                        if self.theme == ThemeMode::Dark {
+                            "Switch to Light Theme"
+                        } else {
+                            "Switch to Dark Theme"
+                        },
+                    ))
+                    .child(with_tooltip(
+                        studio_icon_btn_svg(
                             "hdr-settings-btn",
-                            "Settings",
+                            IconName::Settings,
                             if missing_deps {
                                 PillVariant::DangerGhost
                             } else if self.show_settings_modal {
@@ -288,13 +307,19 @@ impl StudioApp {
                             this.show_settings_modal = true;
                             cx.notify();
                         })),
-                    )
+                        if missing_deps {
+                            "Settings (runtime dependencies need attention)"
+                        } else {
+                            "Studio Settings (Paths, ASR, LLM, Runtime)"
+                        },
+                    ))
                     .when(
                         self.update_info.as_ref().is_some_and(|u| u.update_available),
                         |d| {
                             d.child(
-                                studio_btn(
+                                studio_btn_icon(
                                     "hdr-update-btn",
+                                    IconName::Download,
                                     "Update",
                                     PillVariant::PrimaryGhost,
                                     false,
@@ -309,8 +334,15 @@ impl StudioApp {
                     )
                     .when(has_video, |d| {
                         d.child(
-                            studio_btn(
+                            studio_btn_icon(
                                 "hdr-primary-cta",
+                                if self.running {
+                                    IconName::LoaderCircle
+                                } else if has_segments {
+                                    IconName::Download
+                                } else {
+                                    IconName::Sparkles
+                                },
                                 if self.running {
                                     "Working…"
                                 } else if has_segments {
@@ -413,10 +445,10 @@ impl StudioApp {
                             .text_color(p.error)
                             .child(self.error_msg.clone()),
                     )
-                    .child(
-                        studio_icon_btn(
+                    .child(with_tooltip(
+                        studio_icon_btn_svg(
                             "banner-dismiss-err",
-                            "✕",
+                            IconName::X,
                             PillVariant::DangerGhost,
                             false,
                             p,
@@ -425,7 +457,8 @@ impl StudioApp {
                             this.error_msg.clear();
                             cx.notify();
                         })),
-                    ),
+                        "Dismiss error",
+                    )),
             );
         }
 
@@ -451,29 +484,31 @@ impl StudioApp {
 
         card = card
             .child(
-                menu_row("pm-load-json", "Load translated JSON…", self.running, false, p)
+                menu_row_icon("pm-load-json", Some(IconName::FileText), "Load translated JSON…", false, self.running, false, p)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.active_menu = None;
+                        this.close_menu();
                         this.pick_translated_json(cx);
                     })),
             )
             .child(
-                menu_row(
+                menu_row_icon(
                     "pm-import-sub",
+                    Some(IconName::Captions),
                     "Import subtitle (.srt/.vtt)…",
+                    false,
                     self.running || self.importing_subs,
                     false,
                     p,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.active_menu = None;
+                    this.close_menu();
                     this.pick_import_subtitle(cx);
                 })),
             )
             .child(
-                menu_row("pm-batch", "Batch / folder import…", false, false, p).on_click(
+                menu_row_icon("pm-batch", Some(IconName::Layers), "Batch / folder import…", false, false, false, p).on_click(
                     cx.listener(|this, _, _, cx| {
-                        this.active_menu = None;
+                        this.close_menu();
                         this.show_batch_drawer = true;
                         cx.notify();
                     }),
@@ -481,36 +516,40 @@ impl StudioApp {
             )
             .child(div().h(px(1.0)).my(px(4.0)).bg(p.border))
             .child(
-                menu_row(
+                menu_row_icon(
                     "pm-export-proj",
+                    Some(IconName::Upload),
                     "Export Project (.kdub.json)",
+                    false,
                     self.running || self.segments.is_empty(),
                     false,
                     p,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.active_menu = None;
+                    this.close_menu();
                     this.export_project_file(cx);
                 })),
             )
             .child(
-                menu_row("pm-import-proj", "Import Project (.kdub.json)", self.running, false, p)
+                menu_row_icon("pm-import-proj", Some(IconName::FolderInput), "Import Project (.kdub.json)", false, self.running, false, p)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.active_menu = None;
+                        this.close_menu();
                         this.import_project_file(cx);
                     })),
             )
             .child(div().h(px(1.0)).my(px(4.0)).bg(p.border))
             .child(
-                menu_row(
+                menu_row_icon(
                     "pm-new",
+                    Some(IconName::Trash),
                     "New workspace",
+                    false,
                     self.running || (self.video_path.is_empty() && self.translated_json_path.is_empty()),
                     true,
                     p,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.active_menu = None;
+                    this.close_menu();
                     this.clear_session(cx);
                 })),
             );
@@ -527,25 +566,19 @@ impl StudioApp {
             );
             for (idx, sess) in self.recent_sessions.iter().take(5).enumerate() {
                 let s_clone = sess.clone();
-                let label = format!(
-                    "{}{}",
-                    sess.name,
-                    if !sess.finished_video.is_empty() {
-                        " · ✓"
-                    } else {
-                        ""
-                    }
-                );
+                let is_done = !sess.finished_video.is_empty();
                 card = card.child(
-                    menu_row(
+                    menu_row_icon(
                         SharedString::from(format!("pm-recent-{idx}")),
-                        label,
+                        Some(if is_done { IconName::CircleCheck } else { IconName::Film }),
+                        sess.name.clone(),
+                        false,
                         self.running,
                         false,
                         p,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.active_menu = None;
+                        this.close_menu();
                         this.apply_session(s_clone.clone(), cx);
                     })),
                 );

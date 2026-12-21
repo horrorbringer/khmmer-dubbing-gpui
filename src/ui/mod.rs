@@ -5,6 +5,7 @@ pub mod script_pane;
 pub mod timeline_dock;
 pub mod widgets;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +13,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::{h_resizable, resizable_panel, v_resizable, ResizableState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{h_resizable, resizable_panel, v_resizable, ResizableState, WindowExt as _};
 use gpui_kit::*;
 
 use crate::backend::{self, StudioStorage};
@@ -27,6 +29,12 @@ gpui_kit::actions!(
         UndoEdit,
         RedoEdit,
         JumpNextWarning,
+        PrevLine,
+        NextLine,
+        SeekBack,
+        SeekForward,
+        PreviewActiveLine,
+        FocusSearch,
         CloseOverlay,
     ]
 );
@@ -100,8 +108,26 @@ pub enum TimelineDragKind {
         recorded_undo: bool,
     },
     Scrub,
+    MonitorScrub,
     BgVolumeSlider,
     DubVolumeSlider,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ScriptMetricsSnapshot {
+    pub rev: u64,
+    pub seg_len: usize,
+    pub preview_len: usize,
+    pub custom_spk_len: usize,
+    pub search_query: String,
+    pub warnings_only: bool,
+    pub speaker_filter: Option<String>,
+    pub speakers: Vec<String>,
+    pub speaker_counts: HashMap<String, usize>,
+    pub warning_indices: Vec<usize>,
+    pub filtered_rows: Vec<usize>,
+    pub translated_count: usize,
+    pub timing_issues: usize,
 }
 
 pub struct StudioApp {
@@ -204,6 +230,7 @@ pub struct StudioApp {
     pub replace_text: String,
     pub show_speaker_bar: bool,
     pub active_menu: Option<ActiveMenu>,
+    pub active_menu_anchor: Option<Point<Pixels>>,
     pub show_logs_drawer: bool,
     pub show_batch_drawer: bool,
     pub show_glossary_modal: bool,
@@ -248,9 +275,15 @@ pub struct StudioApp {
     pub timeline_drag: Option<TimelineDragKind>,
     pub snap_guide_time: Option<f64>,
     pub timeline_bounds: Bounds<Pixels>,
+    pub timeline_viewport_bounds: Bounds<Pixels>,
     pub scrubber_bounds: Bounds<Pixels>,
     pub bg_slider_bounds: Bounds<Pixels>,
     pub dub_slider_bounds: Bounds<Pixels>,
+    pub timeline_scroll_handle: ScrollHandle,
+
+    // Cached derived script metrics (avoids recomputing O(N) stats on 60 FPS video ticks)
+    pub script_rev: u64,
+    script_cache: RefCell<Option<ScriptMetricsSnapshot>>,
 
     // Resizable panel states
     pub outer_split: Entity<ResizableState>,
@@ -380,6 +413,7 @@ impl StudioApp {
                         if seg.km_text != next_text {
                             seg.km_text = next_text;
                             this.preview_meta.remove(&idx);
+                            this.mark_script_dirty();
                             cx.notify();
                         }
                     }
@@ -553,6 +587,7 @@ impl StudioApp {
             replace_text: String::new(),
             show_speaker_bar: false,
             active_menu: None,
+            active_menu_anchor: None,
             show_logs_drawer: false,
             show_batch_drawer: false,
             show_glossary_modal: false,
@@ -589,9 +624,13 @@ impl StudioApp {
             timeline_drag: None,
             snap_guide_time: None,
             timeline_bounds: Bounds::default(),
+            timeline_viewport_bounds: Bounds::default(),
             scrubber_bounds: Bounds::default(),
             bg_slider_bounds: Bounds::default(),
             dub_slider_bounds: Bounds::default(),
+            timeline_scroll_handle: ScrollHandle::new(),
+            script_rev: 1,
+            script_cache: RefCell::new(None),
             outer_split,
             top_split,
             dock_split,
@@ -631,57 +670,88 @@ impl StudioApp {
         }
     }
 
-    pub fn speakers(&self) -> Vec<String> {
+    pub fn mark_script_dirty(&mut self) {
+        self.script_rev = self.script_rev.wrapping_add(1);
+    }
+
+    pub fn close_menu(&mut self) {
+        self.active_menu = None;
+        self.active_menu_anchor = None;
+    }
+
+    pub fn toggle_menu_at(
+        &mut self,
+        menu: ActiveMenu,
+        anchor: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_menu.as_ref() == Some(&menu) {
+            self.close_menu();
+        } else {
+            self.active_menu = Some(menu);
+            self.active_menu_anchor = Some(anchor);
+        }
+        cx.notify();
+    }
+
+    pub fn push_toast_success(window: &mut Window, msg: impl Into<SharedString>, cx: &mut App) {
+        window.push_notification(Notification::success(msg.into()), cx);
+    }
+
+    pub fn push_toast_info(window: &mut Window, msg: impl Into<SharedString>, cx: &mut App) {
+        window.push_notification(Notification::info(msg.into()), cx);
+    }
+
+    pub fn script_metrics(&self) -> ScriptMetricsSnapshot {
+        {
+            let cache = self.script_cache.borrow();
+            if let Some(snap) = cache.as_ref() {
+                if snap.rev == self.script_rev
+                    && snap.seg_len == self.segments.len()
+                    && snap.preview_len == self.preview_meta.len()
+                    && snap.custom_spk_len == self.custom_speakers.len()
+                    && snap.warnings_only == self.warnings_only
+                    && snap.speaker_filter == self.speaker_filter
+                    && snap.search_query == self.search_query
+                {
+                    return snap.clone();
+                }
+            }
+        }
+
         let mut set: HashSet<String> = self.custom_speakers.iter().cloned().collect();
-        for seg in &self.segments {
+        let mut counts = HashMap::new();
+        let mut warning_indices = Vec::new();
+        let mut filtered_rows = Vec::new();
+        let mut translated_count = 0usize;
+        let q = self.search_query.trim().to_ascii_lowercase();
+
+        for (idx, seg) in self.segments.iter().enumerate() {
             if !seg.speaker.is_empty() {
                 set.insert(seg.speaker.clone());
             }
-        }
-        if set.is_empty() {
-            set.insert("SPEAKER_00".to_string());
-        }
-        let mut list: Vec<String> = set.into_iter().collect();
-        list.sort();
-        list
-    }
-
-    pub fn speaker_line_counts(&self) -> HashMap<String, usize> {
-        let mut counts = HashMap::new();
-        for seg in &self.segments {
-            let key = if seg.speaker.is_empty() {
+            let spk_key = if seg.speaker.is_empty() {
                 "SPEAKER_00".to_string()
             } else {
                 seg.speaker.clone()
             };
-            *counts.entry(key).or_insert(0) += 1;
-        }
-        counts
-    }
+            *counts.entry(spk_key).or_insert(0) += 1;
 
-    pub fn warning_indices(&self) -> Vec<usize> {
-        let mut out = Vec::new();
-        for (idx, seg) in self.segments.iter().enumerate() {
-            if get_segment_warning(seg, self.preview_meta.get(&idx), self.segments.get(idx + 1))
-                .is_some()
-            {
-                out.push(idx);
+            if !seg.km_text.trim().is_empty() {
+                translated_count += 1;
             }
-        }
-        out
-    }
 
-    pub fn filtered_row_indices(&self) -> Vec<usize> {
-        let q = self.search_query.trim().to_ascii_lowercase();
-        let mut rows = Vec::new();
-        for (idx, seg) in self.segments.iter().enumerate() {
+            let has_warn =
+                get_segment_warning(seg, self.preview_meta.get(&idx), self.segments.get(idx + 1))
+                    .is_some();
+            if has_warn {
+                warning_indices.push(idx);
+            }
+
             if !matches_speaker_filter(&seg.speaker, self.speaker_filter.as_deref()) {
                 continue;
             }
-            if self.warnings_only
-                && get_segment_warning(seg, self.preview_meta.get(&idx), self.segments.get(idx + 1))
-                    .is_none()
-            {
+            if self.warnings_only && !has_warn {
                 continue;
             }
             if !q.is_empty() {
@@ -692,9 +762,112 @@ impl StudioApp {
                     continue;
                 }
             }
-            rows.push(idx);
+            filtered_rows.push(idx);
         }
-        rows
+
+        if set.is_empty() {
+            set.insert("SPEAKER_00".to_string());
+        }
+        let mut speakers: Vec<String> = set.into_iter().collect();
+        speakers.sort();
+
+        let snap = ScriptMetricsSnapshot {
+            rev: self.script_rev,
+            seg_len: self.segments.len(),
+            preview_len: self.preview_meta.len(),
+            custom_spk_len: self.custom_speakers.len(),
+            search_query: self.search_query.clone(),
+            warnings_only: self.warnings_only,
+            speaker_filter: self.speaker_filter.clone(),
+            speakers,
+            speaker_counts: counts,
+            warning_indices,
+            filtered_rows,
+            translated_count,
+            timing_issues: count_timing_issues(&self.segments),
+        };
+        *self.script_cache.borrow_mut() = Some(snap.clone());
+        snap
+    }
+
+    pub fn speakers(&self) -> Vec<String> {
+        self.script_metrics().speakers
+    }
+
+    #[allow(dead_code)]
+    pub fn speaker_line_counts(&self) -> HashMap<String, usize> {
+        self.script_metrics().speaker_counts
+    }
+
+    pub fn warning_indices(&self) -> Vec<usize> {
+        self.script_metrics().warning_indices
+    }
+
+    pub fn filtered_row_indices(&self) -> Vec<usize> {
+        self.script_metrics().filtered_rows
+    }
+
+    pub fn step_active_segment(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.filtered_row_indices();
+        if rows.is_empty() {
+            return;
+        }
+        let next_pos = match self.active_index.and_then(|idx| rows.iter().position(|&r| r == idx)) {
+            Some(pos) => {
+                let target = pos as isize + delta;
+                target.clamp(0, (rows.len() - 1) as isize) as usize
+            }
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    rows.len() - 1
+                }
+            }
+        };
+        let target_idx = rows[next_pos];
+        self.select_segment(target_idx, window, cx);
+        if let Some(seg) = self.segments.get(target_idx) {
+            self.seek_video(seg.start, cx);
+        }
+    }
+
+    pub fn focus_script_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.segments.is_empty() {
+            return;
+        }
+        self.search_input.update(cx, |inp, cx| {
+            inp.focus(window, cx);
+        });
+    }
+
+    pub fn handle_dropped_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        for path in paths {
+            let path_str = path.to_string_lossy().into_owned();
+            let lower = path_str.to_ascii_lowercase();
+            if lower.ends_with(".kdub.json") {
+                self.import_project_from_path(path_str, cx);
+                return;
+            } else if lower.ends_with(".json") {
+                self.load_translated_json_from_path(path_str, cx);
+                return;
+            } else if lower.ends_with(".srt") || lower.ends_with(".vtt") || lower.ends_with(".ass") {
+                self.run_import_subtitle_file(path_str, cx);
+                return;
+            } else if lower.ends_with(".mp4")
+                || lower.ends_with(".mov")
+                || lower.ends_with(".mkv")
+                || lower.ends_with(".avi")
+                || lower.ends_with(".webm")
+                || lower.ends_with(".m4v")
+            {
+                self.open_video_file(path_str, cx);
+                return;
+            }
+        }
     }
 
     pub fn active_video_path(&self) -> &str {
@@ -1021,6 +1194,7 @@ impl StudioApp {
             self.undo_stack.remove(0);
         }
         self.redo_stack.clear();
+        self.mark_script_dirty();
     }
 
     pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1031,6 +1205,7 @@ impl StudioApp {
             self.redo_stack.push(self.segments.clone());
             self.segments = prev;
             self.preview_meta.clear();
+            self.mark_script_dirty();
             if let Some(idx) = self.active_index {
                 if idx < self.segments.len() {
                     self.select_segment(idx, window, cx);
@@ -1051,6 +1226,7 @@ impl StudioApp {
             self.undo_stack.push(self.segments.clone());
             self.segments = next;
             self.preview_meta.clear();
+            self.mark_script_dirty();
             if let Some(idx) = self.active_index {
                 if idx < self.segments.len() {
                     self.select_segment(idx, window, cx);
@@ -1082,6 +1258,7 @@ impl StudioApp {
         self.segments[idx].start = s;
         self.segments[idx].end = e;
         self.preview_meta.remove(&idx);
+        self.mark_script_dirty();
         cx.notify();
     }
 
@@ -1598,6 +1775,7 @@ impl StudioApp {
                 self.undo_stack.clear();
                 self.redo_stack.clear();
                 self.preview_meta.clear();
+                self.mark_script_dirty();
                 self.active_index = None;
                 self.error_msg.clear();
                 self.status_label = format!(
@@ -1666,6 +1844,7 @@ impl StudioApp {
                         app.translated_json_path = imported.translated_json;
                         app.segments = imported.segments;
                         app.preview_meta.clear();
+                        app.mark_script_dirty();
                         app.status_label =
                             format!("Imported {} subtitle lines", app.segments.len());
                     }
@@ -1716,6 +1895,7 @@ impl StudioApp {
                         app.translated_json_path = imported.translated_json;
                         app.segments = imported.segments;
                         app.preview_meta.clear();
+                        app.mark_script_dirty();
                         app.status_label = format!(
                             "Imported {} lines from track #{stream_index}",
                             app.segments.len()
@@ -1742,7 +1922,7 @@ impl StudioApp {
 
     fn llm_json_value(&self) -> Option<serde_json::Value> {
         if self.translate_backend == "llm" {
-            serde_json::to_value(&self.llm_config).ok()
+            Some(self.llm_config.to_python_json())
         } else {
             None
         }
@@ -1765,9 +1945,10 @@ impl StudioApp {
             api_key = self.llm_config.api_key.clone();
         }
         let val = serde_json::json!({
+            "backend": self.asr_backend.as_str(),
             "model": cfg.model,
-            "baseUrl": cfg.base_url,
-            "apiKey": api_key,
+            "base_url": cfg.base_url,
+            "api_key": api_key,
         });
         (cfg.model, Some(cfg.base_url), Some(val))
     }
@@ -1950,6 +2131,7 @@ impl StudioApp {
                                     if let Some(segs) = result.segments {
                                         app.segments = segs;
                                         app.preview_meta.clear();
+                                        app.mark_script_dirty();
                                     }
                                     if !app.speaker_voices_edited {
                                         let auto_voices = resolve_speaker_voices_from_genders(
@@ -2042,6 +2224,7 @@ impl StudioApp {
                                 tempo: pr.tempo,
                             },
                         );
+                        app.mark_script_dirty();
                         if let Err(e) = app.audio_player.play(&pr.wav_path) {
                             app.error_msg = e;
                         }
@@ -2146,6 +2329,7 @@ impl StudioApp {
                                     },
                                 );
                             }
+                            app.mark_script_dirty();
                             cx.notify();
                         }
                         Err(e) => {
@@ -2273,7 +2457,7 @@ impl StudioApp {
             if let Some(t) = tone_override {
                 cfg.tone = t;
             }
-            serde_json::to_value(cfg).ok()
+            Some(cfg.to_python_json())
         } else {
             None
         };
@@ -2527,6 +2711,79 @@ impl StudioApp {
         .detach();
     }
 
+    pub fn import_project_from_path(&mut self, path_str: String, cx: &mut Context<Self>) {
+        match backend::load_translated_json(&path_str)
+            .and_then(|raw| KhmerDubProjectFile::parse_value(&raw))
+        {
+            Ok(proj) => {
+                if !self.segments.is_empty() {
+                    self.push_undo_snapshot();
+                }
+                self.segments = proj.segments;
+                if !proj.speaker_voices.is_empty() {
+                    self.speaker_voices = proj.speaker_voices;
+                    self.speaker_voices_edited = true;
+                }
+                if let Some(b) = proj.tts_backend {
+                    self.tts_backend = b;
+                }
+                if let Some(v) = proj.tts_voice {
+                    self.tts_voice = v;
+                }
+                if let Some(v) = proj.bg_volume {
+                    self.bg_volume = v;
+                }
+                if let Some(v) = proj.dub_volume {
+                    self.dub_volume = v;
+                }
+                if let Some(v) = proj.duck {
+                    self.duck = v;
+                }
+                if let Some(v) = proj.remove_vocals {
+                    self.remove_vocals = v;
+                }
+                if let Some(v) = proj.normalize_dub {
+                    self.normalize_dub = v;
+                }
+                if let Some(v) = proj.burn_subtitles {
+                    self.burn_subtitles = v;
+                }
+                if let Some(v) = proj.dual_subtitles {
+                    self.dual_subtitles = v;
+                }
+                if let Some(v) = proj.subtitle_font_size {
+                    self.subtitle_font_size = v;
+                }
+                if let Some(v) = proj.subtitle_margin_v {
+                    self.subtitle_margin_v = v;
+                }
+                if let Some(v) = proj.subtitle_box {
+                    self.subtitle_box = v;
+                }
+                if let Some(v) = proj.subtitle_position {
+                    self.subtitle_position = v;
+                }
+                if let Some(v) = proj.diarize {
+                    self.diarize = v;
+                }
+                if let Some(v) = proj.num_speakers {
+                    self.num_speakers = v;
+                }
+                self.speaker_filter = None;
+                self.preview_meta.clear();
+                self.error_msg.clear();
+                self.mark_script_dirty();
+                self.status_label = format!(
+                    "Imported {} lines from {}",
+                    self.segments.len(),
+                    get_base_name(&path_str)
+                );
+            }
+            Err(e) => self.error_msg = e,
+        }
+        cx.notify();
+    }
+
     pub fn import_project_file(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -2539,74 +2796,7 @@ impl StudioApp {
                 if let Some(first) = paths.into_iter().next() {
                     let path_str = first.to_string_lossy().into_owned();
                     let _ = this.update(cx, |app, cx| {
-                        match backend::load_translated_json(&path_str)
-                            .and_then(|raw| KhmerDubProjectFile::parse_value(&raw))
-                        {
-                            Ok(proj) => {
-                                if !app.segments.is_empty() {
-                                    app.push_undo_snapshot();
-                                }
-                                app.segments = proj.segments;
-                                if !proj.speaker_voices.is_empty() {
-                                    app.speaker_voices = proj.speaker_voices;
-                                    app.speaker_voices_edited = true;
-                                }
-                                if let Some(b) = proj.tts_backend {
-                                    app.tts_backend = b;
-                                }
-                                if let Some(v) = proj.tts_voice {
-                                    app.tts_voice = v;
-                                }
-                                if let Some(v) = proj.bg_volume {
-                                    app.bg_volume = v;
-                                }
-                                if let Some(v) = proj.dub_volume {
-                                    app.dub_volume = v;
-                                }
-                                if let Some(v) = proj.duck {
-                                    app.duck = v;
-                                }
-                                if let Some(v) = proj.remove_vocals {
-                                    app.remove_vocals = v;
-                                }
-                                if let Some(v) = proj.normalize_dub {
-                                    app.normalize_dub = v;
-                                }
-                                if let Some(v) = proj.burn_subtitles {
-                                    app.burn_subtitles = v;
-                                }
-                                if let Some(v) = proj.dual_subtitles {
-                                    app.dual_subtitles = v;
-                                }
-                                if let Some(v) = proj.subtitle_font_size {
-                                    app.subtitle_font_size = v;
-                                }
-                                if let Some(v) = proj.subtitle_margin_v {
-                                    app.subtitle_margin_v = v;
-                                }
-                                if let Some(v) = proj.subtitle_box {
-                                    app.subtitle_box = v;
-                                }
-                                if let Some(v) = proj.subtitle_position {
-                                    app.subtitle_position = v;
-                                }
-                                if let Some(v) = proj.diarize {
-                                    app.diarize = v;
-                                }
-                                if let Some(v) = proj.num_speakers {
-                                    app.num_speakers = v;
-                                }
-                                app.speaker_filter = None;
-                                app.error_msg.clear();
-                                app.status_label = format!(
-                                    "Imported {} lines from {}",
-                                    app.segments.len(),
-                                    get_base_name(&path_str)
-                                );
-                            }
-                            Err(e) => app.error_msg = e,
-                        }
-                        cx.notify();
+                        app.import_project_from_path(path_str, cx);
                     });
                 }
             }
@@ -3178,8 +3368,31 @@ impl Render for StudioApp {
             .on_action(cx.listener(|this, _: &JumpNextWarning, window, cx| {
                 this.jump_next_warning(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &PrevLine, window, cx| {
+                this.step_active_segment(-1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NextLine, window, cx| {
+                this.step_active_segment(1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SeekBack, _, cx| {
+                let target = (this.current_time - 2.0).max(0.0);
+                this.seek_video(target, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SeekForward, _, cx| {
+                let dur = this.video_duration.max(this.waveform_duration).max(0.1);
+                let target = (this.current_time + 2.0).min(dur);
+                this.seek_video(target, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PreviewActiveLine, _, cx| {
+                if let Some(idx) = this.active_index {
+                    this.preview_segment(idx, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                this.focus_script_search(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| {
-                this.active_menu = None;
+                this.close_menu();
                 this.tuning_row_idx = None;
                 this.show_settings_modal = false;
                 this.show_glossary_modal = false;
@@ -3191,6 +3404,9 @@ impl Render for StudioApp {
                     this.show_setup_wizard = false;
                 }
                 cx.notify();
+            }))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                this.handle_dropped_paths(paths.paths(), cx);
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 this.handle_global_mouse_move(ev, cx);

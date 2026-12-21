@@ -1,5 +1,6 @@
 use std::sync::atomic::Ordering;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -7,10 +8,10 @@ use gpui_kit::*;
 
 use crate::backend;
 use crate::models::*;
-use crate::theme::{neutral_overlay, StudioPalette};
+use crate::theme::{neutral_overlay, StudioPalette, MONO_FONT_FAMILY};
 use crate::ui::widgets::{
-    menu_row, studio_bar, studio_btn, studio_card, studio_icon_btn, studio_segment_item,
-    studio_tag, studio_toggle, PillVariant,
+    menu_row, menu_row_icon, studio_bar, studio_btn, studio_btn_icon, studio_card, studio_icon_btn,
+    studio_icon_btn_svg, studio_segment_item, studio_tag, studio_toggle, with_tooltip, PillVariant,
 };
 use crate::ui::{ActiveMenu, SettingsTab, StudioApp};
 
@@ -29,21 +30,23 @@ impl StudioApp {
             ActiveMenu::Project => self.render_project_menu_card(p, cx),
             ActiveMenu::Tools => self.render_tools_dropdown_card(p, cx),
             ActiveMenu::SourceLang => {
-                let mut c = popup_card(210.0, p);
+                let mut c = popup_card(215.0, p);
                 for (id, lbl) in SOURCE_LANGUAGES {
                     let active = self.source_lang == *id;
                     let id_owned = (*id).to_string();
                     c = c.child(
-                        menu_row(
+                        menu_row_icon(
                             SharedString::from(format!("sl-{id}")),
-                            if active { format!("✓ {lbl}") } else { (*lbl).to_string() },
+                            None,
+                            *lbl,
+                            active,
                             false,
                             false,
                             p,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.source_lang = id_owned.clone();
-                            this.active_menu = None;
+                            this.close_menu();
                             cx.notify();
                         })),
                     );
@@ -51,17 +54,15 @@ impl StudioApp {
                 c
             }
             ActiveMenu::AsrBackend => {
-                let mut c = popup_card(248.0, p).child(menu_header("SPEECH RECOGNITION", p));
+                let mut c = popup_card(254.0, p).child(menu_header("SPEECH RECOGNITION", p));
                 for b in AsrBackend::ALL {
                     let active = self.asr_backend == b;
                     c = c.child(
-                        menu_row(
+                        menu_row_icon(
                             SharedString::from(format!("ab-{}", b.as_str())),
-                            if active {
-                                format!("✓ {}", b.label())
-                            } else {
-                                b.label().to_string()
-                            },
+                            None,
+                            b.label(),
+                            active,
                             false,
                             false,
                             p,
@@ -70,7 +71,7 @@ impl StudioApp {
                             this.asr_backend = b;
                             this.sync_cloud_asr_inputs(window, cx);
                             if b != AsrBackend::Local {
-                                this.active_menu = None;
+                                this.close_menu();
                             }
                             cx.notify();
                         })),
@@ -84,20 +85,18 @@ impl StudioApp {
                         let active = self.asr_model == m.value;
                         let val = m.value.to_string();
                         c = c.child(
-                            menu_row(
+                            menu_row_icon(
                                 SharedString::from(format!("am-{}", m.value)),
-                                if active {
-                                    format!("✓ {}", m.label)
-                                } else {
-                                    m.label.to_string()
-                                },
+                                None,
+                                m.label,
+                                active,
                                 false,
                                 false,
                                 p,
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.asr_model = val.clone();
-                                this.active_menu = None;
+                                this.close_menu();
                                 cx.notify();
                             })),
                         );
@@ -106,25 +105,23 @@ impl StudioApp {
                 c
             }
             ActiveMenu::AsrModel => {
-                let mut c = popup_card(240.0, p);
+                let mut c = popup_card(244.0, p);
                 for m in ASR_LOCAL_MODELS {
                     let active = self.asr_model == m.value;
                     let val = m.value.to_string();
                     c = c.child(
-                        menu_row(
+                        menu_row_icon(
                             SharedString::from(format!("am-{}", m.value)),
-                            if active {
-                                format!("✓ {}", m.label)
-                            } else {
-                                m.label.to_string()
-                            },
+                            None,
+                            m.label,
+                            active,
                             false,
                             false,
                             p,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.asr_model = val.clone();
-                            this.active_menu = None;
+                            this.close_menu();
                             cx.notify();
                         })),
                     );
@@ -132,21 +129,23 @@ impl StudioApp {
                 c
             }
             ActiveMenu::TranslateBackend => {
-                let mut c = popup_card(230.0, p);
+                let mut c = popup_card(236.0, p);
                 for (id, lbl) in TRANSLATE_BACKENDS {
                     let active = self.translate_backend == *id;
                     let id_s = (*id).to_string();
                     c = c.child(
-                        menu_row(
+                        menu_row_icon(
                             SharedString::from(format!("trb-{id}")),
-                            if active { format!("✓ {lbl}") } else { (*lbl).to_string() },
+                            None,
+                            *lbl,
+                            active,
                             false,
                             false,
                             p,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.translate_backend = id_s.clone();
-                            this.active_menu = None;
+                            this.close_menu();
                             cx.notify();
                         })),
                     );
@@ -154,21 +153,23 @@ impl StudioApp {
                 c
             }
             ActiveMenu::TtsBackend => {
-                let mut c = popup_card(210.0, p);
+                let mut c = popup_card(216.0, p);
                 for (id, lbl) in TTS_BACKENDS {
                     let active = self.tts_backend == *id;
                     let id_s = (*id).to_string();
                     c = c.child(
-                        menu_row(
+                        menu_row_icon(
                             SharedString::from(format!("ttsb-{id}")),
-                            if active { format!("✓ {lbl}") } else { (*lbl).to_string() },
+                            None,
+                            *lbl,
+                            active,
                             false,
                             false,
                             p,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.tts_backend = id_s.clone();
-                            this.active_menu = None;
+                            this.close_menu();
                             cx.notify();
                         })),
                     );
@@ -228,21 +229,23 @@ impl StudioApp {
                     )
             }
             ActiveMenu::SubFormat => {
-                let mut c = popup_card(180.0, p);
+                let mut c = popup_card(184.0, p);
                 for (val, lbl) in [("none", "None"), ("srt", "Export .SRT"), ("vtt", "Export .VTT")] {
                     let active = self.subtitle_format == val;
                     let v_s = val.to_string();
                     c = c.child(
-                        menu_row(
+                        menu_row_icon(
                             SharedString::from(format!("sf-{val}")),
-                            if active { format!("✓ {lbl}") } else { lbl.to_string() },
+                            None,
+                            lbl,
+                            active,
                             false,
                             false,
                             p,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.subtitle_format = v_s.clone();
-                            this.active_menu = None;
+                            this.close_menu();
                             cx.notify();
                         })),
                     );
@@ -254,16 +257,18 @@ impl StudioApp {
                 for sz in [16u32, 20, 24, 28, 34] {
                     let active = self.subtitle_font_size == sz;
                     c = c.child(
-                        menu_row(
+                        menu_row_icon(
                             SharedString::from(format!("sfs-{sz}")),
-                            if active { format!("✓ {sz} px") } else { format!("{sz} px") },
+                            None,
+                            format!("{sz} px"),
+                            active,
                             false,
                             false,
                             p,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.subtitle_font_size = sz;
-                            this.active_menu = None;
+                            this.close_menu();
                             cx.notify();
                         })),
                     );
@@ -271,20 +276,22 @@ impl StudioApp {
                 c
             }
             ActiveMenu::SubMargin => {
-                let mut c = popup_card(170.0, p);
+                let mut c = popup_card(180.0, p);
                 for (mg, lbl) in [(16u32, "Low (16 px)"), (28, "Standard (28 px)"), (52, "Mid (52 px)"), (84, "High (84 px)")] {
                     let active = self.subtitle_margin_v == mg;
                     c = c.child(
-                        menu_row(
+                        menu_row_icon(
                             SharedString::from(format!("smg-{mg}")),
-                            if active { format!("✓ {lbl}") } else { lbl.to_string() },
+                            None,
+                            lbl,
+                            active,
                             false,
                             false,
                             p,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.subtitle_margin_v = mg;
-                            this.active_menu = None;
+                            this.close_menu();
                             cx.notify();
                         })),
                     );
@@ -297,19 +304,17 @@ impl StudioApp {
                     .get(&spk)
                     .map(|s| s.as_str())
                     .unwrap_or(&self.tts_voice);
-                let mut c = popup_card(240.0, p).child(menu_header(&format!("VOICE FOR {spk}"), p));
+                let mut c = popup_card(244.0, p).child(menu_header(&format!("VOICE FOR {spk}"), p));
                 for v in EDGE_VOICES {
                     let active = current == v.id;
                     let vid = v.id.to_string();
                     let s_name = spk.clone();
                     c = c.child(
-                        menu_row(
+                        menu_row_icon(
                             SharedString::from(format!("sv-{}-{}", spk, v.id)),
-                            if active {
-                                format!("✓ {}", v.label)
-                            } else {
-                                v.label.to_string()
-                            },
+                            None,
+                            v.label,
+                            active,
                             false,
                             false,
                             p,
@@ -317,7 +322,7 @@ impl StudioApp {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.speaker_voices_edited = true;
                             this.speaker_voices.insert(s_name.clone(), vid.clone());
-                            this.active_menu = None;
+                            this.close_menu();
                             cx.notify();
                         })),
                     );
@@ -325,7 +330,7 @@ impl StudioApp {
                 c
             }
             ActiveMenu::MergeSpeaker(src_spk) => {
-                let mut c = popup_card(230.0, p)
+                let mut c = popup_card(236.0, p)
                     .child(menu_header(&format!("MERGE {src_spk} INTO"), p));
                 for dst in &speakers {
                     if dst == &src_spk {
@@ -334,14 +339,16 @@ impl StudioApp {
                     let src_c = src_spk.clone();
                     let dst_c = dst.clone();
                     c = c.child(
-                        menu_row(
+                        menu_row_icon(
                             SharedString::from(format!("ms-{src_spk}-{dst}")),
-                            format!("→ {dst}"),
+                            Some(IconName::GitMerge),
+                            dst.clone(),
+                            false,
                             false,
                             false,
                             p,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             let (next, moved) = merge_speaker_in_segments(&this.segments, &src_c, &dst_c);
                             if moved > 0 {
                                 this.push_undo_snapshot();
@@ -352,8 +359,11 @@ impl StudioApp {
                             if this.speaker_filter.as_deref() == Some(src_c.as_str()) {
                                 this.speaker_filter = Some(dst_c.clone());
                             }
-                            this.active_menu = None;
-                            this.status_label = format!("Merged {src_c} into {dst_c} ({moved} lines)");
+                            this.mark_script_dirty();
+                            this.close_menu();
+                            let msg = format!("Merged {src_c} into {dst_c} ({moved} lines)");
+                            this.status_label = msg.clone();
+                            StudioApp::push_toast_success(window, msg, cx);
                             cx.notify();
                         })),
                     );
@@ -361,11 +371,11 @@ impl StudioApp {
                 c
             }
             ActiveMenu::VoiceCast => {
-                let mut c = popup_card(270.0, p)
+                let mut c = popup_card(276.0, p)
                     .child(
-                        menu_row("vc-save", "💾 Save Current Cast…", false, false, p).on_click(
+                        menu_row_icon("vc-save", Some(IconName::Save), "Save Current Cast…", false, false, false, p).on_click(
                             cx.listener(|this, _, window, cx| {
-                                this.active_menu = None;
+                                this.close_menu();
                                 this.save_profile_input
                                     .update(cx, |i, cx| i.set_value("", window, cx));
                                 this.show_save_profile_modal = true;
@@ -379,14 +389,16 @@ impl StudioApp {
                 for prof in builtin_voice_casts() {
                     let p_clone = prof.clone();
                     c = c.child(
-                        menu_row(
+                        menu_row_icon(
                             SharedString::from(format!("vc-bi-{}", prof.id)),
+                            Some(IconName::Users),
                             prof.name.clone(),
+                            false,
                             false,
                             false,
                             p,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             this.speaker_voices_edited = true;
                             this.tts_voice = p_clone.default_voice.clone();
                             this.speaker_voices = p_clone.speaker_voices.clone();
@@ -395,8 +407,11 @@ impl StudioApp {
                                     this.custom_speakers.push(k.clone());
                                 }
                             }
-                            this.active_menu = None;
-                            this.status_label = format!("Applied cast \"{}\"", p_clone.name);
+                            this.mark_script_dirty();
+                            this.close_menu();
+                            let msg = format!("Applied cast \"{}\"", p_clone.name);
+                            this.status_label = msg.clone();
+                            StudioApp::push_toast_info(window, msg, cx);
                             cx.notify();
                         })),
                     );
@@ -414,38 +429,45 @@ impl StudioApp {
                                 .items_center()
                                 .gap(px(4.0))
                                 .child(
-                                    menu_row(
+                                    menu_row_icon(
                                         SharedString::from(format!("vc-sv-{}", prof.id)),
+                                        Some(IconName::Users),
                                         format!("{} ({} spk)", prof.name, prof.speaker_voices.len()),
+                                        false,
                                         false,
                                         false,
                                         p,
                                     )
                                     .flex_1()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         this.speaker_voices_edited = true;
                                         this.tts_voice = p_clone.default_voice.clone();
                                         this.speaker_voices = p_clone.speaker_voices.clone();
-                                        this.active_menu = None;
-                                        this.status_label =
-                                            format!("Applied cast \"{}\"", p_clone.name);
+                                        this.close_menu();
+                                        let msg = format!("Applied cast \"{}\"", p_clone.name);
+                                        this.status_label = msg.clone();
+                                        StudioApp::push_toast_info(window, msg, cx);
                                         cx.notify();
                                     })),
                                 )
                                 .child(
-                                    studio_icon_btn(
-                                        SharedString::from(format!("vc-del-{}", prof.id)),
-                                        "✕",
-                                        PillVariant::Subtle,
-                                        false,
-                                        p,
-                                    )
-                                    .h(px(22.0))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.voice_profiles.retain(|x| x.id != del_id);
-                                        this.storage.save_voice_profiles(&this.voice_profiles);
-                                        cx.notify();
-                                    })),
+                                    with_tooltip(
+                                        studio_icon_btn_svg(
+                                            SharedString::from(format!("vc-del-{}", prof.id)),
+                                            IconName::Trash,
+                                            PillVariant::Subtle,
+                                            false,
+                                            p,
+                                        )
+                                        .h(px(22.0))
+                                        .min_w(px(22.0))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.voice_profiles.retain(|x| x.id != del_id);
+                                            this.storage.save_voice_profiles(&this.voice_profiles);
+                                            cx.notify();
+                                        })),
+                                        "Delete saved cast",
+                                    ),
                                 ),
                         );
                     }
@@ -458,15 +480,17 @@ impl StudioApp {
                     .get(idx)
                     .map(|s| s.speaker.as_str())
                     .unwrap_or("SPEAKER_00");
-                let mut c = popup_card(190.0, p)
+                let mut c = popup_card(196.0, p)
                     .child(menu_header(&format!("LINE #{} SPEAKER", idx + 1), p));
                 for spk in &speakers {
                     let active = current == spk;
                     let s_owned = spk.clone();
                     c = c.child(
-                        menu_row(
+                        menu_row_icon(
                             SharedString::from(format!("rs-{idx}-{spk}")),
-                            if active { format!("✓ {spk}") } else { spk.clone() },
+                            None,
+                            spk.clone(),
+                            active,
                             false,
                             false,
                             p,
@@ -476,8 +500,9 @@ impl StudioApp {
                                 this.push_undo_snapshot();
                                 this.segments[idx].speaker = s_owned.clone();
                                 this.preview_meta.remove(&idx);
+                                this.mark_script_dirty();
                             }
-                            this.active_menu = None;
+                            this.close_menu();
                             cx.notify();
                         })),
                     );
@@ -494,83 +519,88 @@ impl StudioApp {
                     .as_ref()
                     .is_some_and(|s| s.rate.unwrap_or(0) != 0 || s.pitch.unwrap_or(0) != 0);
 
-                popup_card(230.0, p)
+                popup_card(240.0, p)
                     .child(menu_header(&format!("LINE #{} ACTIONS", idx + 1), p))
                     .child(
-                        menu_row("ra-prev", "▶ Preview Khmer TTS", !has_km, false, p).on_click(
+                        menu_row_icon("ra-prev", Some(IconName::Play), "Preview Khmer TTS", false, !has_km, false, p).on_click(
                             cx.listener(move |this, _, _, cx| {
-                                this.active_menu = None;
+                                this.close_menu();
                                 this.preview_segment(idx, cx);
                             }),
                         ),
                     )
                     .child(
-                        menu_row(
+                        menu_row_icon(
                             "ra-retrans",
-                            format!("↻ Re-translate Line ({})", self.translate_backend),
+                            Some(IconName::RefreshCw),
+                            format!("Re-translate Line ({})", self.translate_backend),
+                            false,
                             !has_src || self.translated_json_path.is_empty(),
                             false,
                             p,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.active_menu = None;
+                            this.close_menu();
                             this.retranslate(Some(vec![idx]), None, cx);
                         })),
                     )
                     .child(
-                        menu_row("ra-seek", format!("◎ Seek Playhead ({start:.1}s)"), false, false, p)
+                        menu_row_icon("ra-seek", Some(IconName::Crosshair), format!("Seek Playhead ({start:.1}s)"), false, false, false, p)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.active_menu = None;
+                                this.close_menu();
                                 this.seek_video(start, cx);
                             })),
                     )
                     .child(div().h(px(1.0)).my(px(4.0)).bg(p.border))
                     .child(
-                        menu_row("ra-add", "+ Insert Line Below", false, false, p).on_click(
+                        menu_row_icon("ra-add", Some(IconName::Plus), "Insert Line Below", false, false, false, p).on_click(
                             cx.listener(move |this, _, window, cx| {
-                                this.active_menu = None;
+                                this.close_menu();
                                 this.add_segment_after(idx, window, cx);
                             }),
                         ),
                     )
                     .child(
-                        menu_row("ra-split", "✂ Split Line", slot_dur < 0.4, false, p).on_click(
+                        menu_row_icon("ra-split", Some(IconName::Scissors), "Split Line", false, slot_dur < 0.4, false, p).on_click(
                             cx.listener(move |this, _, window, cx| {
-                                this.active_menu = None;
+                                this.close_menu();
                                 this.split_segment(idx, window, cx);
                             }),
                         ),
                     )
                     .child(
-                        menu_row(
+                        menu_row_icon(
                             "ra-merge",
-                            "⇄ Merge with Next",
+                            Some(IconName::ArrowRightLeft),
+                            "Merge with Next",
+                            false,
                             idx + 1 >= self.segments.len(),
                             false,
                             p,
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.active_menu = None;
+                            this.close_menu();
                             this.merge_segment_with_next(idx, window, cx);
                         })),
                     )
                     .child(
-                        menu_row("ra-reset", "↺ Reset Rate / Pitch", !has_tuning, false, p)
+                        menu_row_icon("ra-reset", Some(IconName::RotateCcw), "Reset Rate / Pitch", false, !has_tuning, false, p)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(s) = this.segments.get_mut(idx) {
                                     s.rate = Some(0);
                                     s.pitch = Some(0);
                                     this.preview_meta.remove(&idx);
+                                    this.mark_script_dirty();
                                 }
-                                this.active_menu = None;
+                                this.close_menu();
                                 cx.notify();
                             })),
                     )
                     .child(div().h(px(1.0)).my(px(4.0)).bg(p.border))
                     .child(
-                        menu_row("ra-del", "✕ Delete Line", self.segments.len() <= 1, true, p)
+                        menu_row_icon("ra-del", Some(IconName::Trash), "Delete Line", false, self.segments.len() <= 1, true, p)
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.active_menu = None;
+                                this.close_menu();
                                 this.remove_segment(idx, window, cx);
                             })),
                     )
@@ -628,7 +658,29 @@ impl StudioApp {
             }
         };
 
-        Some(
+        let menu_content = div()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(card);
+
+        let overlay = if let Some(pos) = self.active_menu_anchor {
+            div()
+                .id("menu-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.close_menu();
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    anchored()
+                        .position(point(pos.x, pos.y + px(8.0)))
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(menu_content),
+                )
+        } else {
             div()
                 .id("menu-backdrop")
                 .absolute()
@@ -640,17 +692,14 @@ impl StudioApp {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
-                        this.active_menu = None;
+                        this.close_menu();
                         cx.notify();
                     }),
                 )
-                .child(
-                    div()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(card),
-                )
-                .into_any_element(),
-        )
+                .child(menu_content)
+        };
+
+        Some(overlay.into_any_element())
     }
 
     fn render_tools_dropdown_card(&self, p: &StudioPalette, cx: &mut Context<Self>) -> Div {
@@ -661,53 +710,61 @@ impl StudioApp {
         let has_video = !self.video_path.trim().is_empty();
         let has_media = !self.finished_video.is_empty() || has_video;
 
-        popup_card(260.0, p)
+        popup_card(272.0, p)
             .child(
-                menu_row(
+                menu_row_icon(
                     "tm-glossary",
+                    Some(IconName::Languages),
                     format!("Glossary ({})", self.glossary_map().len()),
+                    false,
                     self.running || self.retranslating,
                     false,
                     p,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.active_menu = None;
+                    this.close_menu();
                     this.show_glossary_modal = true;
                     cx.notify();
                 })),
             )
             .when(has_video && has_segs, |c| {
                 c.child(
-                    menu_row(
+                    menu_row_icon(
                         "tm-retranscribe",
-                        "↻ Re-transcribe Video (M1–M2)",
+                        Some(IconName::RefreshCw),
+                        "Re-transcribe Video (M1–M2)",
+                        false,
                         self.running || self.retranslating,
                         false,
                         p,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.active_menu = None;
+                        this.close_menu();
                         this.run_pipeline("prepare", cx);
                     })),
                 )
             })
             .child(
-                menu_row(
+                menu_row_icon(
                     "tm-autofit",
-                    format!("↔ Auto-Fit Tight Gaps ({warn_cnt})"),
+                    Some(IconName::ArrowRightLeft),
+                    format!("Auto-Fit Tight Gaps ({warn_cnt})"),
+                    false,
                     self.running || self.retranslating || warn_cnt == 0,
                     false,
                     p,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.active_menu = None;
+                    this.close_menu();
                     this.auto_fit_warnings(cx);
                 })),
             )
             .child(
-                menu_row(
+                menu_row_icon(
                     "tm-shorten",
-                    format!("✂ Shorten Fast Lines ({fast_cnt})"),
+                    Some(IconName::Scissors),
+                    format!("Shorten Fast Lines ({fast_cnt})"),
+                    false,
                     self.running
                         || self.retranslating
                         || fast_cnt == 0
@@ -716,14 +773,16 @@ impl StudioApp {
                     p,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.active_menu = None;
+                    this.close_menu();
                     this.retranslate(Some(fast_indices.clone()), Some(LlmTone::Concise), cx);
                 })),
             )
             .child(
-                menu_row(
+                menu_row_icon(
                     "tm-retrans-all",
-                    format!("↻ Re-translate All ({})", self.translate_backend),
+                    Some(IconName::Sparkles),
+                    format!("Re-translate All ({})", self.translate_backend),
+                    false,
                     self.running
                         || self.retranslating
                         || !has_segs
@@ -732,15 +791,15 @@ impl StudioApp {
                     p,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.active_menu = None;
+                    this.close_menu();
                     this.retranslate(None, None, cx);
                 })),
             )
             .child(div().h(px(1.0)).my(px(4.0)).bg(p.border))
             .child(
-                menu_row("tm-add-line", "+ Add Line Below", self.running, false, p).on_click(
+                menu_row_icon("tm-add-line", Some(IconName::Plus), "Add Line Below", false, self.running, false, p).on_click(
                     cx.listener(|this, _, window, cx| {
-                        this.active_menu = None;
+                        this.close_menu();
                         let target = this
                             .active_index
                             .unwrap_or_else(|| this.segments.len().saturating_sub(1));
@@ -749,24 +808,28 @@ impl StudioApp {
                 ),
             )
             .child(
-                menu_row(
+                menu_row_icon(
                     "tm-split-line",
-                    "✂ Split Selected Line",
+                    Some(IconName::Scissors),
+                    "Split Selected Line",
+                    false,
                     self.running || self.active_index.is_none(),
                     false,
                     p,
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.active_menu = None;
+                    this.close_menu();
                     if let Some(idx) = this.active_index {
                         this.split_segment(idx, window, cx);
                     }
                 })),
             )
             .child(
-                menu_row(
+                menu_row_icon(
                     "tm-merge-next",
-                    "⇄ Merge with Next Line",
+                    Some(IconName::ArrowRightLeft),
+                    "Merge with Next Line",
+                    false,
                     self.running
                         || self
                             .active_index
@@ -776,7 +839,7 @@ impl StudioApp {
                     p,
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.active_menu = None;
+                    this.close_menu();
                     if let Some(idx) = this.active_index {
                         this.merge_segment_with_next(idx, window, cx);
                     }
@@ -785,55 +848,61 @@ impl StudioApp {
             .child(div().h(px(1.0)).my(px(4.0)).bg(p.border))
             .child(menu_header("EXPORTS", p))
             .child(
-                menu_row(
+                menu_row_icon(
                     "tm-exp-srt",
+                    Some(IconName::Captions),
                     "Export .SRT Subtitles",
+                    false,
                     self.running || !has_segs || self.translated_json_path.is_empty(),
                     false,
                     p,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.active_menu = None;
+                    this.close_menu();
                     this.export_subtitles_now("srt", cx);
                 })),
             )
             .child(
-                menu_row(
+                menu_row_icon(
                     "tm-exp-vtt",
+                    Some(IconName::Captions),
                     "Export .VTT Subtitles",
+                    false,
                     self.running || !has_segs || self.translated_json_path.is_empty(),
                     false,
                     p,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.active_menu = None;
+                    this.close_menu();
                     this.export_subtitles_now("vtt", cx);
                 })),
             )
             .child(
-                menu_row("tm-exp-mp3", "Export Audio (.MP3)", self.running || !has_media, false, p)
+                menu_row_icon("tm-exp-mp3", Some(IconName::Download), "Export Audio (.MP3)", false, self.running || !has_media, false, p)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.active_menu = None;
+                        this.close_menu();
                         this.export_audio_now("mp3", cx);
                     })),
             )
             .child(
-                menu_row("tm-exp-wav", "Export Audio (.WAV 48 kHz)", self.running || !has_media, false, p)
+                menu_row_icon("tm-exp-wav", Some(IconName::Download), "Export Audio (.WAV 48 kHz)", false, self.running || !has_media, false, p)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.active_menu = None;
+                        this.close_menu();
                         this.export_audio_now("wav", cx);
                     })),
             )
             .child(
-                menu_row(
+                menu_row_icon(
                     "tm-exp-short",
+                    Some(IconName::Film),
                     "Export 9:16 Vertical Short (TikTok/Reels)",
+                    false,
                     self.running || !has_media,
                     false,
                     p,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.active_menu = None;
+                    this.close_menu();
                     this.export_vertical_short_now(cx);
                 })),
             )
@@ -995,10 +1064,17 @@ impl StudioApp {
                                     })),
                             )
                             .child(
-                                studio_btn("tune-preview", "▶ Preview Line", PillVariant::Primary, false, p)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.preview_segment(idx, cx);
-                                    })),
+                                studio_btn_icon(
+                                    "tune-preview",
+                                    IconName::Play,
+                                    "Preview Line",
+                                    PillVariant::Primary,
+                                    false,
+                                    p,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.preview_segment(idx, cx);
+                                })),
                             ),
                     ),
             )
@@ -1014,6 +1090,7 @@ impl StudioApp {
             .overflow_y_scroll()
             .p(px(12.0))
             .bg(p.bg_root)
+            .font_family(MONO_FONT_FAMILY)
             .flex()
             .flex_col()
             .gap(px(2.0))
@@ -2014,6 +2091,10 @@ impl StudioApp {
                             this.llm_config.provider = prov;
                             this.llm_config.base_url = prov.default_base_url().into();
                             this.llm_config.model = prov.default_model().into();
+                            this.llm_config.min_request_interval_sec = match prov {
+                                LlmProvider::Gemini => 4.5,
+                                LlmProvider::Openai | LlmProvider::Ollama => 0.0,
+                            };
                             this.storage.save_llm_config(&this.llm_config);
                             this.sync_llm_inputs(window, cx);
                             cx.notify();
@@ -2037,6 +2118,73 @@ impl StudioApp {
                         })),
                     );
                 }
+                let mut batch_seg = div()
+                    .w_full()
+                    .p(px(2.0))
+                    .rounded(px(7.0))
+                    .bg(p.bg_segmented)
+                    .border_1()
+                    .border_color(p.border)
+                    .grid()
+                    .grid_cols(3)
+                    .gap(px(2.0));
+                for (sz, lbl) in [(12u32, "12 · Safe"), (35, "35 · Balanced"), (50, "50 · Max Save")] {
+                    batch_seg = batch_seg.child(
+                        studio_segment_item(
+                            SharedString::from(format!("llmb-{sz}")),
+                            lbl,
+                            self.llm_config.batch_size == sz,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.llm_config.batch_size = sz;
+                            this.storage.save_llm_config(&this.llm_config);
+                            cx.notify();
+                        })),
+                    );
+                }
+
+                let mut pace_seg = div()
+                    .w_full()
+                    .p(px(2.0))
+                    .rounded(px(7.0))
+                    .bg(p.bg_segmented)
+                    .border_1()
+                    .border_color(p.border)
+                    .grid()
+                    .grid_cols(3)
+                    .gap(px(2.0));
+                for (sec, lbl) in [(0.0_f64, "Off · Paid"), (4.5, "4.5s · Free"), (8.0, "8s · Strict")] {
+                    let active = (self.llm_config.min_request_interval_sec - sec).abs() < 0.25;
+                    pace_seg = pace_seg.child(
+                        studio_segment_item(
+                            SharedString::from(format!("llmp-{lbl}")),
+                            lbl,
+                            active,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.llm_config.min_request_interval_sec = sec;
+                            this.storage.save_llm_config(&this.llm_config);
+                            cx.notify();
+                        })),
+                    );
+                }
+
+                let quota_hint = if !self.segments.is_empty() {
+                    let est_reqs = (self.segments.len() as u32)
+                        .div_ceil(self.llm_config.batch_size.max(1));
+                    format!(
+                        "Quota Saver: ~{est_reqs} API request{} for {} lines · persistent cache & smart pause splitting enabled.",
+                        if est_reqs == 1 { "" } else { "s" },
+                        self.segments.len()
+                    )
+                } else {
+                    "Quota Saver: persistent disk cache & smart pause splitting enabled — completed lines are reused on retry.".to_string()
+                };
+
                 div()
                     .flex()
                     .flex_col()
@@ -2052,6 +2200,47 @@ impl StudioApp {
                             .gap(px(4.0))
                             .child(div().text_size(px(11.5)).text_color(p.text_muted).child("Khmer Dubbing Tone"))
                             .child(tone_row),
+                    )
+                    .child(
+                        div()
+                            .pt(px(6.0))
+                            .border_t_1()
+                            .border_color(p.border)
+                            .grid()
+                            .grid_cols(2)
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_muted)
+                                            .child("Lines per Request"),
+                                    )
+                                    .child(batch_seg),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_muted)
+                                            .child("Request Pacing (RPM Guard)"),
+                                    )
+                                    .child(pace_seg),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(p.text_dim)
+                            .child(quota_hint),
                     )
                     .into_any_element()
             }
@@ -2492,7 +2681,7 @@ fn popup_card(width: f32, p: &StudioPalette) -> Div {
         .border_1()
         .border_color(p.border_bright)
         .rounded(px(9.0))
-        .p(px(6.0))
+        .p(px(5.0))
         .shadow_lg()
         .flex()
         .flex_col()
@@ -2518,6 +2707,7 @@ fn modal_shell(
     body: Div,
 ) -> Stateful<Div> {
     let on_close = std::rc::Rc::new(on_close);
+    let on_close_backdrop = on_close.clone();
     let on_close_btn = on_close.clone();
     div()
         .id(id)
@@ -2527,8 +2717,10 @@ fn modal_shell(
         .flex()
         .items_center()
         .justify_center()
+        .on_click(move |ev, window, cx| on_close_backdrop(ev, window, cx))
         .child(
             div()
+                .id(SharedString::from(format!("{id}-card")))
                 .w(px(width))
                 .max_w(px(720.0))
                 .bg(p.bg_panel)
@@ -2540,6 +2732,7 @@ fn modal_shell(
                 .flex()
                 .flex_col()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .h(px(44.0))
@@ -2557,14 +2750,17 @@ fn modal_shell(
                                 .child(title.to_string()),
                         )
                         .child(
-                            studio_icon_btn(
-                                SharedString::from(format!("{id}-x")),
-                                "✕",
-                                PillVariant::Subtle,
-                                false,
-                                p,
-                            )
-                            .on_click(move |ev, window, cx| on_close_btn(ev, window, cx)),
+                            with_tooltip(
+                                studio_icon_btn_svg(
+                                    SharedString::from(format!("{id}-x")),
+                                    IconName::X,
+                                    PillVariant::Subtle,
+                                    false,
+                                    p,
+                                )
+                                .on_click(move |ev, window, cx| on_close_btn(ev, window, cx)),
+                                "Close (Esc)",
+                            ),
                         ),
                 )
                 .child(div().p(px(16.0)).child(body)),

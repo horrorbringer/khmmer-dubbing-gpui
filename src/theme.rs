@@ -4,6 +4,25 @@ use gpui_kit::component::{Theme, ThemeMode as KitThemeMode};
 use crate::models::ThemeMode;
 
 pub const KHMER_FONT_FAMILY: &str = "Kantumruy Pro";
+pub const MONO_FONT_FAMILY: &str = "monospace";
+
+/// Shared layout & sizing scale for all studio surfaces and controls.
+#[allow(dead_code)]
+pub struct StudioTokens;
+
+#[allow(dead_code)]
+impl StudioTokens {
+    pub const HEADER_H: f32 = 52.0;
+    pub const BAR_H: f32 = 38.0;
+    pub const CONTROL_H_SM: f32 = 22.0;
+    pub const CONTROL_H_MD: f32 = 26.0;
+    pub const RADIUS_SM: f32 = 5.0;
+    pub const RADIUS_MD: f32 = 7.0;
+    pub const RADIUS_LG: f32 = 10.0;
+    pub const ICON_XS: f32 = 11.5;
+    pub const ICON_SM: f32 = 13.0;
+    pub const ICON_MD: f32 = 15.0;
+}
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
@@ -42,6 +61,10 @@ pub struct StudioPalette {
     pub purple: Hsla,
     pub purple_bg: Hsla,
     pub waveform: Hsla,
+    pub playhead: Hsla,
+    pub cut_fill: Hsla,
+    pub cut_border: Hsla,
+    pub cut_pending: Hsla,
 }
 
 impl StudioPalette {
@@ -88,6 +111,10 @@ impl StudioPalette {
             purple: rgb(0xc084fc).into(),
             purple_bg: rgba(0xa855f720).into(),
             waveform: rgb(0x3b82f6).into(),
+            playhead: rgb(0xef4444).into(),
+            cut_fill: rgba(0xef44443d).into(),
+            cut_border: rgb(0xef4444).into(),
+            cut_pending: rgb(0xf87171).into(),
         }
     }
 
@@ -127,6 +154,10 @@ impl StudioPalette {
             purple: rgb(0x9333ea).into(),
             purple_bg: rgba(0x9333ea16).into(),
             waveform: rgb(0x1677ff).into(),
+            playhead: rgb(0xdc2626).into(),
+            cut_fill: rgba(0xdc262633).into(),
+            cut_border: rgb(0xdc2626).into(),
+            cut_pending: rgb(0xef4444).into(),
         }
     }
 }

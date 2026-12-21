@@ -141,7 +141,7 @@ def _extract_gemini_key_from_llm_env() -> str:
     provider = str(parsed.get("provider") or "gemini").strip().lower()
     if provider != "gemini":
         return ""
-    return str(parsed.get("api_key") or "").strip()
+    return str(parsed.get("api_key") or parsed.get("apiKey") or "").strip()
 
 
 def _resolve_cloud_asr_config(
@@ -180,12 +180,15 @@ def _resolve_cloud_asr_config(
     )
     resolved_base_url = (
         (base_url or "").strip()
-        or str(merged.get("base_url") or "").strip()
+        or str(merged.get("base_url") or merged.get("baseUrl") or "").strip()
         or defaults["base_url"]
     ).rstrip("/")
 
     api_key = str(
-        merged.get("api_key") or os.environ.get("KHMER_DUB_ASR_API_KEY") or ""
+        merged.get("api_key")
+        or merged.get("apiKey")
+        or os.environ.get("KHMER_DUB_ASR_API_KEY")
+        or ""
     ).strip()
     if not api_key:
         if resolved_backend == "groq":
@@ -278,18 +281,45 @@ def _probe_audio_duration(audio_path: Path) -> float:
     return 0.0
 
 
+_ASR_RETRY_IN_RE = re.compile(r"retry\s+in\s+([0-9]+(?:\.[0-9]+)?)\s*(ms|s)\b", re.IGNORECASE)
+_ASR_RETRY_DELAY_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)s$", re.IGNORECASE)
+
+
 def _retry_delay_seconds(attempt: int, resp: Any | None = None) -> float:
-    """Compute bounded exponential backoff, honoring numeric Retry-After."""
+    """Compute bounded exponential backoff, honoring Retry-After and Gemini RetryInfo."""
+    is_rate_limit = getattr(resp, "status_code", None) == 429
+    max_wait = 65.0 if is_rate_limit else 15.0
     if resp is not None:
         headers = getattr(resp, "headers", None)
         if headers:
             raw_after = headers.get("retry-after") or headers.get("Retry-After")
             if raw_after is not None:
                 try:
-                    return max(0.5, min(15.0, float(str(raw_after).strip())))
+                    return max(0.5, min(max_wait, float(str(raw_after).strip())))
                 except ValueError:
                     pass
-    return min(12.0, 2.0 * (2**attempt))
+        if is_rate_limit:
+            try:
+                data = resp.json()
+            except Exception:
+                data = None
+            if isinstance(data, dict):
+                err = data.get("error")
+                if isinstance(err, dict):
+                    details = err.get("details")
+                    if isinstance(details, list):
+                        for item in details:
+                            raw_delay = item.get("retryDelay") if isinstance(item, dict) else None
+                            if isinstance(raw_delay, str):
+                                m = _ASR_RETRY_DELAY_RE.match(raw_delay.strip())
+                                if m:
+                                    return max(1.0, min(max_wait, float(m.group(1)) + 0.5))
+                    m = _ASR_RETRY_IN_RE.search(str(err.get("message") or ""))
+                    if m:
+                        val = float(m.group(1))
+                        secs = val / 1000.0 if m.group(2).lower() == "ms" else val
+                        return max(1.0, min(max_wait, secs + 0.5))
+    return min(max_wait, 2.0 * (2**attempt))
 
 
 def _extract_http_error(resp: Any) -> str:

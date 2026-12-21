@@ -1,14 +1,16 @@
+use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::models::*;
-use crate::theme::{color_with_alpha, StudioPalette};
+use crate::theme::{color_with_alpha, StudioPalette, MONO_FONT_FAMILY};
 use crate::ui::widgets::{
-    studio_bar, studio_btn, studio_icon_btn, studio_select, studio_tag, toolbar_sep, PillVariant,
+    studio_bar, studio_btn, studio_btn_icon, studio_icon_btn_svg, studio_select, studio_svg,
+    studio_tag, toolbar_sep, with_action_tooltip, with_tooltip, PillVariant,
 };
-use crate::ui::{ActiveMenu, SettingsTab, StudioApp};
+use crate::ui::{ActiveMenu, JumpNextWarning, RedoEdit, SettingsTab, StudioApp, UndoEdit};
 
 impl StudioApp {
     pub fn render_script_pane(
@@ -17,16 +19,13 @@ impl StudioApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let speakers = self.speakers();
-        let speaker_counts = self.speaker_line_counts();
-        let warning_indices = self.warning_indices();
-        let timing_issues = count_timing_issues(&self.segments);
-        let filtered_rows = self.filtered_row_indices();
-        let translated_count = self
-            .segments
-            .iter()
-            .filter(|s| !s.km_text.trim().is_empty())
-            .count();
+        let metrics = self.script_metrics();
+        let speakers = &metrics.speakers;
+        let speaker_counts = &metrics.speaker_counts;
+        let warning_indices = &metrics.warning_indices;
+        let timing_issues = metrics.timing_issues;
+        let filtered_rows = &metrics.filtered_rows;
+        let translated_count = metrics.translated_count;
 
         let src_lang_label = match self.source_lang.as_str() {
             "auto" => "Auto",
@@ -106,7 +105,7 @@ impl StudioApp {
                             .items_center()
                             .flex_wrap()
                             .gap(px(2.0))
-                            .child(
+                            .child(with_tooltip(
                                 studio_select(
                                     "eng-src-lang",
                                     src_lang_label,
@@ -114,12 +113,13 @@ impl StudioApp {
                                     self.running,
                                     p,
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_menu(ActiveMenu::SourceLang, cx);
+                                .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                                    this.toggle_menu_at(ActiveMenu::SourceLang, ev.position(), cx);
                                 })),
-                            )
+                                "Source speech language",
+                            ))
                             .child(toolbar_sep(p))
-                            .child(
+                            .child(with_tooltip(
                                 studio_select(
                                     "eng-asr-backend",
                                     asr_short_label,
@@ -127,10 +127,11 @@ impl StudioApp {
                                     self.running,
                                     p,
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_menu(ActiveMenu::AsrBackend, cx);
+                                .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                                    this.toggle_menu_at(ActiveMenu::AsrBackend, ev.position(), cx);
                                 })),
-                            )
+                                "Speech recognition (ASR) engine & model",
+                            ))
                             .when(self.asr_backend != AsrBackend::Local, |d| {
                                 d.child(
                                     studio_btn(
@@ -153,7 +154,7 @@ impl StudioApp {
                                 )
                             })
                             .child(toolbar_sep(p))
-                            .child(
+                            .child(with_tooltip(
                                 studio_select(
                                     "eng-translate",
                                     translate_short_label,
@@ -161,10 +162,15 @@ impl StudioApp {
                                     self.running,
                                     p,
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_menu(ActiveMenu::TranslateBackend, cx);
+                                .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                                    this.toggle_menu_at(
+                                        ActiveMenu::TranslateBackend,
+                                        ev.position(),
+                                        cx,
+                                    );
                                 })),
-                            )
+                                "Khmer translation backend",
+                            ))
                             .when(self.translate_backend == "llm", |d| {
                                 d.child(
                                     studio_btn(
@@ -187,7 +193,7 @@ impl StudioApp {
                                 )
                             })
                             .child(toolbar_sep(p))
-                            .child(
+                            .child(with_tooltip(
                                 studio_select(
                                     "tb-tts-backend",
                                     tts_short_label,
@@ -195,10 +201,11 @@ impl StudioApp {
                                     self.running,
                                     p,
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_menu(ActiveMenu::TtsBackend, cx);
+                                .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                                    this.toggle_menu_at(ActiveMenu::TtsBackend, ev.position(), cx);
                                 })),
-                            ),
+                                "Khmer Text-to-Speech (TTS) engine",
+                            )),
                     )
                     .child(
                         div()
@@ -261,7 +268,7 @@ impl StudioApp {
                                     })),
                                 )
                             })
-                            .child(
+                            .child(with_tooltip(
                                 studio_select(
                                     "tb-tools-menu",
                                     "Tools",
@@ -269,10 +276,11 @@ impl StudioApp {
                                     self.running,
                                     p,
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_menu(ActiveMenu::Tools, cx);
+                                .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                                    this.toggle_menu_at(ActiveMenu::Tools, ev.position(), cx);
                                 })),
-                            ),
+                                "Glossary, batch timing fixes, line tools & exports",
+                            )),
                     ),
             )
             // 2. SCRIPT FILTER & EDIT BAR (only when lines are loaded)
@@ -377,10 +385,10 @@ impl StudioApp {
                                             )
                                             .child(warn_label),
                                     )
-                                    .child(
-                                        studio_icon_btn(
+                                    .child(with_action_tooltip(
+                                        studio_icon_btn_svg(
                                             "tb-jump-warn",
-                                            "↓",
+                                            IconName::ArrowDown,
                                             PillVariant::Subtle,
                                             false,
                                             p,
@@ -388,7 +396,10 @@ impl StudioApp {
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.jump_next_warning(window, cx);
                                         })),
-                                    )
+                                        "Jump to next warning line",
+                                        JumpNextWarning,
+                                        Some("Studio"),
+                                    ))
                                 })
                                 .when(timing_issues > 0, |row| {
                                     row.child(
@@ -441,10 +452,10 @@ impl StudioApp {
                                     )
                                 })
                                 .when(has_history, |row| {
-                                    row.child(
-                                        studio_icon_btn(
+                                    row.child(with_action_tooltip(
+                                        studio_icon_btn_svg(
                                             "tb-undo",
-                                            "↶",
+                                            IconName::Undo2,
                                             PillVariant::Subtle,
                                             self.running
                                                 || self.retranslating
@@ -454,11 +465,14 @@ impl StudioApp {
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.undo(window, cx);
                                         })),
-                                    )
-                                    .child(
-                                        studio_icon_btn(
+                                        "Undo edit",
+                                        UndoEdit,
+                                        Some("Studio"),
+                                    ))
+                                    .child(with_action_tooltip(
+                                        studio_icon_btn_svg(
                                             "tb-redo",
-                                            "↷",
+                                            IconName::Redo2,
                                             PillVariant::Subtle,
                                             self.running
                                                 || self.retranslating
@@ -468,7 +482,10 @@ impl StudioApp {
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.redo(window, cx);
                                         })),
-                                    )
+                                        "Redo edit",
+                                        RedoEdit,
+                                        Some("Studio"),
+                                    ))
                                 }),
                         ),
                 )
@@ -549,7 +566,7 @@ impl StudioApp {
             })
             // 4. COLLAPSIBLE SPEAKER & VOICE CAST BAR
             .when(self.show_speaker_bar && self.tts_backend == "edge", |d| {
-                d.child(self.render_speaker_bar(&speakers, &speaker_counts, p, cx))
+                d.child(self.render_speaker_bar(speakers, speaker_counts, p, cx))
             })
             // 5. EMBEDDED SUBTITLE TRACK BANNER
             .when(has_text_embedded_subs && !has_segments && !self.running, |d| {
@@ -593,15 +610,19 @@ impl StudioApp {
                                 )),
                         )
                         .child(
-                            studio_btn(
+                            studio_select(
                                 "emb-sub-track",
-                                format!("{selected_label} ▾"),
-                                PillVariant::Default,
+                                selected_label,
+                                self.active_menu == Some(ActiveMenu::EmbeddedSubTrack),
                                 self.importing_subs,
                                 p,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_menu(ActiveMenu::EmbeddedSubTrack, cx);
+                            .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                                this.toggle_menu_at(
+                                    ActiveMenu::EmbeddedSubTrack,
+                                    ev.position(),
+                                    cx,
+                                );
                             })),
                         )
                         .child(
@@ -692,7 +713,7 @@ impl StudioApp {
                 )
             })
             // 8. VIRTUALIZED SCRIPT LIST OR EMPTY STATE
-            .child(self.render_script_list(&filtered_rows, &speakers, p, window, cx))
+            .child(self.render_script_list(filtered_rows, speakers, p, window, cx))
             // 9. FOOTER LEGEND
             .when(has_segments, |d| {
                 let ready_count = translated_count.saturating_sub(warning_indices.len());
@@ -814,15 +835,17 @@ impl StudioApp {
                             .w(px(110.0))
                             .child(Input::new(&self.rename_speaker_input).xsmall()),
                     )
-                    .child(
-                        studio_icon_btn(
+                    .child(with_tooltip(
+                        studio_icon_btn_svg(
                             SharedString::from(format!("spk-ren-ok-{spk}")),
-                            "✓",
+                            IconName::Check,
                             PillVariant::Primary,
                             false,
                             p,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .h(px(22.0))
+                        .min_w(px(22.0))
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             let new_name = this.rename_speaker_input.read(cx).value().to_string();
                             let existing = this.speakers();
                             match rename_speaker_in_segments(&this.segments, &old, &new_name, &existing) {
@@ -841,26 +864,33 @@ impl StudioApp {
                                         this.speaker_filter = Some(dst.clone());
                                     }
                                     this.renaming_speaker = None;
-                                    this.status_label = format!("Renamed {old} → {dst}");
+                                    this.mark_script_dirty();
+                                    let msg = format!("Renamed {old} → {dst}");
+                                    this.status_label = msg.clone();
+                                    StudioApp::push_toast_success(window, msg, cx);
                                 }
                                 Err(e) => this.error_msg = e,
                             }
                             cx.notify();
                         })),
-                    )
-                    .child(
-                        studio_icon_btn(
+                        "Save speaker name",
+                    ))
+                    .child(with_tooltip(
+                        studio_icon_btn_svg(
                             SharedString::from(format!("spk-ren-cancel-{spk}")),
-                            "✕",
+                            IconName::X,
                             PillVariant::Subtle,
                             false,
                             p,
                         )
+                        .h(px(22.0))
+                        .min_w(px(22.0))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.renaming_speaker = None;
                             cx.notify();
                         })),
-                    );
+                        "Cancel rename",
+                    ));
             } else {
                 chip = chip
                     .child(
@@ -884,59 +914,78 @@ impl StudioApp {
                     .child(
                         studio_btn(
                             SharedString::from(format!("spk-voice-{spk}")),
-                            format!("{v_label} ▾"),
+                            v_label,
                             PillVariant::Default,
                             self.running,
                             p,
                         )
                         .h(px(22.0))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_menu(ActiveMenu::SpeakerVoice(spk_for_voice.clone()), cx);
+                        .child(studio_svg(IconName::ChevronDown, 11.0).text_color(p.text_dim))
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                            this.toggle_menu_at(
+                                ActiveMenu::SpeakerVoice(spk_for_voice.clone()),
+                                ev.position(),
+                                cx,
+                            );
                         })),
                     )
-                    .child(
-                        studio_icon_btn(
+                    .child(with_tooltip(
+                        studio_icon_btn_svg(
                             SharedString::from(format!("spk-prev-{spk}")),
-                            if is_previewing { "…" } else { "▶" },
+                            if is_previewing {
+                                IconName::LoaderCircle
+                            } else {
+                                IconName::Play
+                            },
                             PillVariant::PrimaryGhost,
                             self.running || is_previewing,
                             p,
                         )
                         .h(px(22.0))
+                        .min_w(px(22.0))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.preview_speaker_voice(spk_for_prev.clone(), cx);
                         })),
-                    )
-                    .child(
-                        studio_icon_btn(
+                        "Preview Khmer voice sample",
+                    ))
+                    .child(with_tooltip(
+                        studio_icon_btn_svg(
                             SharedString::from(format!("spk-ren-{spk}")),
-                            "✎",
+                            IconName::Pencil,
                             PillVariant::Subtle,
                             self.running,
                             p,
                         )
                         .h(px(22.0))
+                        .min_w(px(22.0))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.renaming_speaker = Some(spk_for_ren.clone());
                             this.rename_speaker_input
                                 .update(cx, |i, cx| i.set_value(spk_for_ren.clone(), window, cx));
                             cx.notify();
                         })),
-                    )
+                        "Rename speaker",
+                    ))
                     .when(speakers.len() > 1, |d| {
-                        d.child(
-                            studio_icon_btn(
+                        d.child(with_tooltip(
+                            studio_icon_btn_svg(
                                 SharedString::from(format!("spk-mrg-{spk}")),
-                                "⇄",
+                                IconName::GitMerge,
                                 PillVariant::Subtle,
                                 self.running,
                                 p,
                             )
                             .h(px(22.0))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_menu(ActiveMenu::MergeSpeaker(spk_for_merge.clone()), cx);
+                            .min_w(px(22.0))
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                this.toggle_menu_at(
+                                    ActiveMenu::MergeSpeaker(spk_for_merge.clone()),
+                                    ev.position(),
+                                    cx,
+                                );
                             })),
-                        )
+                            "Merge speaker into another",
+                        ))
                     });
             }
 
@@ -965,23 +1014,31 @@ impl StudioApp {
                         studio_btn(
                             "spk-cast-menu",
                             if self.voice_profiles.is_empty() {
-                                "Cast ▾".to_string()
+                                "Cast".to_string()
                             } else {
-                                format!("Cast ({}) ▾", self.voice_profiles.len())
+                                format!("Cast ({})", self.voice_profiles.len())
                             },
                             PillVariant::Default,
                             self.running,
                             p,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_menu(ActiveMenu::VoiceCast, cx);
+                        .child(studio_svg(IconName::ChevronDown, 11.5).text_color(p.text_dim))
+                        .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                            this.toggle_menu_at(ActiveMenu::VoiceCast, ev.position(), cx);
                         })),
                     )
                     .child(
-                        studio_btn("spk-add-btn", "+ Speaker", PillVariant::Default, self.running, p)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.add_speaker(cx);
-                            })),
+                        studio_btn_icon(
+                            "spk-add-btn",
+                            IconName::Plus,
+                            "Speaker",
+                            PillVariant::Default,
+                            self.running,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.add_speaker(cx);
+                        })),
                     ),
             )
     }
@@ -1252,7 +1309,8 @@ impl StudioApp {
                     .child(div().size(px(6.5)).rounded(px(999.0)).bg(dot_color))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(11.0))
                             .text_color(p.text_muted)
                             .child(format!("{}", idx + 1)),
                     ),
@@ -1283,7 +1341,8 @@ impl StudioApp {
                             .into_any_element()
                     } else {
                         div()
-                            .text_size(px(11.5))
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(11.0))
                             .text_color(p.text_main)
                             .child(format!("{:.1}s – {:.1}s", seg.start, seg.end))
                             .into_any_element()
@@ -1295,24 +1354,27 @@ impl StudioApp {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(10.0))
                                     .text_color(p.text_dim)
                                     .child(format!("{slot_dur:.1}s")),
                             )
-                            .child(
-                                studio_icon_btn(
+                            .child(with_tooltip(
+                                studio_icon_btn_svg(
                                     SharedString::from(format!("row-seek-{idx}")),
-                                    "◎",
+                                    IconName::Crosshair,
                                     PillVariant::Subtle,
                                     false,
                                     p,
                                 )
                                 .h(px(18.0))
                                 .min_w(px(18.0))
+                                .px(px(3.0))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.seek_video(start_val, cx);
                                 })),
-                            ),
+                                "Seek video to line start",
+                            )),
                     ),
             )
             // Col 3: Speaker selector + Voice label
@@ -1327,16 +1389,17 @@ impl StudioApp {
                     .child(
                         studio_btn(
                             SharedString::from(format!("row-spk-{idx}")),
-                            format!("{speaker_key} ▾"),
+                            speaker_key.to_string(),
                             PillVariant::Default,
                             self.running,
                             p,
                         )
                         .h(px(23.0))
-                        .justify_start()
+                        .justify_between()
                         .border_color(color_with_alpha(pal.border, 0.5))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_menu(ActiveMenu::RowSpeaker(idx), cx);
+                        .child(studio_svg(IconName::ChevronDown, 11.0).text_color(p.text_dim))
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                            this.toggle_menu_at(ActiveMenu::RowSpeaker(idx), ev.position(), cx);
                         })),
                     )
                     .child(
@@ -1427,10 +1490,14 @@ impl StudioApp {
                     .items_center()
                     .justify_end()
                     .gap(px(4.0))
-                    .child(
-                        studio_icon_btn(
+                    .child(with_tooltip(
+                        studio_icon_btn_svg(
                             SharedString::from(format!("row-prev-{idx}")),
-                            if is_preview_loading { "…" } else { "▶" },
+                            if is_preview_loading {
+                                IconName::LoaderCircle
+                            } else {
+                                IconName::Play
+                            },
                             PillVariant::PrimaryGhost,
                             self.running
                                 || self.retranslating
@@ -1441,11 +1508,12 @@ impl StudioApp {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.preview_segment(idx, cx);
                         })),
-                    )
-                    .child(
-                        studio_icon_btn(
+                        "Preview Khmer TTS (Ctrl+Enter)",
+                    ))
+                    .child(with_tooltip(
+                        studio_icon_btn_svg(
                             SharedString::from(format!("row-tune-{idx}")),
-                            "⚙",
+                            IconName::SlidersHorizontal,
                             if has_tuning || self.tuning_row_idx == Some(idx) {
                                 PillVariant::PrimaryGhost
                             } else {
@@ -1462,28 +1530,36 @@ impl StudioApp {
                             };
                             cx.notify();
                         })),
-                    )
-                    .child(
-                        studio_icon_btn(
+                        "Tune line speech speed & pitch",
+                    ))
+                    .child(with_tooltip(
+                        studio_icon_btn_svg(
                             SharedString::from(format!("row-more-{idx}")),
-                            if is_retrans_loading { "…" } else { "⋮" },
+                            if is_retrans_loading {
+                                IconName::LoaderCircle
+                            } else {
+                                IconName::EllipsisVertical
+                            },
                             PillVariant::Default,
                             self.running || self.retranslating,
                             p,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_menu(ActiveMenu::RowActions(idx), cx);
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                            this.toggle_menu_at(ActiveMenu::RowActions(idx), ev.position(), cx);
                         })),
-                    ),
+                        "More line actions",
+                    )),
             )
             .into_any_element()
     }
 
+    #[allow(dead_code)]
     pub fn toggle_menu(&mut self, menu: ActiveMenu, cx: &mut Context<Self>) {
         if self.active_menu.as_ref() == Some(&menu) {
-            self.active_menu = None;
+            self.close_menu();
         } else {
             self.active_menu = Some(menu);
+            self.active_menu_anchor = None;
         }
         cx.notify();
     }

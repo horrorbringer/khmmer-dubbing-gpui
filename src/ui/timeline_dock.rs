@@ -1,14 +1,15 @@
 use std::sync::atomic::Ordering;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_resizable, resizable_panel};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::models::*;
-use crate::theme::{color_with_alpha, StudioPalette};
+use crate::theme::{color_with_alpha, StudioPalette, MONO_FONT_FAMILY};
 use crate::ui::widgets::{
-    studio_btn, studio_icon_btn, studio_segment_item, studio_select, studio_tag, studio_toggle,
-    toolbar_sep, PillVariant,
+    studio_btn, studio_btn_icon, studio_icon_btn_svg, studio_segment_item, studio_select,
+    studio_tag, studio_toggle, toolbar_sep, with_tooltip, PillVariant,
 };
 use crate::ui::{ActiveMenu, StudioApp, TimelineDragKind, ToolsTab};
 
@@ -35,10 +36,17 @@ impl StudioApp {
 
         match drag {
             TimelineDragKind::Scrub => {
-                let b = self.timeline_bounds;
+                let b = this_bounds_or_zero(self.timeline_bounds);
                 let rel_x = f32::from(ev.position.x - b.origin.x).max(0.0) as f64;
                 let t = (rel_x / px_per_sec).clamp(0.0, total_dur);
                 self.seek_video((t * 100.0).round() / 100.0, cx);
+            }
+            TimelineDragKind::MonitorScrub => {
+                let b = self.scrubber_bounds;
+                let w = f32::from(b.size.width).max(1.0);
+                let rel = ((f32::from(ev.position.x - b.origin.x)) / w).clamp(0.0, 1.0) as f64;
+                let dur = self.video_duration.max(self.waveform_duration).max(0.1);
+                self.seek_video(rel * dur, cx);
             }
             TimelineDragKind::Move {
                 idx,
@@ -231,11 +239,18 @@ impl StudioApp {
                         ),
                 )
                 .child(
-                    studio_btn("dock-expand", "▲ Expand Timeline", PillVariant::Default, false, p)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.dock_collapsed = false;
-                            cx.notify();
-                        })),
+                    studio_btn_icon(
+                        "dock-expand",
+                        IconName::PanelBottomOpen,
+                        "Expand Timeline",
+                        PillVariant::Default,
+                        false,
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dock_collapsed = false;
+                        cx.notify();
+                    })),
                 )
                 .into_any_element();
         }
@@ -297,22 +312,34 @@ impl StudioApp {
                             .flex()
                             .items_center()
                             .gap(px(2.0))
-                            .child(
+                            .child(with_tooltip(
                                 studio_btn("tools-save-def", "Save", PillVariant::Subtle, self.running, p)
                                     .h(px(22.0))
                                     .px(px(7.0))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.save_studio_defaults(cx);
+                                        StudioApp::push_toast_success(
+                                            window,
+                                            "Saved current mix & subtitle settings as defaults",
+                                            cx,
+                                        );
                                     })),
-                            )
-                            .child(
+                                "Save current mix & subtitle settings as defaults",
+                            ))
+                            .child(with_tooltip(
                                 studio_btn("tools-reset-def", "Reset", PillVariant::Subtle, self.running, p)
                                     .h(px(22.0))
                                     .px(px(7.0))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.reset_studio_defaults(cx);
+                                        StudioApp::push_toast_info(
+                                            window,
+                                            "Reset studio settings to factory defaults",
+                                            cx,
+                                        );
                                     })),
-                            ),
+                                "Reset mix & subtitle settings to defaults",
+                            )),
                     ),
             )
             // Segmented Inspector Tabs (Audio | Subtitles | Video)
@@ -1032,8 +1059,12 @@ impl StudioApp {
                                                     self.running,
                                                     p,
                                                 )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.toggle_menu(ActiveMenu::SubFontSize, cx);
+                                                .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                                                    this.toggle_menu_at(
+                                                        ActiveMenu::SubFontSize,
+                                                        ev.position(),
+                                                        cx,
+                                                    );
                                                 })),
                                             ),
                                     )
@@ -1056,8 +1087,12 @@ impl StudioApp {
                                                     self.running,
                                                     p,
                                                 )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.toggle_menu(ActiveMenu::SubMargin, cx);
+                                                .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                                                    this.toggle_menu_at(
+                                                        ActiveMenu::SubMargin,
+                                                        ev.position(),
+                                                        cx,
+                                                    );
                                                 })),
                                             ),
                                     ),
@@ -1413,9 +1448,16 @@ impl StudioApp {
         let px_per_sec = self.px_per_sec.clamp(20.0, 160.0);
         let track_width = ((total_dur as f32) * px_per_sec).ceil().max(640.0);
         let playhead_x = (self.current_time as f32) * px_per_sec;
-        let speakers = self.speakers();
+        let speakers = self.script_metrics().speakers;
         let has_segments = !self.segments.is_empty();
         let has_video = !self.video_path.trim().is_empty();
+
+        // Viewport culling window (with overscan so scrolling feels seamless)
+        let scroll_x = (-f32::from(self.timeline_scroll_handle.offset().x)).max(0.0);
+        let viewport_w = f32::from(self.timeline_viewport_bounds.size.width).max(1100.0);
+        let overscan = 240.0_f32;
+        let vis_left = (scroll_x - overscan).max(0.0);
+        let vis_right = (scroll_x + viewport_w + overscan).min(track_width);
 
         let tick_step: usize = if px_per_sec >= 85.0 {
             1
@@ -1455,10 +1497,14 @@ impl StudioApp {
             for (idx, seg) in self.segments.iter().enumerate() {
                 let left = (seg.start.max(0.0) as f32) * px_per_sec;
                 let width = (((seg.end - seg.start).max(0.0) as f32) * px_per_sec).max(24.0);
+                // Cull clips outside visible horizontal scroll window (always keep active clip mounted)
+                let is_active = self.active_index == Some(idx);
+                if !is_active && (left + width < vis_left || left > vis_right) {
+                    continue;
+                }
                 let pal = get_speaker_palette(&seg.speaker, &speakers);
                 let preview = self.preview_meta.get(&idx);
                 let warn = get_segment_warning(seg, preview, self.segments.get(idx + 1));
-                let is_active = self.active_index == Some(idx);
 
                 let clip_bg = if p.is_dark {
                     color_with_alpha(pal.bg_dark, pal.bg_dark_alpha)
@@ -1562,7 +1608,8 @@ impl StudioApp {
                                 .when(width >= 58.0, |d| {
                                     d.child(
                                         div()
-                                            .text_size(px(10.0))
+                                            .font_family(MONO_FONT_FAMILY)
+                                            .text_size(px(9.5))
                                             .opacity(0.75)
                                             .child(format!("#{}", idx + 1)),
                                     )
@@ -1586,6 +1633,7 @@ impl StudioApp {
                                                 .px(px(3.0))
                                                 .rounded(px(3.0))
                                                 .bg(color_with_alpha(0x000000, 0.35))
+                                                .font_family(MONO_FONT_FAMILY)
                                                 .text_size(px(9.5))
                                                 .child(format!("{:.1}x", pr.tempo)),
                                         )
@@ -1621,7 +1669,7 @@ impl StudioApp {
             }
         }
 
-        // Ruler ticks row
+        // Ruler ticks row (viewport-culled)
         let mut ruler = div()
             .relative()
             .w(px(track_width))
@@ -1629,14 +1677,19 @@ impl StudioApp {
             .border_b_1()
             .border_color(p.border)
             .bg(p.bg_elevated);
-        let mut t = 0usize;
+        let first_tick = (((vis_left / px_per_sec).floor() as usize) / tick_step) * tick_step;
+        let mut t = first_tick;
         while (t as f64) <= total_dur {
             let x = (t as f32) * px_per_sec;
+            if x > vis_right {
+                break;
+            }
             ruler = ruler.child(
                 div()
                     .absolute()
                     .left(px(x + 3.0))
                     .top(px(4.0))
+                    .font_family(MONO_FONT_FAMILY)
                     .text_size(px(10.0))
                     .text_color(ruler_text)
                     .child(format_ruler_time(t as f64)),
@@ -1644,16 +1697,20 @@ impl StudioApp {
             t += tick_step;
         }
 
-        // GPU-painted Waveform canvas
+        // GPU-painted Waveform canvas (viewport-culled)
         let wf_canvas = canvas(
             |_bounds, _window, _cx| {},
             move |bounds, _, window, _cx| {
                 let w = f32::from(bounds.size.width).max(1.0);
                 let h = f32::from(bounds.size.height).max(1.0);
-                // Grid lines
-                let mut gt = 0usize;
+                // Grid lines (culled to visible horizontal range)
+                let mut gt = first_tick;
                 while (gt as f64) <= total_dur {
-                    let gx = bounds.origin.x + px((gt as f32) * px_per_sec);
+                    let rx = (gt as f32) * px_per_sec;
+                    if rx > vis_right {
+                        break;
+                    }
+                    let gx = bounds.origin.x + px(rx);
                     window.paint_quad(fill(
                         Bounds::new(point(gx, bounds.origin.y), size(px(1.0), bounds.size.height)),
                         color_with_alpha(0x71717a, 0.16),
@@ -1666,9 +1723,11 @@ impl StudioApp {
                 let bar_step = 3.0_f32;
                 let bar_width = 2.0_f32;
                 let bar_count = ((w / bar_step).floor() as usize).max(1);
+                let start_i = ((vis_left / bar_step).floor() as usize).min(bar_count);
+                let end_i = ((vis_right / bar_step).ceil() as usize).min(bar_count);
                 let mid_y = f32::from(bounds.origin.y) + h / 2.0;
                 let max_h = (h * 0.84).max(4.0);
-                for i in 0..bar_count {
+                for i in start_i..end_i {
                     let from = (i * peaks.len()) / bar_count;
                     let to = (((i + 1) * peaks.len()) / bar_count).max(from + 1).min(peaks.len());
                     let mut peak = 0.0_f64;
@@ -1751,9 +1810,9 @@ impl StudioApp {
                     .top_0()
                     .bottom_0()
                     .w(px(w))
-                    .bg(color_with_alpha(0xef4444, 0.24))
+                    .bg(p.cut_fill)
                     .border_x_1()
-                    .border_color(rgb(0xef4444)),
+                    .border_color(p.cut_border),
             );
         }
 
@@ -1766,7 +1825,7 @@ impl StudioApp {
                     .top_0()
                     .bottom_0()
                     .w(px(2.0))
-                    .bg(rgb(0xf87171)),
+                    .bg(p.cut_pending),
             );
         }
 
@@ -1791,7 +1850,7 @@ impl StudioApp {
                 .top_0()
                 .bottom_0()
                 .w(px(2.0))
-                .bg(rgb(0xef4444))
+                .bg(p.playhead)
                 .child(
                     div()
                         .absolute()
@@ -1799,7 +1858,7 @@ impl StudioApp {
                         .left(px(-4.0))
                         .size(px(10.0))
                         .rounded_b(px(3.0))
-                        .bg(rgb(0xef4444)),
+                        .bg(p.playhead),
                 ),
         );
 
@@ -1829,52 +1888,89 @@ impl StudioApp {
                             .flex()
                             .items_center()
                             .gap(px(3.0))
-                            .child(
-                                studio_icon_btn("tl-collapse", "▼", PillVariant::Subtle, false, p)
-                                    .h(px(22.0))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.dock_collapsed = true;
-                                        cx.notify();
-                                    })),
-                            )
+                            .child(with_tooltip(
+                                studio_icon_btn_svg(
+                                    "tl-collapse",
+                                    IconName::PanelBottomClose,
+                                    PillVariant::Subtle,
+                                    false,
+                                    p,
+                                )
+                                .h(px(22.0))
+                                .min_w(px(22.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dock_collapsed = true;
+                                    cx.notify();
+                                })),
+                                "Collapse timeline dock",
+                            ))
                             .child(
                                 div()
                                     .px(px(4.0))
-                                    .text_size(px(11.5))
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(11.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.text_main)
                                     .child(format_timecode(self.current_time)),
                             )
                             .child(toolbar_sep(p))
-                            .child(
-                                studio_icon_btn("tl-zoom-out", "−", PillVariant::Subtle, false, p)
-                                    .h(px(22.0))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.px_per_sec = (this.px_per_sec * 0.8).clamp(20.0, 160.0);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                studio_icon_btn("tl-zoom-in", "+", PillVariant::Subtle, false, p)
-                                    .h(px(22.0))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.px_per_sec = (this.px_per_sec * 1.25).clamp(20.0, 160.0);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                studio_btn("tl-zoom-fit", "Fit", PillVariant::Subtle, false, p)
-                                    .h(px(22.0))
-                                    .px(px(7.0))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let dur = this.total_timeline_duration().max(1.0) as f32;
-                                        this.px_per_sec = (720.0 / dur).clamp(20.0, 160.0);
-                                        cx.notify();
-                                    })),
-                            )
+                            .child(with_tooltip(
+                                studio_icon_btn_svg(
+                                    "tl-zoom-out",
+                                    IconName::ZoomOut,
+                                    PillVariant::Subtle,
+                                    false,
+                                    p,
+                                )
+                                .h(px(22.0))
+                                .min_w(px(22.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.px_per_sec = (this.px_per_sec * 0.8).clamp(20.0, 160.0);
+                                    cx.notify();
+                                })),
+                                "Zoom out timeline (Ctrl+Scroll)",
+                            ))
+                            .child(with_tooltip(
+                                studio_icon_btn_svg(
+                                    "tl-zoom-in",
+                                    IconName::ZoomIn,
+                                    PillVariant::Subtle,
+                                    false,
+                                    p,
+                                )
+                                .h(px(22.0))
+                                .min_w(px(22.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.px_per_sec = (this.px_per_sec * 1.25).clamp(20.0, 160.0);
+                                    cx.notify();
+                                })),
+                                "Zoom in timeline (Ctrl+Scroll)",
+                            ))
+                            .child(with_tooltip(
+                                studio_btn_icon(
+                                    "tl-zoom-fit",
+                                    IconName::Maximize2,
+                                    "Fit",
+                                    PillVariant::Subtle,
+                                    false,
+                                    p,
+                                )
+                                .h(px(22.0))
+                                .px(px(7.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let dur = this.total_timeline_duration().max(1.0) as f32;
+                                    let avail =
+                                        f32::from(this.timeline_viewport_bounds.size.width)
+                                            .max(480.0)
+                                            - 24.0;
+                                    this.px_per_sec = (avail / dur).clamp(20.0, 160.0);
+                                    cx.notify();
+                                })),
+                                "Fit entire timeline duration to viewport",
+                            ))
                             .when(self.active_index.is_some(), |d| {
                                 d.child(toolbar_sep(p))
-                                    .child(
+                                    .child(with_tooltip(
                                         studio_btn(
                                             "tl-nudge-l",
                                             "-0.1s",
@@ -1882,13 +1978,15 @@ impl StudioApp {
                                             self.running,
                                             p,
                                         )
+                                        .font_family(MONO_FONT_FAMILY)
                                         .h(px(22.0))
                                         .px(px(7.0))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.nudge_active_segment(-0.1, cx);
                                         })),
-                                    )
-                                    .child(
+                                        "Nudge active clip earlier by 0.1s",
+                                    ))
+                                    .child(with_tooltip(
                                         studio_btn(
                                             "tl-nudge-r",
                                             "+0.1s",
@@ -1896,15 +1994,18 @@ impl StudioApp {
                                             self.running,
                                             p,
                                         )
+                                        .font_family(MONO_FONT_FAMILY)
                                         .h(px(22.0))
                                         .px(px(7.0))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.nudge_active_segment(0.1, cx);
                                         })),
-                                    )
-                                    .child(
-                                        studio_btn(
+                                        "Nudge active clip later by 0.1s",
+                                    ))
+                                    .child(with_tooltip(
+                                        studio_btn_icon(
                                             "tl-split",
+                                            IconName::Scissors,
                                             "Split",
                                             PillVariant::Subtle,
                                             self.running,
@@ -1917,7 +2018,8 @@ impl StudioApp {
                                                 this.split_segment(idx, window, cx);
                                             }
                                         })),
-                                    )
+                                        "Split active clip at playhead or midpoint",
+                                    ))
                             }),
                     )
                     .when(has_segments, |d| {
@@ -1932,8 +2034,9 @@ impl StudioApp {
                                 .items_center()
                                 .gap(px(5.0))
                                 .child(if self.preview_all_running {
-                                    studio_btn(
+                                    studio_btn_icon(
                                         "tl-stop-prev-all",
+                                        IconName::Square,
                                         "Stop Check",
                                         PillVariant::DangerGhost,
                                         false,
@@ -1958,8 +2061,15 @@ impl StudioApp {
                                     }))
                                 })
                                 .child(
-                                    studio_btn(
+                                    studio_btn_icon(
                                         "tl-prev-mix",
+                                        if self.mix_preview_loading {
+                                            IconName::LoaderCircle
+                                        } else if self.mix_preview_playing {
+                                            IconName::Square
+                                        } else {
+                                            IconName::Play
+                                        },
                                         if self.mix_preview_loading {
                                             "Mixing…"
                                         } else if self.mix_preview_playing {
@@ -1983,8 +2093,9 @@ impl StudioApp {
                                     })),
                                 )
                                 .child(
-                                    studio_btn(
+                                    studio_btn_icon(
                                         "tl-render-dub",
+                                        IconName::Download,
                                         "Render Dub",
                                         PillVariant::Primary,
                                         self.running || !has_video,
@@ -1998,16 +2109,58 @@ impl StudioApp {
                         )
                     }),
             )
-            // Horizontally scrollable track container
+            // Horizontally scrollable track container (viewport measured + Ctrl/Alt+Wheel zoom)
             .child(
                 div()
-                    .id("timeline-track-scroller")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_x_scroll()
-                    .child(track_stack),
+                    .w_full()
+                    .child(
+                        canvas(
+                            {
+                                let entity = cx.entity().downgrade();
+                                move |bounds, _window, cx| {
+                                    if let Some(app) = entity.upgrade() {
+                                        app.update(cx, |this, _| {
+                                            this.timeline_viewport_bounds = bounds;
+                                        });
+                                    }
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(
+                        div()
+                            .id("timeline-track-scroller")
+                            .size_full()
+                            .overflow_x_scroll()
+                            .track_scroll(&self.timeline_scroll_handle)
+                            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                                if ev.modifiers.control || ev.modifiers.alt || ev.modifiers.platform {
+                                    let dy = match ev.delta {
+                                        ScrollDelta::Pixels(pt) => f32::from(pt.y),
+                                        ScrollDelta::Lines(pt) => pt.y * 24.0,
+                                    };
+                                    if dy.abs() > 0.1 {
+                                        let factor = if dy > 0.0 { 1.15 } else { 0.87 };
+                                        this.px_per_sec =
+                                            (this.px_per_sec * factor).clamp(20.0, 160.0);
+                                        cx.notify();
+                                    }
+                                }
+                            }))
+                            .child(track_stack),
+                    ),
             )
     }
+}
+
+fn this_bounds_or_zero(b: Bounds<Pixels>) -> Bounds<Pixels> {
+    b
 }
 
 fn inspector_section_label(title: &'static str, p: &StudioPalette) -> Div {

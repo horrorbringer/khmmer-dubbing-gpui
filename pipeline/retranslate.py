@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from pipeline.translate import retranslate_segments
+from pipeline.translate import default_llm_cache_dir, retranslate_segments
 
 
 def parse_indices(raw: str | None) -> list[int] | None:
@@ -56,6 +56,11 @@ def retranslate_file(
         glossary=glossary,
         indices=indices,
         llm_config=llm_config,
+        cache_dir=(
+            default_llm_cache_dir()
+            if backend == "llm" and indices is None
+            else None
+        ),
     )
 
     payload["segments"] = updated_segments

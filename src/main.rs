@@ -9,7 +9,10 @@ use gpui_kit::component::Root;
 use gpui_kit::*;
 
 use crate::assets::{register_embedded_fonts, StudioAssets};
-use crate::ui::{CloseOverlay, JumpNextWarning, PlayPause, RedoEdit, StudioApp, UndoEdit};
+use crate::ui::{
+    CloseOverlay, FocusSearch, JumpNextWarning, NextLine, PlayPause, PrevLine, PreviewActiveLine,
+    RedoEdit, SeekBack, SeekForward, StudioApp, UndoEdit,
+};
 
 fn main() {
     let _ = media::init_gstreamer();
@@ -28,6 +31,14 @@ fn main() {
                 KeyBinding::new("ctrl-shift-z", RedoEdit, Some("Studio")),
                 KeyBinding::new("cmd-shift-z", RedoEdit, Some("Studio")),
                 KeyBinding::new("alt-w", JumpNextWarning, Some("Studio")),
+                KeyBinding::new("alt-up", PrevLine, Some("Studio")),
+                KeyBinding::new("alt-down", NextLine, Some("Studio")),
+                KeyBinding::new("alt-left", SeekBack, Some("Studio")),
+                KeyBinding::new("alt-right", SeekForward, Some("Studio")),
+                KeyBinding::new("ctrl-enter", PreviewActiveLine, Some("Studio")),
+                KeyBinding::new("cmd-enter", PreviewActiveLine, Some("Studio")),
+                KeyBinding::new("ctrl-f", FocusSearch, Some("Studio")),
+                KeyBinding::new("cmd-f", FocusSearch, Some("Studio")),
                 KeyBinding::new("escape", CloseOverlay, Some("Studio")),
             ]);
 

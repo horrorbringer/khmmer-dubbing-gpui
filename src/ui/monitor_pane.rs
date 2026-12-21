@@ -1,3 +1,4 @@
+use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -5,11 +6,12 @@ use crate::backend;
 use crate::models::{
     format_elapsed_sec, format_timecode, BlurMode, SubtitlePosition, SubtitleStyle, STAGES,
 };
-use crate::theme::{color_with_alpha, neutral_overlay, StudioPalette};
+use crate::theme::{color_with_alpha, neutral_overlay, StudioPalette, MONO_FONT_FAMILY};
 use crate::ui::widgets::{
-    studio_bar, studio_icon_btn, studio_segment_item, studio_tag, PillVariant,
+    studio_bar, studio_icon_btn, studio_icon_btn_svg, studio_segment_item, studio_svg, studio_tag,
+    with_action_tooltip, with_tooltip, PillVariant,
 };
-use crate::ui::{MonitorMode, StudioApp};
+use crate::ui::{MonitorMode, PlayPause, StudioApp, TimelineDragKind};
 
 impl StudioApp {
     pub fn render_monitor_pane(
@@ -84,10 +86,10 @@ impl StudioApp {
                             .flex()
                             .items_center()
                             .gap(px(4.0))
-                            .child(
-                                studio_icon_btn(
+                            .child(with_tooltip(
+                                studio_icon_btn_svg(
                                     "mon-sub-overlay",
-                                    "CC",
+                                    IconName::Captions,
                                     if self.show_subtitle_overlay {
                                         PillVariant::PrimaryGhost
                                     } else {
@@ -100,11 +102,16 @@ impl StudioApp {
                                     this.show_subtitle_overlay = !this.show_subtitle_overlay;
                                     cx.notify();
                                 })),
-                            )
-                            .child(
-                                studio_icon_btn(
+                                if self.show_subtitle_overlay {
+                                    "Hide subtitle preview overlay"
+                                } else {
+                                    "Show subtitle preview overlay"
+                                },
+                            ))
+                            .child(with_tooltip(
+                                studio_icon_btn_svg(
                                     "mon-reveal",
-                                    "↗",
+                                    IconName::ExternalLink,
                                     PillVariant::Default,
                                     !has_video,
                                     p,
@@ -118,7 +125,8 @@ impl StudioApp {
                                         }
                                     }
                                 })),
-                            ),
+                                "Reveal video in file manager",
+                            )),
                     ),
             )
             // Video Stage with GStreamer RenderImage + Blur Mask + Live Khmer Subtitle Overlay
@@ -135,11 +143,11 @@ impl StudioApp {
                     .flex()
                     .flex_col()
                     .gap(px(5.0))
-                    // Interactive scrubber track
+                    // Interactive scrubber track (click & drag)
                     .child(
                         div()
                             .id("mon-scrubber")
-                            .h(px(14.0))
+                            .h(px(16.0))
                             .w_full()
                             .flex()
                             .items_center()
@@ -156,6 +164,7 @@ impl StudioApp {
                                         .clamp(0.0, 1.0) as f64;
                                     let dur = this.video_duration.max(this.waveform_duration).max(0.1);
                                     this.seek_video(rel * dur, cx);
+                                    this.timeline_drag = Some(TimelineDragKind::MonitorScrub);
                                 }),
                             )
                             .child(
@@ -163,6 +172,20 @@ impl StudioApp {
                                     .relative()
                                     .w_full()
                                     .child(studio_bar(pct, p.primary, p.border_bright, 4.0))
+                                    .when(has_video, |d| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(-3.5))
+                                                .left(relative(pct))
+                                                .ml(px(-5.5))
+                                                .size(px(11.0))
+                                                .rounded(px(999.0))
+                                                .bg(p.text_main)
+                                                .border_1()
+                                                .border_color(p.bg_root),
+                                        )
+                                    })
                                     .child(
                                         canvas(
                                             {
@@ -194,10 +217,14 @@ impl StudioApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .child(
-                                        studio_icon_btn(
+                                    .child(with_action_tooltip(
+                                        studio_icon_btn_svg(
                                             "mon-play-pause",
-                                            if self.is_playing { "⏸" } else { "▶" },
+                                            if self.is_playing {
+                                                IconName::Pause
+                                            } else {
+                                                IconName::Play
+                                            },
                                             PillVariant::Default,
                                             !has_video,
                                             p,
@@ -205,10 +232,14 @@ impl StudioApp {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.toggle_play_pause(cx);
                                         })),
-                                    )
+                                        if self.is_playing { "Pause" } else { "Play" },
+                                        PlayPause,
+                                        Some("Studio"),
+                                    ))
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .font_family(MONO_FONT_FAMILY)
+                                            .text_size(px(11.0))
                                             .text_color(p.text_muted)
                                             .whitespace_nowrap()
                                             .child(format!(
@@ -223,7 +254,7 @@ impl StudioApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(4.0))
-                                    .child(
+                                    .child(with_tooltip(
                                         studio_icon_btn(
                                             "mon-rate",
                                             format!("{}x", self.playback_rate),
@@ -235,6 +266,7 @@ impl StudioApp {
                                             !has_video,
                                             p,
                                         )
+                                        .font_family(MONO_FONT_FAMILY)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             let next = if this.playback_rate < 0.9 {
                                                 1.0
@@ -247,11 +279,16 @@ impl StudioApp {
                                             };
                                             this.set_playback_rate(next, cx);
                                         })),
-                                    )
-                                    .child(
-                                        studio_icon_btn(
+                                        "Cycle playback speed (0.75x – 1.5x)",
+                                    ))
+                                    .child(with_tooltip(
+                                        studio_icon_btn_svg(
                                             "mon-mute",
-                                            if self.is_muted { "🔇" } else { "🔊" },
+                                            if self.is_muted {
+                                                IconName::VolumeX
+                                            } else {
+                                                IconName::Volume2
+                                            },
                                             if self.is_muted {
                                                 PillVariant::DangerGhost
                                             } else {
@@ -263,7 +300,8 @@ impl StudioApp {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.toggle_mute(cx);
                                         })),
-                                    ),
+                                        if self.is_muted { "Unmute audio" } else { "Mute audio" },
+                                    )),
                             ),
                     ),
             )
@@ -369,22 +407,28 @@ impl StudioApp {
                         }))
                         .child(
                             div()
-                                .text_size(px(26.0))
-                                .text_color(p.primary)
-                                .child("🎬"),
+                                .size(px(42.0))
+                                .rounded(px(12.0))
+                                .bg(p.primary_bg)
+                                .border_1()
+                                .border_color(p.primary_border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(studio_svg(IconName::Clapperboard, 20.0).text_color(p.primary)),
                         )
                         .child(
                             div()
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text_main)
-                                .child("Select a video to preview it here"),
+                                .child("Drop a video here or click to browse"),
                         )
                         .child(
                             div()
                                 .text_size(px(11.0))
                                 .text_color(p.text_dim)
-                                .child("MP4 · MOV · MKV · AVI · WebM"),
+                                .child("MP4 · MOV · MKV · AVI · WebM · SRT · JSON"),
                         ),
                 )
                 .into_any_element();
@@ -554,12 +598,9 @@ impl StudioApp {
         p: &StudioPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let speakers_len = self.speakers().len();
-        let translated_count = self
-            .segments
-            .iter()
-            .filter(|s| !s.km_text.trim().is_empty())
-            .count();
+        let metrics = self.script_metrics();
+        let speakers_len = metrics.speakers.len();
+        let translated_count = metrics.translated_count;
 
         let mut grid = div()
             .px(px(8.0))
@@ -635,14 +676,33 @@ impl StudioApp {
                 }
             };
 
-            let (border, bg, fg, badge_bg, badge_fg, badge_txt) = if is_error {
-                (p.error_border, p.error_bg, p.error, p.error, rgb(0xffffff).into(), "!".to_string())
+            let (border, bg, fg, badge_bg, badge_fg) = if is_error {
+                (p.error_border, p.error_bg, p.error, p.error, rgb(0xffffff).into())
             } else if is_active {
-                (p.primary, p.primary_bg, p.primary, p.primary, p.primary_fg, "↻".to_string())
+                (p.primary, p.primary_bg, p.primary, p.primary, p.primary_fg)
             } else if is_done {
-                (p.success_border, p.success_bg, p.success, p.success, rgb(0x0a0a0a).into(), "✓".to_string())
+                (p.success_border, p.success_bg, p.success, p.success, rgb(0x0a0a0a).into())
             } else {
-                (p.border, p.bg_elevated, p.text_dim, p.border, p.text_muted, s.step.to_string())
+                (p.border, p.bg_elevated, p.text_dim, p.border, p.text_muted)
+            };
+
+            let badge_content: AnyElement = if is_error {
+                studio_svg(IconName::TriangleAlert, 9.5)
+                    .text_color(badge_fg)
+                    .into_any_element()
+            } else if is_active {
+                studio_svg(IconName::RefreshCw, 9.5)
+                    .text_color(badge_fg)
+                    .into_any_element()
+            } else if is_done {
+                studio_svg(IconName::Check, 10.0)
+                    .text_color(badge_fg)
+                    .into_any_element()
+            } else {
+                div()
+                    .font_family(MONO_FONT_FAMILY)
+                    .child(s.step.to_string())
+                    .into_any_element()
             };
 
             let title = match s.step {
@@ -688,7 +748,7 @@ impl StudioApp {
                                     .items_center()
                                     .justify_center()
                                     .flex_shrink_0()
-                                    .child(badge_txt),
+                                    .child(badge_content),
                             )
                             .child(
                                 div()

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -297,10 +298,13 @@ def _resolve_llm_config(llm_config: dict[str, Any] | None = None) -> dict[str, A
         "ollama": "gemma3:4b",
     }
 
-    base_url = str(merged.get("base_url") or default_urls[provider]).strip().rstrip("/")
+    base_url = str(
+        merged.get("base_url") or merged.get("baseUrl") or default_urls[provider]
+    ).strip().rstrip("/")
     model = str(merged.get("model") or default_models[provider]).strip()
     api_key = str(
         merged.get("api_key")
+        or merged.get("apiKey")
         or os.environ.get("KHMER_DUB_LLM_API_KEY")
         or (
             os.environ.get("GEMINI_API_KEY")
@@ -329,7 +333,21 @@ def _resolve_llm_config(llm_config: dict[str, Any] | None = None) -> dict[str, A
     if tone not in LLM_TONE_INSTRUCTIONS:
         tone = "conversational"
 
-    batch_size = max(1, min(30, int(merged.get("batch_size") or 12)))
+    raw_batch = merged.get("batch_size")
+    if raw_batch is None:
+        raw_batch = merged.get("batchSize")
+    batch_size = max(1, min(60, int(raw_batch if raw_batch is not None else 35)))
+
+    raw_interval = merged.get("min_request_interval_sec")
+    if raw_interval is None:
+        raw_interval = merged.get("minRequestIntervalSec")
+    if raw_interval is None:
+        env_interval = os.environ.get("KHMER_DUB_LLM_MIN_INTERVAL", "").strip()
+        if env_interval:
+            raw_interval = env_interval
+    min_request_interval_sec = max(
+        0.0, min(30.0, float(raw_interval) if raw_interval is not None else 0.0)
+    )
     return {
         "provider": provider,
         "base_url": base_url,
@@ -337,6 +355,7 @@ def _resolve_llm_config(llm_config: dict[str, Any] | None = None) -> dict[str, A
         "api_key": api_key,
         "tone": tone,
         "batch_size": batch_size,
+        "min_request_interval_sec": min_request_interval_sec,
     }
 
 
@@ -355,20 +374,108 @@ def _extract_llm_error(resp: Any) -> str:
 
 _TRANSIENT_LLM_STATUS_CODES = {429, 500, 502, 503, 504}
 DEFAULT_GEMINI_FALLBACK_MODEL = "gemini-2.5-flash"
+_LAST_LLM_REQUEST_AT: float = 0.0
+_RETRY_IN_RE = re.compile(r"retry\s+in\s+([0-9]+(?:\.[0-9]+)?)\s*(ms|s)\b", re.IGNORECASE)
+_RETRY_DELAY_FIELD_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)s$", re.IGNORECASE)
+_SENTENCE_END_CHARS = ("。", ".", "?", "!", "？", "！", "។", "…")
+
+
+def default_llm_cache_dir() -> Path:
+    """Return a persistent cache directory for LLM translation batches & lines."""
+    env_root = os.environ.get("KHMER_DUB_CACHE_DIR", "").strip()
+    if env_root:
+        base = Path(env_root) / "llm_batches"
+    else:
+        xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+        if xdg:
+            base = Path(xdg) / "khmer-dub-studio" / "llm_batches"
+        elif sys.platform == "darwin":
+            base = Path.home() / "Library" / "Caches" / "khmer-dub-studio" / "llm_batches"
+        elif os.name == "nt":
+            local_app = os.environ.get("LOCALAPPDATA", "").strip()
+            if local_app:
+                base = Path(local_app) / "khmer-dub-studio" / "cache" / "llm_batches"
+            else:
+                base = Path.home() / ".cache" / "khmer-dub-studio" / "llm_batches"
+        else:
+            base = Path.home() / ".cache" / "khmer-dub-studio" / "llm_batches"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        return base
+    except Exception:
+        fallback = Path(tempfile.gettempdir()) / "khmer_dub_mix_cache" / "llm_batches"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+
+
+def _extract_gemini_retry_hint_seconds(resp: Any) -> float | None:
+    """Parse Gemini 429 RetryInfo.retryDelay or 'Please retry in Xs' hints."""
+    try:
+        data = resp.json()
+    except Exception:
+        data = None
+    if isinstance(data, dict):
+        err = data.get("error")
+        if isinstance(err, dict):
+            details = err.get("details")
+            if isinstance(details, list):
+                for item in details:
+                    if not isinstance(item, dict):
+                        continue
+                    raw_delay = item.get("retryDelay")
+                    if isinstance(raw_delay, str):
+                        m = _RETRY_DELAY_FIELD_RE.match(raw_delay.strip())
+                        if m:
+                            return float(m.group(1))
+            msg = str(err.get("message") or "")
+            m = _RETRY_IN_RE.search(msg)
+            if m:
+                val = float(m.group(1))
+                return val / 1000.0 if m.group(2).lower() == "ms" else val
+    raw_text = str(getattr(resp, "text", "") or "")
+    m = _RETRY_IN_RE.search(raw_text)
+    if m:
+        val = float(m.group(1))
+        return val / 1000.0 if m.group(2).lower() == "ms" else val
+    return None
 
 
 def _retry_delay_seconds(attempt: int, resp: Any | None = None) -> float:
-    """Compute bounded exponential backoff, honoring numeric Retry-After when present."""
+    """Compute bounded exponential backoff, honoring Retry-After and Gemini RetryInfo."""
+    is_rate_limit = getattr(resp, "status_code", None) == 429
+    max_wait = 65.0 if is_rate_limit else 15.0
     if resp is not None:
         headers = getattr(resp, "headers", None)
         if headers:
             raw_after = headers.get("retry-after") or headers.get("Retry-After")
             if raw_after is not None:
                 try:
-                    return max(0.5, min(15.0, float(str(raw_after).strip())))
+                    return max(0.5, min(max_wait, float(str(raw_after).strip())))
                 except ValueError:
                     pass
-    return min(12.0, 2.0 * (2**attempt))
+        if is_rate_limit:
+            hint = _extract_gemini_retry_hint_seconds(resp)
+            if hint is not None:
+                return max(1.0, min(max_wait, hint + 0.5))
+    return min(max_wait, 2.0 * (2**attempt))
+
+
+def _wait_for_llm_pacing(min_interval_sec: float) -> None:
+    """Enforce a minimum spacing between consecutive LLM network requests."""
+    global _LAST_LLM_REQUEST_AT
+    if min_interval_sec <= 0.0:
+        return
+    now = time.monotonic()
+    if _LAST_LLM_REQUEST_AT > 0.0:
+        remaining = min_interval_sec - (now - _LAST_LLM_REQUEST_AT)
+        if remaining > 0.05:
+            print(
+                f"[translate] Pacing {remaining:.1f}s to respect RPM limit...",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(remaining)
+    _LAST_LLM_REQUEST_AT = time.monotonic()
 
 
 def _post_llm_with_retries(
@@ -397,12 +504,13 @@ def _post_llm_with_retries(
             raise RuntimeError(f"LLM request failed after retries: {exc}") from exc
 
         if resp.status_code in _TRANSIENT_LLM_STATUS_CODES and attempt < retries:
+            delay = _retry_delay_seconds(attempt, resp=resp)
             print(
-                f"[translate] LLM HTTP {resp.status_code}; retry {attempt + 1}/{retries}...",
+                f"[translate] LLM HTTP {resp.status_code}; waiting {delay:.1f}s before retry {attempt + 1}/{retries}...",
                 file=sys.stderr,
                 flush=True,
             )
-            time.sleep(_retry_delay_seconds(attempt, resp=resp))
+            time.sleep(delay)
             continue
         return resp
 
@@ -411,6 +519,10 @@ def _post_llm_with_retries(
 
 def _call_llm_chat(system_prompt: str, user_prompt: str, cfg: dict[str, Any]) -> str:
     """Call Gemini REST or OpenAI-compatible / Ollama chat completions via httpx."""
+    global _LAST_LLM_REQUEST_AT
+    min_interval = float(cfg.get("min_request_interval_sec") or 0.0)
+    _wait_for_llm_pacing(min_interval)
+
     if cfg["provider"] == "gemini":
         url = f"{cfg['base_url']}/models/{cfg['model']}:generateContent"
         headers = {
@@ -422,10 +534,21 @@ def _call_llm_chat(system_prompt: str, user_prompt: str, cfg: dict[str, Any]) ->
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
             "generationConfig": {
                 "responseMimeType": "application/json",
+                "responseSchema": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "translations": {
+                            "type": "ARRAY",
+                            "items": {"type": "STRING"},
+                        }
+                    },
+                    "required": ["translations"],
+                },
                 "temperature": 0.2,
             },
         }
         resp = _post_llm_with_retries(url, headers=headers, payload=payload, timeout_seconds=120.0)
+        _LAST_LLM_REQUEST_AT = time.monotonic()
         if (
             resp.status_code in {429, 503}
             and cfg["model"] != DEFAULT_GEMINI_FALLBACK_MODEL
@@ -471,6 +594,7 @@ def _call_llm_chat(system_prompt: str, user_prompt: str, cfg: dict[str, Any]) ->
         ],
     }
     resp = _post_llm_with_retries(url, headers=headers, payload=payload, timeout_seconds=120.0)
+    _LAST_LLM_REQUEST_AT = time.monotonic()
     if resp.status_code >= 400:
         raise RuntimeError(f"LLM API error ({resp.status_code}): {_extract_llm_error(resp)}")
     data = resp.json()
@@ -697,12 +821,49 @@ def _translate_batch_with_llm(
             else:
                 raise
         else:
-            single_results: list[str] = []
-            for entry in batch_entries:
-                single_results.extend(
-                    _translate_batch_with_llm([entry], prev_context, source_lang, target_lang, cfg)
-                )
-            return single_results
+            print(
+                f"[translate] Batch of {len(batch_entries)} line(s) had response mismatch; splitting in half...",
+                file=sys.stderr,
+                flush=True,
+            )
+            mid = len(batch_entries) // 2
+            left_next = [
+                {
+                    "speaker": e["speaker"],
+                    "source_text": e["prepared_text"],
+                }
+                for e in batch_entries[mid : mid + 2]
+            ]
+            left = _translate_batch_with_llm(
+                batch_entries[:mid],
+                prev_context,
+                source_lang,
+                target_lang,
+                cfg,
+                strict_khmer_retry=strict_khmer_retry,
+                next_context=left_next or next_context,
+            )
+            right_context = (
+                list(prev_context)
+                + [
+                    {
+                        "speaker": entry["speaker"],
+                        "source_text": entry["prepared_text"],
+                        "km_text": km,
+                    }
+                    for entry, km in zip(batch_entries[:mid], left)
+                ]
+            )[-3:]
+            right = _translate_batch_with_llm(
+                batch_entries[mid:],
+                right_context,
+                source_lang,
+                target_lang,
+                cfg,
+                strict_khmer_retry=strict_khmer_retry,
+                next_context=next_context,
+            )
+            return left + right
 
     if khmer_target and _has_thai_script(parsed_lines):
         if not strict_khmer_retry:
@@ -809,6 +970,104 @@ def _llm_batch_cache_path(
     return cache_dir / f"{digest}.json"
 
 
+def _llm_line_cache_path(
+    cache_dir: Path,
+    cfg: dict[str, Any],
+    source_lang: str,
+    target_lang: str,
+    entry: dict[str, Any],
+    prev_source: str,
+    next_source: str,
+) -> Path:
+    """Compute a context-aware per-line cache file path for resume across batch-size changes."""
+    key_payload = {
+        "v": LLM_CACHE_VERSION,
+        "provider": cfg["provider"],
+        "base_url": cfg["base_url"],
+        "model": cfg["model"],
+        "tone": cfg["tone"],
+        "source_lang": source_lang,
+        "target_lang": target_lang,
+        "speaker": entry["speaker"],
+        "gender": entry.get("gender", ""),
+        "slot_seconds": entry["slot_seconds"],
+        "text": entry["prepared_text"],
+        "prev_source": prev_source,
+        "next_source": next_source,
+    }
+    digest = hashlib.sha256(
+        json.dumps(key_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    lines_dir = cache_dir / "lines"
+    lines_dir.mkdir(parents=True, exist_ok=True)
+    return lines_dir / f"{digest}.json"
+
+
+def _plan_llm_batches(
+    prepared_rows: list[dict[str, Any]],
+    batch_size: int,
+) -> list[list[dict[str, Any]]]:
+    """Split rows into batches, preferring natural pauses or sentence boundaries."""
+    total = len(prepared_rows)
+    if total == 0:
+        return []
+    if batch_size < 6 or total <= batch_size:
+        return [
+            prepared_rows[pos : pos + batch_size]
+            for pos in range(0, total, batch_size)
+        ]
+
+    batches: list[list[dict[str, Any]]] = []
+    pos = 0
+    window = min(5, max(2, batch_size // 5))
+    while pos < total:
+        target_end = pos + batch_size
+        if target_end >= total:
+            batches.append(prepared_rows[pos:total])
+            break
+
+        min_cut = max(pos + 1, target_end - window)
+        max_cut = min(total - 1, target_end + window)
+        best_cut = target_end
+        best_score = -1e9
+        for cut in range(min_cut, max_cut + 1):
+            prev_row = prepared_rows[cut - 1]
+            next_row = prepared_rows[cut]
+            gap = float(next_row.get("start", 0.0)) - float(prev_row.get("end", 0.0))
+            score = 0.0
+            if gap >= 1.2:
+                score += 4.0
+            elif gap >= 0.6:
+                score += 2.5
+            prev_txt = str(prev_row.get("prepared_text") or "").rstrip()
+            if prev_txt.endswith(_SENTENCE_END_CHARS):
+                score += 2.0
+            if prev_row.get("speaker") != next_row.get("speaker"):
+                score += 0.75
+            score -= 0.12 * abs(cut - target_end)
+            if score > best_score:
+                best_score = score
+                best_cut = cut
+
+        if best_score < 0.5:
+            best_cut = target_end
+        batches.append(prepared_rows[pos:best_cut])
+        pos = best_cut
+    return batches
+
+
+def _read_cached_line(cache_file: Path, khmer_target: bool) -> str | None:
+    if not cache_file.is_file():
+        return None
+    try:
+        cached = json.loads(cache_file.read_text(encoding="utf-8"))
+        if isinstance(cached, str) and not (khmer_target and _has_thai_script([cached])):
+            return cached
+    except Exception:
+        return None
+    return None
+
+
 def _translate_indices_llm(
     segments: list[dict[str, Any]],
     target_indices: list[int],
@@ -835,14 +1094,15 @@ def _translate_indices_llm(
             prepared, replacements = _prepare_with_glossary(source_text, glossary)
         else:
             prepared, replacements = source_text, []
-        slot_seconds = round(
-            max(0.0, float(seg.get("end", 0.0)) - float(seg.get("start", 0.0))),
-            2,
-        )
+        start_sec = float(seg.get("start", 0.0))
+        end_sec = float(seg.get("end", start_sec))
+        slot_seconds = round(max(0.0, end_sec - start_sec), 2)
         speaker = str(seg.get("speaker") or "SPEAKER_00")
         prepared_rows.append(
             {
                 "idx": idx,
+                "start": start_sec,
+                "end": end_sec,
                 "speaker": speaker,
                 "gender": genders_map.get(speaker) or seg.get("gender") or "",
                 "slot_seconds": slot_seconds,
@@ -853,18 +1113,30 @@ def _translate_indices_llm(
 
     batch_size = cfg["batch_size"]
     total_rows = len(prepared_rows)
-    total_batches = max(1, (total_rows + batch_size - 1) // batch_size)
+    planned_batches = _plan_llm_batches(prepared_rows, batch_size)
+    total_batches = max(1, len(planned_batches))
     if total_rows:
+        pacing_note = (
+            f", pacing={cfg['min_request_interval_sec']:.1f}s"
+            if cfg.get("min_request_interval_sec", 0.0) > 0.0
+            else ""
+        )
         print(
             f"[translate] Translating {total_rows} segment(s) with {cfg['provider']}/{cfg['model']} "
-            f"({total_batches} batch(es), batch_size={batch_size})...",
+            f"({total_batches} batch(es), batch_size={batch_size}{pacing_note})...",
             file=sys.stderr,
             flush=True,
         )
     khmer_target = _is_khmer_target(target_lang)
-    for start_pos in range(0, total_rows, batch_size):
-        chunk = prepared_rows[start_pos : start_pos + batch_size]
-        batch_num = (start_pos // batch_size) + 1
+    processed_so_far = 0
+
+    def _neighbor_source(seg_idx: int) -> str:
+        if 0 <= seg_idx < len(segments):
+            s = segments[seg_idx]
+            return str(s.get("source_text") or s.get("text") or "").strip()
+        return ""
+
+    for batch_num, chunk in enumerate(planned_batches, start=1):
         first_idx = chunk[0]["idx"]
         last_idx = chunk[-1]["idx"]
         prev_context = [
@@ -907,6 +1179,68 @@ def _translate_indices_llm(
             except Exception:
                 translated_texts = None
 
+        # Context-aware per-line cache fallback (survives batch_size changes / partial retries)
+        line_cache_files: list[Path | None] = []
+        if cache_dir is not None:
+            for entry in chunk:
+                e_idx = entry["idx"]
+                line_cache_files.append(
+                    _llm_line_cache_path(
+                        cache_dir=cache_dir,
+                        cfg=cfg,
+                        source_lang=source_lang,
+                        target_lang=target_lang,
+                        entry=entry,
+                        prev_source=_neighbor_source(e_idx - 1),
+                        next_source=_neighbor_source(e_idx + 1),
+                    )
+                )
+
+        if translated_texts is None and cache_dir is not None:
+            cached_by_pos: dict[int, str] = {}
+            for pos_i, lf in enumerate(line_cache_files):
+                if lf is not None:
+                    val = _read_cached_line(lf, khmer_target=khmer_target)
+                    if val is not None:
+                        cached_by_pos[pos_i] = val
+            if len(cached_by_pos) == len(chunk):
+                translated_texts = [cached_by_pos[i] for i in range(len(chunk))]
+                from_cache = True
+            elif cached_by_pos and len(cached_by_pos) * 3 >= len(chunk):
+                missing_positions = [i for i in range(len(chunk)) if i not in cached_by_pos]
+                missing_chunk = [chunk[i] for i in missing_positions]
+                print(
+                    f"[translate] LLM batch {batch_num}/{total_batches} "
+                    f"({len(missing_chunk)}/{len(chunk)} uncached line(s))...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                missing_out = _translate_batch_with_llm(
+                    batch_entries=missing_chunk,
+                    prev_context=prev_context,
+                    source_lang=source_lang,
+                    target_lang=target_lang,
+                    cfg=cfg,
+                    next_context=next_context,
+                )
+                for pos_i, km_val in zip(missing_positions, missing_out):
+                    cached_by_pos[pos_i] = km_val
+                    lf = line_cache_files[pos_i]
+                    if lf is not None:
+                        try:
+                            lf.write_text(json.dumps(km_val, ensure_ascii=False), encoding="utf-8")
+                        except Exception:
+                            pass
+                translated_texts = [cached_by_pos[i] for i in range(len(chunk))]
+                if cache_file is not None:
+                    try:
+                        cache_file.write_text(
+                            json.dumps(translated_texts, ensure_ascii=False),
+                            encoding="utf-8",
+                        )
+                    except Exception:
+                        pass
+
         if translated_texts is None:
             print(
                 f"[translate] LLM batch {batch_num}/{total_batches} ({len(chunk)} line(s))...",
@@ -929,6 +1263,12 @@ def _translate_indices_llm(
                     )
                 except Exception:
                     pass
+            for lf, km_val in zip(line_cache_files, translated_texts):
+                if lf is not None:
+                    try:
+                        lf.write_text(json.dumps(km_val, ensure_ascii=False), encoding="utf-8")
+                    except Exception:
+                        pass
 
         for entry, raw_km in zip(chunk, translated_texts):
             km_text = (
@@ -940,8 +1280,9 @@ def _translate_indices_llm(
                 km_text = polish_khmer_translation(km_text)
             results[entry["idx"]] = km_text
 
-        first_line_num = start_pos + 1
-        last_line_num = start_pos + len(chunk)
+        first_line_num = processed_so_far + 1
+        last_line_num = processed_so_far + len(chunk)
+        processed_so_far = last_line_num
         preview = (results.get(chunk[0]["idx"], "") or "").replace("\n", " ")[:48]
         tag = " [cached]" if from_cache else ""
         print(
@@ -1178,6 +1519,7 @@ def retranslate_segments(
     glossary: dict[str, str] | None = None,
     indices: list[int] | None = None,
     llm_config: dict[str, Any] | None = None,
+    cache_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Re-translate existing segments (all or specific indices) without re-running ASR."""
     target_indices: set[int] | None = set(indices) if indices is not None else None
@@ -1195,6 +1537,7 @@ def retranslate_segments(
             target_lang=target_lang,
             glossary=glossary,
             llm_config=llm_config,
+            cache_dir=cache_dir,
         )
         return _merge_retranslated_segments(segments, llm_results)
 

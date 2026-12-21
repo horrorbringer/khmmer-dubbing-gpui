@@ -873,3 +873,222 @@ def test_llm_translation_sends_upcoming_context_gender_and_polishes_khmer(
     assert captured_payloads[0]["upcoming_context"][0]["source_text"] == "你去哪儿"  # type: ignore[index]
     assert captured_payloads[1]["lines"][0]["speaker_gender"] == "female"  # type: ignore[index]
     assert result["segments"][0]["km_text"] == "បាទ សួស្តី។"
+
+
+def test_llm_config_quota_saver_defaults_and_camel_case_compat() -> None:
+    cfg = translate._resolve_llm_config(
+        {
+            "provider": "gemini",
+            "apiKey": "camel-key",
+            "baseUrl": "https://example.test/v1beta/",
+            "batchSize": 50,
+            "minRequestIntervalSec": 4.5,
+        }
+    )
+    assert cfg["api_key"] == "camel-key"
+    assert cfg["base_url"] == "https://example.test/v1beta"
+    assert cfg["batch_size"] == 50
+    assert cfg["min_request_interval_sec"] == 4.5
+
+    default_cfg = translate._resolve_llm_config({"provider": "gemini", "api_key": "k"})
+    assert default_cfg["batch_size"] == 35
+    assert default_cfg["min_request_interval_sec"] == 0.0
+
+
+def test_plan_llm_batches_prefers_natural_pause_and_sentence_end() -> None:
+    # 12 lines with target batch_size=8; natural scene pause + period at index 6 -> 7
+    rows = []
+    t = 0.0
+    for i in range(12):
+        start = t
+        end = start + 1.0
+        rows.append(
+            {
+                "idx": i,
+                "start": start,
+                "end": end,
+                "speaker": "SPEAKER_00" if i <= 6 else "SPEAKER_01",
+                "prepared_text": "Sentence end." if i == 6 else "continuing thought",
+            }
+        )
+        t = end + (1.8 if i == 6 else 0.1)
+
+    batches = translate._plan_llm_batches(rows, batch_size=8)
+    assert len(batches) == 2
+    assert [r["idx"] for r in batches[0]] == [0, 1, 2, 3, 4, 5, 6]
+    assert [r["idx"] for r in batches[1]] == [7, 8, 9, 10, 11]
+
+
+def test_llm_response_mismatch_bisects_instead_of_single_line_fanout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    import json as _json
+
+    seen_sizes: list[int] = []
+    captured_schemas: list[object] = []
+
+    class FakeResp:
+        status_code = 200
+        headers: dict[str, str] = {}
+
+        def __init__(self, body: dict[str, object]) -> None:
+            self._body = body
+
+        def json(self) -> dict[str, object]:
+            return self._body
+
+    def fake_post(_url: str, *, json: dict[str, object], **_kwargs: object) -> FakeResp:
+        gen_cfg = json.get("generationConfig", {})
+        if isinstance(gen_cfg, dict):
+            captured_schemas.append(gen_cfg.get("responseSchema"))
+        user_obj = _json.loads(json["contents"][0]["parts"][0]["text"])  # type: ignore[index]
+        n = len(user_obj["lines"])
+        seen_sizes.append(n)
+        if n == 4:
+            # Return wrong count to trigger recovery split
+            payload = {"translations": ["only-one"]}
+        else:
+            payload = {"translations": [f"KM:{row['text']}" for row in user_obj["lines"]]}
+        return FakeResp({"candidates": [{"content": {"parts": [{"text": _json.dumps(payload)}]}}]})
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    segs = [
+        {"start": float(i), "end": float(i + 1), "speaker": "SPEAKER_00", "text": f"L{i}"}
+        for i in range(4)
+    ]
+    out = translate.translate_segments(
+        segs,
+        backend="llm",
+        llm_config={"provider": "gemini", "api_key": "k", "batch_size": 4},
+    )
+    assert [s["km_text"] for s in out] == ["KM:L0", "KM:L1", "KM:L2", "KM:L3"]
+    # 4 -> bisected to 2 + 2 (never 1 + 1 + 1 + 1)
+    assert seen_sizes == [4, 2, 2]
+    assert all(isinstance(s, dict) and "translations" in s.get("properties", {}) for s in captured_schemas)
+
+
+def test_llm_context_line_cache_reuses_lines_across_batch_size_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+    import json as _json
+
+    calls = 0
+
+    class FakeResp:
+        status_code = 200
+        headers: dict[str, str] = {}
+
+        def __init__(self, body: dict[str, object]) -> None:
+            self._body = body
+
+        def json(self) -> dict[str, object]:
+            return self._body
+
+    def fake_post(_url: str, *, json: dict[str, object], **_kwargs: object) -> FakeResp:
+        nonlocal calls
+        calls += 1
+        user_obj = _json.loads(json["contents"][0]["parts"][0]["text"])  # type: ignore[index]
+        payload = {"translations": [f"KM:{row['text']}" for row in user_obj["lines"]]}
+        return FakeResp({"candidates": [{"content": {"parts": [{"text": _json.dumps(payload)}]}}]})
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    segs = [
+        {"start": float(i), "end": float(i + 1), "speaker": "SPEAKER_00", "text": f"Line {i}"}
+        for i in range(4)
+    ]
+    cache_dir = tmp_path / "llm_cache"
+    out1 = translate.translate_segments(
+        segs,
+        backend="llm",
+        llm_config={"provider": "gemini", "api_key": "k", "batch_size": 2},
+        cache_dir=cache_dir,
+    )
+    assert calls == 2
+
+    # Switch batch_size from 2 -> 4: context-aware line cache should satisfy all 4 with 0 calls
+    out2 = translate.translate_segments(
+        segs,
+        backend="llm",
+        llm_config={"provider": "gemini", "api_key": "k", "batch_size": 4},
+        cache_dir=cache_dir,
+    )
+    assert calls == 2
+    assert [s["km_text"] for s in out2] == [s["km_text"] for s in out1]
+
+
+def test_llm_rpm_pacing_sleeps_between_uncached_batches_and_skips_cached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+    import json as _json
+
+    slept: list[float] = []
+    now_t = [100.0]
+    monkeypatch.setattr(translate, "_LAST_LLM_REQUEST_AT", 0.0)
+    monkeypatch.setattr(translate.time, "monotonic", lambda: now_t[0])
+
+    def fake_sleep(sec: float) -> None:
+        slept.append(sec)
+        now_t[0] += sec
+
+    monkeypatch.setattr(translate.time, "sleep", fake_sleep)
+
+    class FakeResp:
+        status_code = 200
+        headers: dict[str, str] = {}
+
+        def __init__(self, body: dict[str, object]) -> None:
+            self._body = body
+
+        def json(self) -> dict[str, object]:
+            return self._body
+
+    def fake_post(_url: str, *, json: dict[str, object], **_kwargs: object) -> FakeResp:
+        user_obj = _json.loads(json["contents"][0]["parts"][0]["text"])  # type: ignore[index]
+        payload = {"translations": [f"KM:{row['text']}" for row in user_obj["lines"]]}
+        return FakeResp({"candidates": [{"content": {"parts": [{"text": _json.dumps(payload)}]}}]})
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    segs = [
+        {"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00", "text": "A"},
+        {"start": 1.0, "end": 2.0, "speaker": "SPEAKER_00", "text": "B"},
+    ]
+    cache_dir = tmp_path / "pacing_cache"
+    cfg = {
+        "provider": "gemini",
+        "api_key": "k",
+        "batch_size": 1,
+        "min_request_interval_sec": 4.5,
+    }
+    translate.translate_segments(segs, backend="llm", llm_config=cfg, cache_dir=cache_dir)
+    assert len(slept) == 1
+    assert slept[0] == pytest.approx(4.5, abs=0.1)
+
+    # Re-run from cache: 0 sleeps
+    slept.clear()
+    translate.translate_segments(segs, backend="llm", llm_config=cfg, cache_dir=cache_dir)
+    assert slept == []
+
+
+def test_gemini_429_retry_info_delay_extraction() -> None:
+    class Fake429:
+        status_code = 429
+        headers: dict[str, str] = {}
+
+        def __init__(self, body: dict[str, object]) -> None:
+            self._body = body
+            self.text = json.dumps(body)
+
+        def json(self) -> dict[str, object]:
+            return self._body
+
+    r1 = Fake429({"error": {"details": [{"retryDelay": "42s"}]}})
+    assert translate._retry_delay_seconds(0, resp=r1) == pytest.approx(42.5)
+
+    r2 = Fake429({"error": {"message": "Quota exceeded. Please retry in 31.5s."}})
+    assert translate._retry_delay_seconds(0, resp=r2) == pytest.approx(32.0)
+
+    r3 = Fake429({"error": {"details": [{"retryDelay": "180s"}]}})
+    assert translate._retry_delay_seconds(0, resp=r3) == pytest.approx(65.0)

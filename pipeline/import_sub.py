@@ -15,7 +15,7 @@ from pipeline.subtitles import (
     parse_subtitle_file,
     probe_subtitle_streams,
 )
-from pipeline.translate import BACKENDS, translate_transcript_data
+from pipeline.translate import BACKENDS, default_llm_cache_dir, translate_transcript_data
 
 
 def detect_subtitle_mode(segments: list[dict[str, Any]]) -> str:
@@ -78,6 +78,7 @@ def import_subtitle_to_json(
             backend=translate_backend,
             glossary=glossary,
             llm_config=llm_config,
+            cache_dir=default_llm_cache_dir() if translate_backend == "llm" else None,
         )
         if source_video:
             payload["source_video"] = str(source_video.resolve())

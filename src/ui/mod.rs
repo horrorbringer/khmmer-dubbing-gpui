@@ -1651,7 +1651,7 @@ impl StudioApp {
                     backend::import_subtitle_file(
                         &sub_path,
                         video_opt.as_deref(),
-                        "translate",
+                        "auto",
                         &backend_name,
                         src_lang.as_deref(),
                         glossary.as_ref(),
@@ -1701,7 +1701,7 @@ impl StudioApp {
                     backend::extract_embedded_subtitle(
                         &video,
                         stream_index,
-                        "translate",
+                        "auto",
                         &backend_name,
                         src_lang.as_deref(),
                         glossary.as_ref(),

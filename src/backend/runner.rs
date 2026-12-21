@@ -1040,6 +1040,14 @@ where
     })
 }
 
+fn normalize_sub_mode(sub_mode: &str) -> &'static str {
+    match sub_mode.trim().to_ascii_lowercase().as_str() {
+        "source" | "translate" => "source",
+        "khmer" => "khmer",
+        _ => "auto",
+    }
+}
+
 fn run_import_sub_command(
     extra_args: Vec<String>,
     sub_mode: &str,
@@ -1052,13 +1060,14 @@ fn run_import_sub_command(
     let python = find_python_executable(&root);
     let ffmpeg_dir = find_ffmpeg_dir(&root);
     let augmented_path = build_augmented_path(ffmpeg_dir.as_deref());
+    let resolved_sub_mode = normalize_sub_mode(sub_mode);
 
     let mut args = vec![
         "-u".to_string(),
         "-m".to_string(),
         "pipeline.import_sub".to_string(),
         "--sub-mode".to_string(),
-        sub_mode.to_string(),
+        resolved_sub_mode.to_string(),
         "--translate-backend".to_string(),
         translate_backend.to_string(),
         "--json".to_string(),
@@ -1120,7 +1129,7 @@ fn run_import_sub_command(
         mode: parsed
             .get("mode")
             .and_then(|v| v.as_str())
-            .unwrap_or(sub_mode)
+            .unwrap_or(resolved_sub_mode)
             .to_string(),
         backend: parsed
             .get("backend")

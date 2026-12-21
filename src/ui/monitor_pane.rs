@@ -4,7 +4,7 @@ use gpui_kit::*;
 
 use crate::backend;
 use crate::models::{
-    format_timecode, BlurMode, SubtitlePosition, SubtitleStyle,
+    format_timecode_padded, BlurMode, SubtitlePosition, SubtitleStyle,
 };
 use crate::theme::{
     color_with_alpha, neutral_overlay, StudioPalette, StudioTokens, MONO_FONT_FAMILY,
@@ -234,32 +234,42 @@ impl StudioApp {
                             .gap(px(6.0))
                             .child(
                                 div()
-                                    .w(px(118.0))
+                                    .w(px(136.0))
+                                    .min_w(px(136.0))
+                                    .max_w(px(136.0))
                                     .flex_shrink_0()
+                                    .overflow_hidden()
                                     .flex()
                                     .items_center()
                                     .gap(px(4.0))
                                     .child(
                                         div()
-                                            .w(px(52.0))
+                                            .w(px(58.0))
+                                            .min_w(px(58.0))
+                                            .max_w(px(58.0))
                                             .flex_shrink_0()
-                                            .text_right()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .justify_end()
                                             .font_family(MONO_FONT_FAMILY)
                                             .text_size(px(11.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(p.primary)
                                             .whitespace_nowrap()
-                                            .child(format_timecode(self.current_time)),
+                                            .child(format_timecode_padded(self.current_time)),
                                     )
                                     .child(
                                         div()
-                                            .w(px(62.0))
+                                            .w(px(72.0))
+                                            .min_w(px(72.0))
+                                            .max_w(px(72.0))
                                             .flex_shrink_0()
+                                            .overflow_hidden()
                                             .font_family(MONO_FONT_FAMILY)
                                             .text_size(px(10.5))
                                             .text_color(p.text_dim)
                                             .whitespace_nowrap()
-                                            .child(format!("/ {}", format_timecode(self.video_duration))),
+                                            .child(format!("/ {}", format_timecode_padded(self.video_duration))),
                                     ),
                             )
                             .child(

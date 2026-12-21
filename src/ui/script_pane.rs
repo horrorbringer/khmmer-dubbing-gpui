@@ -238,6 +238,29 @@ impl StudioApp {
                                     })),
                                 )
                             })
+                            .when(has_segments && translated_count == 0, |d| {
+                                d.child(
+                                    studio_btn_icon(
+                                        "eng-translate-m2",
+                                        if self.retranslating {
+                                            IconName::LoaderCircle
+                                        } else {
+                                            IconName::Languages
+                                        },
+                                        if self.retranslating {
+                                            "Translating…"
+                                        } else {
+                                            "Translate"
+                                        },
+                                        PillVariant::Primary,
+                                        self.running || self.retranslating,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.retranslate(None, None, cx);
+                                    })),
+                                )
+                            })
                             .when(has_video, |d| {
                                 d.child(
                                     studio_btn(
@@ -248,7 +271,7 @@ impl StudioApp {
                                             "Auto-Dub"
                                         },
                                         PillVariant::Default,
-                                        self.running,
+                                        self.running || self.retranslating,
                                         p,
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1143,7 +1166,7 @@ impl StudioApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_main)
                             .child(if has_video {
-                                "Video loaded — ready to transcribe & translate"
+                                "Video loaded — ready to transcribe"
                             } else {
                                 "No Khmer script loaded yet"
                             }),
@@ -1152,7 +1175,7 @@ impl StudioApp {
                         div()
                             .text_size(px(12.0))
                             .text_color(p.text_dim)
-                            .child("Open a video to run M1–M2, load a translated JSON, or import an SRT/VTT file."),
+                            .child("Transcribe speech (M1), review lines, then translate to Khmer (M2) — or load JSON / SRT."),
                     )
                     .child(
                         div()
@@ -1172,13 +1195,13 @@ impl StudioApp {
                                 row.child(
                                     studio_btn(
                                         "empty-transcribe",
-                                        "Create Transcript (M1–M2)",
+                                        "Transcribe (M1)",
                                         PillVariant::Primary,
                                         false,
                                         p,
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.run_pipeline("prepare", cx);
+                                        this.run_pipeline("transcribe", cx);
                                     })),
                                 )
                             })

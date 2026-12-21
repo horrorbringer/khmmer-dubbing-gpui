@@ -72,6 +72,75 @@ def test_run_pipeline_missing_video(
     assert "Input video not found" in capsys.readouterr().err
 
 
+def test_run_pipeline_transcribe_only_mode_skips_m2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    video = tmp_path / "input.mp4"
+    video.write_bytes(b"video")
+    out_json = tmp_path / "script_only.json"
+    calls: list[str] = []
+
+    def fake_m1(video_path: Path, output_path: Path, **_kwargs: object) -> Path:
+        calls.append("m1")
+        output_path.write_text(
+            json.dumps(
+                {
+                    "language": "zh",
+                    "duration": 3.5,
+                    "diarized": True,
+                    "speaker_genders": {"SPEAKER_00": "male"},
+                    "segments": [
+                        {
+                            "start": 0.2,
+                            "end": 1.6,
+                            "speaker": "SPEAKER_00",
+                            "text": "你好世界",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        return output_path
+
+    def fail_m2(*_args: object, **_kwargs: object) -> Path:
+        raise AssertionError("M2 translate must NOT run in transcribe-only mode")
+
+    monkeypatch.setattr(run_all, "run_m1", fake_m1)
+    monkeypatch.setattr(run_all, "run_m2", fail_m2)
+
+    code = run_all.main(
+        [
+            str(video),
+            "--mode",
+            "transcribe",
+            "--translated-json",
+            str(out_json),
+            "--progress-json",
+        ]
+    )
+    assert code == 0
+    assert calls == ["m1"]
+    assert out_json.is_file()
+
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert payload["source_language"] == "zh"
+    assert payload["segments"] == [
+        {
+            "start": 0.2,
+            "end": 1.6,
+            "speaker": "SPEAKER_00",
+            "source_text": "你好世界",
+            "km_text": "",
+        }
+    ]
+    events = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
+    assert [e["event"] for e in events] == ["stage", "prepared"]
+    assert events[-1]["segments"][0]["source_text"] == "你好世界"
+    assert events[-1]["segments"][0]["km_text"] == ""
+
+
 def test_run_pipeline_prepare_and_render_modes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

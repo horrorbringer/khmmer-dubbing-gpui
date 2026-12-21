@@ -2130,6 +2130,7 @@ impl StudioApp {
         self.live_stage_detail = None;
         self.live_sub_fraction = None;
         self.status_label = match mode {
+            "transcribe" => "Transcribing speech…".to_string(),
             "prepare" => "Transcribing & translating…".to_string(),
             "render" => "Rendering Khmer dub…".to_string(),
             _ => "Running full dub pipeline…".to_string(),
@@ -2227,6 +2228,12 @@ impl StudioApp {
                                         app.status_label =
                                             format!("Dubbed: {}", get_base_name(&out_vid));
                                         app.set_monitor_mode(MonitorMode::Dubbed, cx);
+                                    } else if mode_owned == "transcribe" {
+                                        app.current_step = 1;
+                                        app.status_label = format!(
+                                            "Transcribed {} lines — ready to translate",
+                                            app.segments.len()
+                                        );
                                     } else if mode_owned == "prepare" {
                                         app.current_step = 2;
                                         app.status_label = format!(
@@ -2520,12 +2527,17 @@ impl StudioApp {
             return;
         }
 
+        let had_khmer = self.segments.iter().any(|s| !s.km_text.trim().is_empty());
         self.retranslating = true;
         self.retranslating_idx = indices.as_ref().and_then(|v| if v.len() == 1 { Some(v[0]) } else { None });
         self.run_started_at = Some(Instant::now());
         self.run_elapsed_sec = 0;
         self.error_msg.clear();
-        self.status_label = "Re-translating to Khmer…".to_string();
+        self.status_label = if had_khmer {
+            "Re-translating to Khmer…".to_string()
+        } else {
+            "Translating to Khmer…".to_string()
+        };
         cx.notify();
 
         let tj = self.translated_json_path.clone();
@@ -2566,7 +2578,13 @@ impl StudioApp {
                         app.push_undo_snapshot();
                         app.segments = rt.segments;
                         app.preview_meta.clear();
-                        app.status_label = format!("Re-translated via {}", rt.backend);
+                        app.mark_script_dirty();
+                        app.current_step = app.current_step.max(2);
+                        app.status_label = if had_khmer {
+                            format!("Re-translated via {}", rt.backend)
+                        } else {
+                            format!("Translated {} lines via {}", app.segments.len(), rt.backend)
+                        };
                     }
                     Err(e) => app.error_msg = e,
                 }

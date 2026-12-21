@@ -41,6 +41,19 @@ pub fn format_timecode(seconds: f64) -> String {
     format!("{mins}:{secs:02}.{tenths}")
 }
 
+/// Zero-padded `MM:SS.t` timecode so live transport displays never change character width.
+pub fn format_timecode_padded(seconds: f64) -> String {
+    let safe = if seconds.is_finite() && seconds >= 0.0 {
+        seconds
+    } else {
+        0.0
+    };
+    let mins = (safe / 60.0).floor() as u64;
+    let secs = (safe % 60.0).floor() as u64;
+    let tenths = ((safe * 10.0) % 10.0).floor() as u64;
+    format!("{mins:02}:{secs:02}.{tenths}")
+}
+
 pub fn format_ruler_time(seconds: f64) -> String {
     let safe = seconds.max(0.0).round() as u64;
     let mins = safe / 60;

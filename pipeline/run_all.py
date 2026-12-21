@@ -87,23 +87,18 @@ def _get_asr_cache_path(
     return cache_dir / f"{digest}.json"
 
 
-def _run_prepare(
+def _run_transcribe_cached(
     resolved_video: Path,
-    staging_dir: Path,
-    translated_out: Path,
+    transcript_json: Path,
     asr_model: str | None,
     source_lang: str | None,
-    translate_backend: str,
     diarize: bool,
     num_speakers: int | None,
-    glossary: dict[str, str] | None,
     progress_json: bool,
-    llm_config: dict[str, object] | None = None,
     asr_backend: str = "local",
     asr_base_url: str | None = None,
     remove_vocals: bool = False,
 ) -> Path:
-    transcript_json = staging_dir / "transcript.json"
     resolved_asr_model = resolve_asr_model(asr_backend, asr_model)
     asr_cache_path = _get_asr_cache_path(
         resolved_video=resolved_video,
@@ -160,6 +155,38 @@ def _run_prepare(
             shutil.copy2(transcript_json, asr_cache_path)
         except Exception:
             pass
+    return transcript_json
+
+
+def _run_prepare(
+    resolved_video: Path,
+    staging_dir: Path,
+    translated_out: Path,
+    asr_model: str | None,
+    source_lang: str | None,
+    translate_backend: str,
+    diarize: bool,
+    num_speakers: int | None,
+    glossary: dict[str, str] | None,
+    progress_json: bool,
+    llm_config: dict[str, object] | None = None,
+    asr_backend: str = "local",
+    asr_base_url: str | None = None,
+    remove_vocals: bool = False,
+) -> Path:
+    transcript_json = staging_dir / "transcript.json"
+    _run_transcribe_cached(
+        resolved_video=resolved_video,
+        transcript_json=transcript_json,
+        asr_model=asr_model,
+        source_lang=source_lang,
+        diarize=diarize,
+        num_speakers=num_speakers,
+        progress_json=progress_json,
+        asr_backend=asr_backend,
+        asr_base_url=asr_base_url,
+        remove_vocals=remove_vocals,
+    )
 
     _emit_event(
         progress_json,
@@ -410,7 +437,7 @@ def run_pipeline(
     blur_region: dict[str, Any] | None = None,
     progress_json: bool = False,
 ) -> Path:
-    """Run M1-M4 (full), M1-M2 (prepare), or M3-M4 (render)."""
+    """Run M1-M4 (full), M1 only (transcribe), M1-M2 (prepare), or M3-M4 (render)."""
     resolved_video = video_path.resolve()
     if not resolved_video.is_file():
         raise FileNotFoundError(f"Input video not found: {resolved_video}")
@@ -422,6 +449,69 @@ def run_pipeline(
     )
 
     def _execute(staging_dir: Path) -> Path:
+        if mode == "transcribe":
+            target_translated = (
+                translated_json_path.resolve()
+                if translated_json_path is not None
+                else resolved_video.with_name(
+                    f"{resolved_video.stem}_translated_km.json"
+                )
+            )
+            transcript_json = staging_dir / "transcript.json"
+            _run_transcribe_cached(
+                resolved_video=resolved_video,
+                transcript_json=transcript_json,
+                asr_model=asr_model,
+                source_lang=source_lang,
+                diarize=diarize,
+                num_speakers=num_speakers,
+                progress_json=progress_json,
+                asr_backend=asr_backend,
+                asr_base_url=asr_base_url,
+                remove_vocals=remove_vocals,
+            )
+            raw_transcript = json.loads(transcript_json.read_text(encoding="utf-8"))
+            detected_lang = str(
+                raw_transcript.get("language") or source_lang or "auto"
+            ).strip()
+            formatted_segments = [
+                {
+                    "start": float(seg.get("start", 0.0)),
+                    "end": float(seg.get("end", 0.0)),
+                    "speaker": str(seg.get("speaker") or "SPEAKER_00"),
+                    "source_text": str(
+                        seg.get("source_text") or seg.get("text") or ""
+                    ).strip(),
+                    "km_text": str(seg.get("km_text") or "").strip(),
+                }
+                for seg in raw_transcript.get("segments", [])
+                if isinstance(seg, dict)
+            ]
+            payload: dict[str, Any] = {
+                "source_video": str(resolved_video),
+                "source_language": detected_lang,
+                "target_language": "km",
+                "duration": raw_transcript.get("duration", 0.0),
+                "diarized": bool(raw_transcript.get("diarized", False)),
+                "speaker_genders": raw_transcript.get("speaker_genders", {}),
+                "speaker_pitches": raw_transcript.get("speaker_pitches", {}),
+                "segments": formatted_segments,
+            }
+            target_translated.parent.mkdir(parents=True, exist_ok=True)
+            target_translated.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            _emit_event(
+                progress_json,
+                "prepared",
+                translated_json=str(target_translated),
+                segments=formatted_segments,
+                speaker_genders=payload.get("speaker_genders", {}),
+                speaker_pitches=payload.get("speaker_pitches", {}),
+            )
+            return target_translated
+
         if mode == "prepare":
             target_translated = (
                 translated_json_path.resolve()
@@ -514,7 +604,9 @@ def run_pipeline(
             )
 
         if mode != "full":
-            raise ValueError(f"Unsupported mode '{mode}'. Use full, prepare, or render.")
+            raise ValueError(
+                f"Unsupported mode '{mode}'. Use full, transcribe, prepare, or render."
+            )
 
         translated_json = staging_dir / "translated_km.json"
         if subtitle_input is not None:
@@ -607,8 +699,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--mode",
         default="full",
-        choices=["full", "prepare", "render"],
-        help="Pipeline mode: full (M1-M4), prepare (M1-M2), or render (M3-M4). Default: full.",
+        choices=["full", "transcribe", "prepare", "render"],
+        help="Pipeline mode: full (M1-M4), transcribe (M1 only), prepare (M1-M2), or render (M3-M4). Default: full.",
     )
     parser.add_argument(
         "--translated-json",

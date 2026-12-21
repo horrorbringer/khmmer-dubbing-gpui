@@ -2662,11 +2662,14 @@ impl StudioApp {
                                 })),
                                 "Collapse timeline dock",
                             ))
-                            // Premiere-style blue timecode + total duration (fixed width prevents playback jitter)
+                            // Premiere-style blue timecode + total duration (hard-locked width prevents playback jitter)
                             .child(
                                 div()
-                                    .w(px(134.0))
+                                    .w(px(148.0))
+                                    .min_w(px(148.0))
+                                    .max_w(px(148.0))
                                     .flex_shrink_0()
+                                    .overflow_hidden()
                                     .px(px(6.0))
                                     .py(px(2.0))
                                     .rounded(px(4.0))
@@ -2679,25 +2682,32 @@ impl StudioApp {
                                     .gap(px(4.0))
                                     .child(
                                         div()
-                                            .w(px(52.0))
+                                            .w(px(58.0))
+                                            .min_w(px(58.0))
+                                            .max_w(px(58.0))
                                             .flex_shrink_0()
-                                            .text_right()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .justify_end()
                                             .font_family(MONO_FONT_FAMILY)
                                             .text_size(px(11.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(p.primary)
                                             .whitespace_nowrap()
-                                            .child(format_timecode(self.current_time)),
+                                            .child(format_timecode_padded(self.current_time)),
                                     )
                                     .child(
                                         div()
-                                            .w(px(62.0))
+                                            .w(px(70.0))
+                                            .min_w(px(70.0))
+                                            .max_w(px(70.0))
                                             .flex_shrink_0()
+                                            .overflow_hidden()
                                             .font_family(MONO_FONT_FAMILY)
                                             .text_size(px(10.0))
                                             .text_color(p.text_dim)
                                             .whitespace_nowrap()
-                                            .child(format!("/ {}", format_timecode(total_dur))),
+                                            .child(format!("/ {}", format_timecode_padded(total_dur))),
                                     ),
                             )
                             .child(toolbar_sep(p))

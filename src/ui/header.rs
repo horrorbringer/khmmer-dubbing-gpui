@@ -359,35 +359,45 @@ impl StudioApp {
                         },
                     )
                     .when(has_video, |d| {
+                        let has_khmer = self
+                            .segments
+                            .iter()
+                            .any(|s| !s.km_text.trim().is_empty());
+                        let cta_busy = self.running || self.retranslating;
+                        let (cta_icon, cta_label) = if self.running {
+                            (IconName::LoaderCircle, "Working…")
+                        } else if self.retranslating {
+                            (IconName::LoaderCircle, "Translating…")
+                        } else if !has_segments {
+                            (IconName::Sparkles, "Transcribe")
+                        } else if !has_khmer {
+                            (IconName::Languages, "Translate")
+                        } else {
+                            (IconName::Download, "Export Dub")
+                        };
                         d.child(toolbar_sep(p)).child(
                             studio_btn_icon(
                                 "hdr-primary-cta",
-                                if self.running {
-                                    IconName::LoaderCircle
-                                } else if has_segments {
-                                    IconName::Download
-                                } else {
-                                    IconName::Sparkles
-                                },
-                                if self.running {
-                                    "Working…"
-                                } else if has_segments {
-                                    "Export Dub"
-                                } else {
-                                    "Create Transcript"
-                                },
+                                cta_icon,
+                                cta_label,
                                 PillVariant::Primary,
-                                self.running,
+                                cta_busy,
                                 p,
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.running {
-                                    let mode = if this.segments.is_empty() {
-                                        "prepare"
-                                    } else {
-                                        "render"
-                                    };
-                                    this.run_pipeline(mode, cx);
+                                if this.running || this.retranslating {
+                                    return;
+                                }
+                                if this.segments.is_empty() {
+                                    this.run_pipeline("transcribe", cx);
+                                } else if !this
+                                    .segments
+                                    .iter()
+                                    .any(|s| !s.km_text.trim().is_empty())
+                                {
+                                    this.retranslate(None, None, cx);
+                                } else {
+                                    this.run_pipeline("render", cx);
                                 }
                             })),
                         )

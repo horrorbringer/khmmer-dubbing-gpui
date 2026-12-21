@@ -1154,3 +1154,171 @@ def transcribe_audio(
         "backend": "local",
         "segments": segments,
     }
+
+
+def align_segments_to_speech_onset(
+    segments: list[dict[str, Any]],
+    audio_path: Path,
+    *,
+    backend: str = "local",
+    sample_rate: int = 16000,
+) -> list[dict[str, Any]]:
+    """Snap ASR segment start/end boundaries to actual vocal energy onset/offset.
+
+    Fixes two common dubbing sync issues without altering noisy/constant-music tracks:
+    1. Trims leading/trailing dead silence padded by VAD or cloud ASR.
+    2. Recovers slightly clipped word starts/tails (especially for LLM-estimated
+       timestamps like Gemini ASR) while strictly preventing segment overlaps.
+    """
+    if not segments or not audio_path.is_file():
+        return segments
+
+    try:
+        samples = load_pcm16_mono_wav(audio_path, expected_rate=sample_rate)
+    except Exception:
+        return segments
+
+    hop = max(1, int(round(0.010 * sample_rate)))  # 10 ms frame step
+    num_frames = samples.size // hop
+    if num_frames < 10:
+        return segments
+
+    frames = samples[: num_frames * hop].reshape(num_frames, hop)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    total_dur = float(samples.size) / float(sample_rate)
+
+    global_peak = float(np.percentile(rms, 98))
+    if global_peak < 0.008:
+        return segments
+    global_floor = float(np.percentile(rms, 20))
+
+    # Cloud LLM timestamps (Gemini) have coarser boundaries than acoustic Whisper models.
+    if backend == "gemini":
+        early_search = 0.50
+        late_search = 0.60
+        end_back_search = 0.55
+        end_fwd_search = 0.35
+    else:
+        early_search = 0.20
+        late_search = 0.45
+        end_back_search = 0.45
+        end_fwd_search = 0.18
+
+    frame_sec = float(hop) / float(sample_rate)
+    pre_roll = 0.020
+    tail_pad = 0.045
+    min_seg_dur = 0.20
+
+    def _to_frame(t: float) -> int:
+        return max(0, min(num_frames - 1, int(round(t / frame_sec))))
+
+    def _is_sustained(idx: int, thresh: float) -> bool:
+        hi = min(num_frames, idx + 3)
+        lo = max(0, hi - 3)
+        return int(np.sum(rms[lo:hi] >= thresh)) >= 2
+
+    aligned: list[dict[str, Any]] = [dict(seg) for seg in segments]
+    adjusted = 0
+
+    for i, seg in enumerate(aligned):
+        orig_s = max(0.0, float(seg.get("start", 0.0)))
+        orig_e = min(total_dur, max(orig_s, float(seg.get("end", orig_s))))
+        if orig_e - orig_s < min_seg_dur:
+            continue
+
+        prev_bound = (
+            max(0.0, float(aligned[i - 1].get("end", 0.0)) + 0.015)
+            if i > 0
+            else 0.0
+        )
+        next_bound = (
+            min(total_dur, float(aligned[i + 1].get("start", total_dur)) - 0.015)
+            if i + 1 < len(aligned)
+            else total_dur
+        )
+
+        win_lo = _to_frame(max(prev_bound, orig_s - early_search))
+        win_hi = _to_frame(min(next_bound, orig_e + end_fwd_search)) + 1
+        seg_lo = _to_frame(orig_s)
+        seg_hi = min(num_frames, _to_frame(orig_e) + 1)
+        if win_hi <= win_lo + 3 or seg_hi <= seg_lo + 2:
+            continue
+
+        win_rms = rms[win_lo:win_hi]
+        seg_rms = rms[seg_lo:seg_hi]
+        local_peak = max(
+            float(np.percentile(seg_rms, 95)),
+            float(np.percentile(win_rms, 95)) * 0.85,
+        )
+        local_floor = min(global_floor, float(np.percentile(win_rms, 15)))
+        # Skip segments drowned in steady music/noise where onset isn't separable.
+        if local_peak < max(0.012, local_floor * 2.5):
+            continue
+
+        thresh = max(local_floor * 2.2, local_peak * 0.16, 0.008)
+        soft_thresh = max(local_floor * 1.6, thresh * 0.72, 0.006)
+
+        new_s = orig_s
+        new_e = orig_e
+
+        # --- Align speech onset (start) ---
+        if not _is_sustained(seg_lo, thresh):
+            # Leading silence inside segment -> advance start to actual vocal onset.
+            scan_end = _to_frame(min(orig_e - min_seg_dur, orig_s + late_search))
+            found_onset: int | None = None
+            for f in range(seg_lo, scan_end + 1):
+                if _is_sustained(f, thresh):
+                    found_onset = f
+                    break
+            if found_onset is not None:
+                cand_s = max(prev_bound, found_onset * frame_sec - pre_roll)
+                if cand_s > orig_s + 0.025 and orig_e - cand_s >= min_seg_dur:
+                    new_s = cand_s
+        else:
+            # Voice already active right at orig_s -> pull start back to true onset.
+            scan_start = _to_frame(max(prev_bound, orig_s - early_search))
+            f = seg_lo
+            while f > scan_start and rms[f - 1] >= soft_thresh:
+                f -= 1
+            cand_s = max(prev_bound, f * frame_sec - pre_roll)
+            if cand_s < orig_s - 0.025:
+                new_s = cand_s
+
+        # --- Align speech offset (end) ---
+        end_idx = max(seg_lo, seg_hi - 1)
+        if not _is_sustained(max(0, end_idx - 2), thresh):
+            # Trailing dead silence -> tighten end closer to when actor stops talking.
+            scan_min = _to_frame(max(new_s + min_seg_dur, orig_e - end_back_search))
+            found_offset: int | None = None
+            for f in range(end_idx, scan_min - 1, -1):
+                if _is_sustained(max(0, f - 2), thresh):
+                    found_offset = f
+                    break
+            if found_offset is not None:
+                cand_e = min(next_bound, found_offset * frame_sec + tail_pad)
+                if cand_e < orig_e - 0.035 and cand_e - new_s >= min_seg_dur:
+                    new_e = cand_e
+        else:
+            # Voice still active at orig_e -> extend slightly so final syllable isn't clipped.
+            scan_max = _to_frame(min(next_bound, orig_e + end_fwd_search))
+            f = end_idx
+            while f < scan_max and rms[f + 1] >= soft_thresh:
+                f += 1
+            cand_e = min(next_bound, f * frame_sec + 0.035)
+            if cand_e > orig_e + 0.025:
+                new_e = cand_e
+
+        new_s = round(max(prev_bound, min(new_s, new_e - min_seg_dur)), 3)
+        new_e = round(min(next_bound, max(new_e, new_s + min_seg_dur)), 3)
+        if abs(new_s - orig_s) >= 0.02 or abs(new_e - orig_e) >= 0.02:
+            seg["start"] = new_s
+            seg["end"] = new_e
+            adjusted += 1
+
+    if adjusted > 0:
+        print(
+            f"[asr] Acoustic sync refined timing on {adjusted}/{len(aligned)} segment(s).",
+            file=sys.stderr,
+            flush=True,
+        )
+    return aligned

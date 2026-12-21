@@ -20,6 +20,7 @@ from pipeline.diarize import (
 )
 from pipeline.transcribe import (
     ASR_BACKENDS,
+    align_segments_to_speech_onset,
     normalize_asr_backend,
     resolve_asr_model,
     transcribe_audio,
@@ -62,6 +63,15 @@ def _transcribe_and_optionally_diarize(
 
     speaker_wav = diarize_wav_path if (diarize_wav_path and diarize_wav_path.is_file()) else wav_path
     transcript = transcribe_audio(wav_path, **transcribe_kwargs)  # type: ignore[arg-type]
+    if isinstance(transcript.get("segments"), list) and transcript["segments"]:
+        try:
+            transcript["segments"] = align_segments_to_speech_onset(
+                transcript["segments"],
+                speaker_wav,
+                backend=resolved_backend,
+            )
+        except Exception:
+            pass
     turn_genders: dict[str, str] = {}
     turn_pitches: dict[str, float] = {}
     if diarize:

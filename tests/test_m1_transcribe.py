@@ -639,3 +639,31 @@ def test_transcribe_recovers_missing_speech_from_audible_gaps(
     ]
     assert result["segments"][1]["start"] == 2.0
     assert result["segments"][1]["end"] == 3.5
+
+
+def test_align_segments_to_speech_onset_snaps_leading_trailing_silence(tmp_path: Path) -> None:
+    sr = 16000
+    t = np.linspace(0.0, 5.0, int(sr * 5.0), endpoint=False, dtype=np.float32)
+    samples = np.zeros_like(t)
+    # Actual vocal bursts: 1.35s..2.10s and 3.00s..3.85s
+    m1 = (t >= 1.35) & (t <= 2.10)
+    m2 = (t >= 3.00) & (t <= 3.85)
+    samples[m1] = 0.35 * np.sin(2.0 * np.pi * 240.0 * t[m1])
+    samples[m2] = 0.35 * np.sin(2.0 * np.pi * 280.0 * t[m2])
+    pcm16 = np.clip(samples * 32767.0, -32768, 32767).astype(np.int16)
+
+    wav_path = tmp_path / "onset.wav"
+    audio.write_pcm16_mono_wav(pcm16, wav_path, sample_rate=sr)
+
+    # Seg 0 has 350ms leading + 400ms trailing dead silence; Seg 1 clipped 120ms of speech start
+    raw_segments = [
+        {"start": 1.00, "end": 2.50, "speaker": "SPEAKER_00", "text": "Line 1"},
+        {"start": 3.12, "end": 3.70, "speaker": "SPEAKER_00", "text": "Line 2"},
+    ]
+    refined = transcribe.align_segments_to_speech_onset(raw_segments, wav_path, backend="local")
+    assert 1.28 <= refined[0]["start"] <= 1.37
+    assert 2.08 <= refined[0]["end"] <= 2.20
+    # Seg 1 start pulled back to ~2.98s and clipped tail extended to ~3.88s
+    assert 2.94 <= refined[1]["start"] <= 3.04
+    assert 3.83 <= refined[1]["end"] <= 3.94
+    assert refined[0]["end"] < refined[1]["start"]

@@ -264,3 +264,25 @@ def test_merge_real_ffmpeg_blur_and_solid_cover_region(tmp_path: Path) -> None:
         blur_region={"enabled": True, "x": 0.02, "y": 0.02, "w": 0.24, "h": 0.10, "mode": "solid"},
     )
     assert out_solid.is_file() and out_solid.stat().st_size > 0
+
+
+def test_build_merge_cmd_enforces_pts_and_bg_clock_sync() -> None:
+    replace_cmd = merge.build_merge_cmd(
+        Path("in.mp4"), Path("dub.wav"), Path("out.mp4"), bg_volume=0.0
+    )
+    assert "-avoid_negative_ts" in replace_cmd
+    assert replace_cmd[replace_cmd.index("-avoid_negative_ts") + 1] == "make_zero"
+    af_expr = replace_cmd[replace_cmd.index("-af") + 1]
+    assert "aresample=async=1:first_pts=0" in af_expr
+
+    mix_cmd = merge.build_merge_cmd(
+        Path("in.mp4"),
+        Path("dub.wav"),
+        Path("out.mp4"),
+        bg_volume=0.2,
+        duck=True,
+        video_has_audio=True,
+    )
+    fc_expr = mix_cmd[mix_cmd.index("-filter_complex") + 1]
+    assert "[0:a:0]aresample=async=1:first_pts=0,volume=0.200[bg];" in fc_expr
+    assert "aresample=async=1:first_pts=0,asplit=2[fg1][fg2];" in fc_expr

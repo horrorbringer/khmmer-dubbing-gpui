@@ -785,3 +785,31 @@ def test_edge_raw_cache_persists_partial_batch_and_skips_refetch_on_resume_or_re
     )
     assert refit_report["segment_count"] == 4
     assert downloaded_texts == []
+
+
+def test_compress_internal_silences_fits_slot_with_lower_tempo(tmp_path: Path) -> None:
+    sr = 24000
+    t = np.arange(int(sr * 0.65), dtype=np.float32) / sr
+    tone = np.clip(np.rint(12000.0 * np.sin(2.0 * np.pi * 220.0 * t)), -32768, 32767).astype(np.int16)
+    pause = np.zeros(int(sr * 0.50), dtype=np.int16)
+    # 0.65s speech + 0.50s pause + 0.65s speech = 1.80s total
+    clip_with_pause = np.concatenate([tone, pause, tone])
+
+    def paused_synth(
+        _text: str, out_wav: Path, sample_rate: int = 24000, **_kwargs: object
+    ) -> Path:
+        return audio.write_pcm16_mono_wav(clip_with_pause, out_wav, sample_rate=sample_rate)
+
+    # Slot is 1.40s: compressing internal 0.50s pause down to ~0.10s fits without heavy atempo!
+    report = tts.synthesize_segments(
+        segments=[{"start": 0.0, "end": 1.40, "km_text": "សួស្តី។ សុខសប្បាយទេ"}],
+        output_wav_path=tmp_path / "dub_pause.wav",
+        segments_dir=tmp_path / "segs_pause",
+        total_duration=2.0,
+        max_speed=1.35,
+        synthesizer_fn=paused_synth,
+    )
+    seg = report["segments"][0]
+    # Without pause compression, 1.80s -> 1.40s would need ~1.29x tempo; with compression it stays ~1.0x
+    assert seg["tempo"] <= 1.06
+    assert seg["final_tts_duration"] <= 1.45

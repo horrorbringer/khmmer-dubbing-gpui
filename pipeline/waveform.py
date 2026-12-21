@@ -56,6 +56,8 @@ def extract_video_waveform(
         "-i",
         str(resolved),
         "-vn",
+        "-af",
+        "aresample=async=1:first_pts=0",
         "-ac",
         "1",
         "-ar",

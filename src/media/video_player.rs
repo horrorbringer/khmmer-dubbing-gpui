@@ -255,6 +255,15 @@ impl VideoPlayer {
         }
     }
 
+    /// Seek and wait briefly for preroll so synchronized external audio starts in lockstep.
+    pub fn seek_and_preroll(&mut self, seconds: f64) {
+        self.pause();
+        self.seek(seconds);
+        if let Some(pipe) = &self.pipeline {
+            let _ = pipe.state(gst::ClockTime::from_mseconds(250));
+        }
+    }
+
     fn apply_seek_with_rate(&self, seconds: f64, rate: f64) -> bool {
         let Some(pipe) = &self.pipeline else {
             return false;

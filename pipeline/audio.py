@@ -166,6 +166,115 @@ def trim_wav_silence(
     return write_pcm16_mono_wav(trimmed, wav_path, sample_rate=sample_rate)
 
 
+def compress_internal_silences(
+    wav_path: Path,
+    target_duration: float,
+    threshold_db: float = -44.0,
+    min_silence_ms: float = 140.0,
+    keep_silence_ms: float = 65.0,
+) -> float:
+    """Shorten overly long internal pauses inside a TTS clip before applying atempo.
+
+    Trims only internal quiet spans (never cutting speech syllables) using smooth
+    6 ms raised-cosine crossfade splices so long Khmer sentences fit the video
+    mouth-movement slot with less artificial speed-up and tighter lip-sync.
+    Returns the resulting WAV duration in seconds.
+    """
+    with wave.open(str(wav_path), "rb") as wf:
+        if wf.getnchannels() != 1 or wf.getsampwidth() != 2:
+            return get_wav_duration(wav_path)
+        sample_rate = wf.getframerate()
+        raw = wf.readframes(wf.getnframes())
+
+    arr = np.frombuffer(raw, dtype=np.int16)
+    cur_dur = float(arr.size) / float(sample_rate) if sample_rate > 0 else 0.0
+    if arr.size == 0 or target_duration <= 0.0 or cur_dur <= target_duration * 1.02:
+        return cur_dur
+
+    hop = max(1, int(round(0.010 * sample_rate)))  # 10 ms frames
+    num_frames = arr.size // hop
+    if num_frames < 12:
+        return cur_dur
+
+    frames = arr[: num_frames * hop].reshape(num_frames, hop).astype(np.float32) / 32768.0
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    peak = float(np.max(rms)) if rms.size else 0.0
+    if peak < 1e-4:
+        return cur_dur
+
+    thresh = max(10.0 ** (threshold_db / 20.0), peak * 0.045)
+    silent = rms < thresh
+
+    min_sil_frames = max(4, int(round(min_silence_ms / 10.0)))
+    keep_sil_frames = max(2, int(round(keep_silence_ms / 10.0)))
+    if keep_sil_frames >= min_sil_frames:
+        return cur_dur
+
+    # Find internal silent runs strictly bounded by non-silent speech on both sides.
+    spans: list[tuple[int, int]] = []
+    in_run = False
+    run_start = 0
+    for idx in range(num_frames):
+        if silent[idx]:
+            if not in_run:
+                in_run = True
+                run_start = idx
+        else:
+            if in_run:
+                if run_start > 0 and (idx - run_start) >= min_sil_frames:
+                    spans.append((run_start, idx))
+                in_run = False
+
+    if not spans:
+        return cur_dur
+
+    excess_frames = max(0, int(round((cur_dur - target_duration) / 0.010)))
+    total_reducible = sum((e - s) - keep_sil_frames for s, e in spans)
+    if excess_frames <= 0 or total_reducible <= 0:
+        return cur_dur
+
+    trim_ratio = min(1.0, float(excess_frames) / float(total_reducible))
+    xfade = max(8, int(round(0.006 * sample_rate)))  # 6 ms click-free splice
+
+    chunks: list[np.ndarray] = []
+    cursor = 0
+    for s_frame, e_frame in spans:
+        reducible = (e_frame - s_frame) - keep_sil_frames
+        remove_frames = int(round(reducible * trim_ratio))
+        if remove_frames < 2:
+            continue
+        keep_total = (e_frame - s_frame) - remove_frames
+        keep_left = keep_total // 2
+        keep_right = keep_total - keep_left
+        cut_start = min(arr.size, (s_frame + keep_left) * hop)
+        cut_end = min(arr.size, (e_frame - keep_right) * hop)
+        if cut_end <= cut_start or cut_start <= cursor:
+            continue
+        chunks.append(arr[cursor:cut_start].astype(np.float32))
+        cursor = cut_end
+
+    if not chunks:
+        return cur_dur
+    chunks.append(arr[cursor:].astype(np.float32))
+
+    # Splice chunks with a short raised-cosine crossfade across each seam.
+    out = chunks[0]
+    for nxt in chunks[1:]:
+        ov = min(xfade, out.size // 4, nxt.size // 4)
+        if ov >= 4:
+            t = np.linspace(0.0, np.pi, ov, endpoint=True, dtype=np.float32)
+            fade_in = 0.5 * (1.0 - np.cos(t))
+            fade_out = 1.0 - fade_in
+            seam = out[-ov:] * fade_out + nxt[:ov] * fade_in
+            out = np.concatenate([out[:-ov], seam, nxt[ov:]])
+        else:
+            out = np.concatenate([out, nxt])
+
+    pcm = np.clip(np.rint(out), -32768, 32767).astype(np.int16)
+    write_pcm16_mono_wav(pcm, wav_path, sample_rate=sample_rate)
+    return float(pcm.size) / float(sample_rate)
+
+
 def load_pcm16_mono_wav(audio_path: Path, expected_rate: int = 16000) -> np.ndarray:
     """Read a mono 16-bit PCM WAV file into a float32 array in [-1.0, 1.0]."""
     with wave.open(str(audio_path), "rb") as wf:
@@ -236,7 +345,7 @@ def assemble_timeline_wav(
     output_wav_path: Path,
     total_duration: float = 0.0,
     sample_rate: int = 24000,
-    fade_ms: float = 15.0,
+    fade_ms: float = 8.0,
 ) -> Path:
     """Place standardized mono PCM WAV segments onto a single silent timeline.
 

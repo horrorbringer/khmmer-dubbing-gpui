@@ -13,6 +13,14 @@ use crate::ui::widgets::{
 };
 use crate::ui::{ActiveMenu, StudioApp, TimelineDragKind, ToolsTab};
 
+const TL_MIN_ZOOM: f32 = 12.0;
+const TL_MAX_ZOOM: f32 = 240.0;
+const TL_HEADER_W: f32 = 88.0;
+const TL_RULER_H: f32 = 24.0;
+const TL_CLIPS_H: f32 = 66.0;
+const TL_WAVEFORM_H: f32 = 64.0;
+const TL_MINIMAP_H: f32 = 20.0;
+
 impl StudioApp {
     pub fn total_timeline_duration(&self) -> f64 {
         let max_seg_end = self
@@ -26,12 +34,78 @@ impl StudioApp {
             .max(16.0)
     }
 
+    pub fn follow_playhead_in_timeline(&mut self, time_sec: f64) {
+        let vp_w = f32::from(self.timeline_viewport_bounds.size.width);
+        if vp_w < 60.0 {
+            return;
+        }
+        let zoom = self.px_per_sec.clamp(TL_MIN_ZOOM, TL_MAX_ZOOM);
+        let playhead_x = (time_sec.max(0.0) as f32) * zoom;
+        let scroll_x = (-f32::from(self.timeline_scroll_handle.offset().x)).max(0.0);
+        let left_margin = 24.0_f32;
+        let right_margin = (vp_w * 0.14).clamp(36.0, 96.0);
+        if playhead_x < scroll_x + left_margin || playhead_x > scroll_x + vp_w - right_margin {
+            let max_scroll = ((self.total_timeline_duration() as f32) * zoom - vp_w).max(0.0);
+            let target = (playhead_x - vp_w * 0.22).clamp(0.0, max_scroll);
+            self.timeline_scroll_handle
+                .set_offset(point(px(-target), px(0.0)));
+        }
+    }
+
+    pub fn center_timeline_on_time(&mut self, time_sec: f64) {
+        let vp_w = f32::from(self.timeline_viewport_bounds.size.width);
+        if vp_w < 60.0 {
+            return;
+        }
+        let zoom = self.px_per_sec.clamp(TL_MIN_ZOOM, TL_MAX_ZOOM);
+        let target_x = (time_sec.max(0.0) as f32) * zoom;
+        let max_scroll = ((self.total_timeline_duration() as f32) * zoom - vp_w).max(0.0);
+        let next_scroll = (target_x - vp_w * 0.5).clamp(0.0, max_scroll);
+        self.timeline_scroll_handle
+            .set_offset(point(px(-next_scroll), px(0.0)));
+    }
+
+    pub fn zoom_timeline(
+        &mut self,
+        next_px_per_sec: f32,
+        anchor_screen_x: Option<f32>,
+        cx: &mut Context<Self>,
+    ) {
+        let old_zoom = self.px_per_sec.clamp(TL_MIN_ZOOM, TL_MAX_ZOOM);
+        let new_zoom = next_px_per_sec.clamp(TL_MIN_ZOOM, TL_MAX_ZOOM);
+        if (new_zoom - old_zoom).abs() < 0.05 {
+            return;
+        }
+        let vp_origin_x = f32::from(self.timeline_viewport_bounds.origin.x);
+        let vp_w = f32::from(self.timeline_viewport_bounds.size.width).max(200.0);
+        let old_scroll_x = (-f32::from(self.timeline_scroll_handle.offset().x)).max(0.0);
+
+        let anchor_vp_x = if let Some(sx) = anchor_screen_x {
+            (sx - vp_origin_x).clamp(0.0, vp_w)
+        } else {
+            let playhead_vp = (self.current_time as f32) * old_zoom - old_scroll_x;
+            if playhead_vp >= 0.0 && playhead_vp <= vp_w {
+                playhead_vp
+            } else {
+                vp_w * 0.5
+            }
+        };
+
+        let anchor_time = ((old_scroll_x + anchor_vp_x) / old_zoom).max(0.0);
+        let max_scroll = ((self.total_timeline_duration() as f32) * new_zoom - vp_w).max(0.0);
+        let next_scroll = (anchor_time * new_zoom - anchor_vp_x).clamp(0.0, max_scroll);
+        self.px_per_sec = new_zoom;
+        self.timeline_scroll_handle
+            .set_offset(point(px(-next_scroll), px(0.0)));
+        cx.notify();
+    }
+
     pub fn handle_global_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
         let Some(drag) = self.timeline_drag.clone() else {
             return;
         };
         let total_dur = self.total_timeline_duration();
-        let px_per_sec = self.px_per_sec.max(20.0) as f64;
+        let px_per_sec = self.px_per_sec.clamp(TL_MIN_ZOOM, TL_MAX_ZOOM) as f64;
         let alt_bypass = ev.modifiers.alt;
 
         match drag {
@@ -40,6 +114,14 @@ impl StudioApp {
                 let rel_x = f32::from(ev.position.x - b.origin.x).max(0.0) as f64;
                 let t = (rel_x / px_per_sec).clamp(0.0, total_dur);
                 self.seek_video((t * 100.0).round() / 100.0, cx);
+            }
+            TimelineDragKind::MinimapScrub => {
+                let b = self.timeline_minimap_bounds;
+                let w = f32::from(b.size.width).max(1.0);
+                let rel = ((f32::from(ev.position.x - b.origin.x)) / w).clamp(0.0, 1.0) as f64;
+                let t = ((rel * total_dur) * 100.0).round() / 100.0;
+                self.seek_video(t, cx);
+                self.center_timeline_on_time(t);
             }
             TimelineDragKind::MonitorScrub => {
                 let b = self.scrubber_bounds;
@@ -150,12 +232,12 @@ impl StudioApp {
         idx: usize,
         alt_bypass: bool,
     ) -> (f64, Option<f64>) {
-        let rounded = (raw_time * 10.0).round() / 10.0;
-        if alt_bypass {
-            return (rounded, None);
+        let fine = (raw_time * 20.0).round() / 20.0; // 50ms precision
+        if !self.timeline_snap || alt_bypass {
+            return (fine, None);
         }
-        let threshold = (10.0 / self.px_per_sec.max(20.0) as f64).min(0.2);
-        let mut targets = vec![self.current_time];
+        let threshold = (10.0 / self.px_per_sec.clamp(TL_MIN_ZOOM, TL_MAX_ZOOM) as f64).min(0.22);
+        let mut targets = vec![0.0, self.current_time];
         if idx > 0 {
             if let Some(prev) = self.segments.get(idx - 1) {
                 targets.push(prev.end);
@@ -165,6 +247,10 @@ impl StudioApp {
         if let Some(nxt) = self.segments.get(idx + 1) {
             targets.push(nxt.start);
             targets.push(((nxt.start - 0.05).max(0.0) * 100.0).round() / 100.0);
+        }
+        for r in &self.cut_ranges {
+            targets.push(r.start);
+            targets.push(r.end);
         }
         let mut best: Option<f64> = None;
         let mut best_dist = threshold;
@@ -177,7 +263,7 @@ impl StudioApp {
         }
         match best {
             Some(t) => (((t * 100.0).round() / 100.0), Some(t)),
-            None => (rounded, None),
+            None => (fine, None),
         }
     }
 
@@ -1451,8 +1537,11 @@ impl StudioApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let total_dur = self.total_timeline_duration();
-        let px_per_sec = self.px_per_sec.clamp(20.0, 160.0);
-        let track_width = ((total_dur as f32) * px_per_sec).ceil().max(640.0);
+        let px_per_sec = self.px_per_sec.clamp(TL_MIN_ZOOM, TL_MAX_ZOOM);
+        let measured_vp_w = f32::from(self.timeline_viewport_bounds.size.width).max(640.0);
+        let media_width = ((total_dur as f32) * px_per_sec).ceil();
+        let track_width = media_width.max(measured_vp_w);
+        let max_ruler_sec = ((track_width / px_per_sec).ceil() as f64).max(total_dur);
         let playhead_x = (self.current_time as f32) * px_per_sec;
         let speakers = self.script_metrics().speakers;
         let has_segments = !self.segments.is_empty();
@@ -1460,33 +1549,151 @@ impl StudioApp {
 
         // Viewport culling window (with overscan so scrolling feels seamless)
         let scroll_x = (-f32::from(self.timeline_scroll_handle.offset().x)).max(0.0);
-        let viewport_w = f32::from(self.timeline_viewport_bounds.size.width).max(1100.0);
-        let overscan = 240.0_f32;
+        let viewport_w = measured_vp_w;
+        let overscan = 260.0_f32;
         let vis_left = (scroll_x - overscan).max(0.0);
         let vis_right = (scroll_x + viewport_w + overscan).min(track_width);
 
-        let tick_step: usize = if px_per_sec >= 85.0 {
-            1
-        } else if px_per_sec >= 45.0 {
-            2
-        } else if px_per_sec >= 24.0 {
-            5
+        // Adaptive major tick interval + subdivisions
+        let (tick_step, sub_divs): (usize, usize) = if px_per_sec >= 140.0 {
+            (1, 4) // major 1s, minor 0.25s
+        } else if px_per_sec >= 80.0 {
+            (1, 2) // major 1s, minor 0.5s
+        } else if px_per_sec >= 42.0 {
+            (2, 4) // major 2s, minor 0.5s
+        } else if px_per_sec >= 22.0 {
+            (5, 5) // major 5s, minor 1s
         } else {
-            10
+            (10, 5) // major 10s, minor 2s
         };
 
+        let first_tick = (((vis_left / px_per_sec).floor() as usize) / tick_step) * tick_step;
+
         let peaks = self.waveform_peaks.clone();
+        let wf_dur = if self.waveform_duration > 0.05 {
+            self.waveform_duration
+        } else if self.video_duration > 0.05 {
+            self.video_duration
+        } else {
+            total_dur
+        };
         let wf_color = p.waveform;
+        let wf_muted = self.bg_volume <= 0.001;
+        let is_dark = p.is_dark;
+        let primary_color = p.primary;
+        let playhead_color = p.playhead;
+        let cut_fill = p.cut_fill;
         let grid_color = p.border;
         let ruler_text = p.text_dim;
+
+        // Active clip range (highlighted gently across waveform lane for visual lip-sync alignment)
+        let active_clip_range: Option<(f32, f32)> = self.active_index.and_then(|idx| {
+            self.segments
+                .get(idx)
+                .map(|s| ((s.start.max(0.0) as f32) * px_per_sec, (s.end.max(s.start) as f32) * px_per_sec))
+        });
+
+        // --- 1. Precision Ruler (GPU major + minor ticks + culled timecodes) ---
+        let ruler_tick_canvas = canvas(
+            |_bounds, _window, _cx| {},
+            move |bounds, _, window, _cx| {
+                let h = f32::from(bounds.size.height);
+                let major_col = color_with_alpha(if is_dark { 0xa1a1aa } else { 0x64748b }, 0.42);
+                let minor_col = color_with_alpha(if is_dark { 0x71717a } else { 0x94a3b8 }, 0.28);
+                let mut gt = first_tick;
+                while (gt as f64) <= max_ruler_sec {
+                    let rx = (gt as f32) * px_per_sec;
+                    if rx > vis_right {
+                        break;
+                    }
+                    let gx = bounds.origin.x + px(rx);
+                    window.paint_quad(fill(
+                        Bounds::new(point(gx, bounds.origin.y + px(h - 9.0)), size(px(1.0), px(9.0))),
+                        major_col,
+                    ));
+                    if sub_divs > 1 {
+                        let sub_step = (tick_step as f32) * px_per_sec / (sub_divs as f32);
+                        for s in 1..sub_divs {
+                            let sx = rx + (s as f32) * sub_step;
+                            if sx > vis_right || sx > track_width {
+                                break;
+                            }
+                            let tick_h = if sub_divs == 4 && s == 2 { 6.0 } else { 4.0 };
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(bounds.origin.x + px(sx), bounds.origin.y + px(h - tick_h)),
+                                    size(px(1.0), px(tick_h)),
+                                ),
+                                minor_col,
+                            ));
+                        }
+                    }
+                    gt += tick_step;
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
+
+        let mut ruler = div()
+            .relative()
+            .w(px(track_width))
+            .h(px(TL_RULER_H))
+            .border_b_1()
+            .border_color(p.border)
+            .bg(p.bg_root)
+            .child(ruler_tick_canvas);
+
+        let mut t = first_tick;
+        while (t as f64) <= max_ruler_sec {
+            let x = (t as f32) * px_per_sec;
+            if x > vis_right {
+                break;
+            }
+            ruler = ruler.child(
+                div()
+                    .absolute()
+                    .left(px(x + 4.0))
+                    .top(px(3.0))
+                    .font_family(MONO_FONT_FAMILY)
+                    .text_size(px(9.5))
+                    .text_color(ruler_text)
+                    .child(format_ruler_time(t as f64)),
+            );
+            t += tick_step;
+        }
+
+        // --- 2. A1 · DUB Clips Lane (with grid canvas + Premiere NLE clip blocks) ---
+        let clips_grid_canvas = canvas(
+            |_bounds, _window, _cx| {},
+            move |bounds, _, window, _cx| {
+                let grid_col = color_with_alpha(if is_dark { 0x71717a } else { 0x94a3b8 }, 0.14);
+                let mut gt = first_tick;
+                while (gt as f64) <= max_ruler_sec {
+                    let rx = (gt as f32) * px_per_sec;
+                    if rx > vis_right {
+                        break;
+                    }
+                    let gx = bounds.origin.x + px(rx);
+                    window.paint_quad(fill(
+                        Bounds::new(point(gx, bounds.origin.y), size(px(1.0), bounds.size.height)),
+                        grid_col,
+                    ));
+                    gt += tick_step;
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
 
         let mut clips_lane = div()
             .relative()
             .w(px(track_width))
-            .h(px(62.0))
+            .h(px(TL_CLIPS_H))
             .bg(p.bg_elevated)
-            .border_y_1()
-            .border_color(p.border);
+            .border_b_1()
+            .border_color(p.border)
+            .child(clips_grid_canvas);
 
         if self.segments.is_empty() {
             clips_lane = clips_lane.child(
@@ -1495,14 +1702,14 @@ impl StudioApp {
                     .flex()
                     .items_center()
                     .px(px(14.0))
-                    .text_size(px(12.0))
+                    .text_size(px(11.5))
                     .text_color(p.text_dim)
-                    .child("Run \"Create Transcript\" or load JSON to populate interactive timeline clips"),
+                    .child("Run \"Create Transcript\" or load JSON to populate interactive Khmer dubbing clips"),
             );
         } else {
             for (idx, seg) in self.segments.iter().enumerate() {
                 let left = (seg.start.max(0.0) as f32) * px_per_sec;
-                let width = (((seg.end - seg.start).max(0.0) as f32) * px_per_sec).max(24.0);
+                let width = (((seg.end - seg.start).max(0.0) as f32) * px_per_sec).max(20.0);
                 // Cull clips outside visible horizontal scroll window (always keep active clip mounted)
                 let is_active = self.active_index == Some(idx);
                 if !is_active && (left + width < vis_left || left > vis_right) {
@@ -1512,7 +1719,14 @@ impl StudioApp {
                 let preview = self.preview_meta.get(&idx);
                 let warn = get_segment_warning(seg, preview, self.segments.get(idx + 1));
 
-                let clip_bg = if p.is_dark {
+                let accent_bar: Hsla = rgb(pal.border).into();
+                let clip_bg = if is_active {
+                    if p.is_dark {
+                        color_with_alpha(pal.bg_dark, (pal.bg_dark_alpha + 0.16).min(0.65))
+                    } else {
+                        color_with_alpha(pal.bg_light, (pal.bg_light_alpha + 0.14).min(0.95))
+                    }
+                } else if p.is_dark {
                     color_with_alpha(pal.bg_dark, pal.bg_dark_alpha)
                 } else {
                     color_with_alpha(pal.bg_light, pal.bg_light_alpha)
@@ -1522,7 +1736,7 @@ impl StudioApp {
                 } else if warn.is_some() {
                     p.warning
                 } else {
-                    rgb(pal.border).into()
+                    color_with_alpha(pal.border, 0.72)
                 };
                 let clip_text: Hsla = if p.is_dark {
                     rgb(pal.text_dark).into()
@@ -1542,30 +1756,49 @@ impl StudioApp {
                 let end_s = seg.end;
                 let dur_s = (end_s - start_s).max(0.2);
 
+                // Bottom TTS sync-fit indicator color
+                let fit_bar_color: Option<Hsla> = preview.map(|pr| {
+                    let slot = (end_s - start_s).max(0.1);
+                    if pr.duration > slot + 0.18 || pr.tempo > 1.45 {
+                        p.error
+                    } else if pr.tempo > 1.18 {
+                        p.warning
+                    } else {
+                        p.success
+                    }
+                });
+
+                let spk_short = seg.speaker.replace("SPEAKER_", "S");
+                let show_two_row = width >= 54.0;
+                let handle_grip = color_with_alpha(if p.is_dark { 0xffffff } else { 0x0f172a }, 0.35);
+
                 clips_lane = clips_lane.child(
                     div()
                         .id(SharedString::from(format!("tl-clip-{idx}")))
                         .absolute()
                         .left(px(left))
-                        .top(px(7.0))
+                        .top(px(6.0))
                         .w(px(width))
-                        .h(px(46.0))
-                        .rounded(px(6.0))
+                        .h(px(TL_CLIPS_H - 12.0))
+                        .rounded(px(5.0))
                         .bg(clip_bg)
-                        .border_1()
-                        .border_color(clip_border)
+                        .when(is_active, |d| d.border_2().border_color(clip_border))
+                        .when(!is_active, |d| d.border_1().border_color(clip_border))
                         .text_color(clip_text)
                         .overflow_hidden()
                         .cursor_grab()
                         .flex()
-                        .items_center()
-                        .justify_between()
+                        .items_stretch()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
                                 this.select_segment(idx, window, cx);
                                 this.seek_video(start_s, cx);
+                                if ev.click_count >= 2 && !this.running {
+                                    this.preview_segment(idx, cx);
+                                    return;
+                                }
                                 if !this.running {
                                     this.timeline_drag = Some(TimelineDragKind::Move {
                                         idx,
@@ -1577,15 +1810,19 @@ impl StudioApp {
                                 }
                             }),
                         )
-                        // Left trim handle
+                        // Left speaker accent stripe + trim handle
                         .child(
                             div()
                                 .id(SharedString::from(format!("tl-trim-l-{idx}")))
-                                .w(px(6.0))
+                                .relative()
+                                .w(px(7.0))
                                 .h_full()
                                 .flex_shrink_0()
                                 .cursor_col_resize()
-                                .hover(|s| s.bg(color_with_alpha(0xffffff, 0.25)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(color_with_alpha(0xffffff, 0.24)))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -1600,61 +1837,160 @@ impl StudioApp {
                                             });
                                         }
                                     }),
-                                ),
-                        )
-                        // Clip body text
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .px(px(3.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .when(width >= 58.0, |d| {
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top_0()
+                                        .bottom_0()
+                                        .w(px(3.0))
+                                        .bg(accent_bar),
+                                )
+                                .when(is_active, |d| {
                                     d.child(
                                         div()
+                                            .ml(px(2.0))
+                                            .w(px(1.5))
+                                            .h(px(16.0))
+                                            .rounded(px(1.0))
+                                            .bg(handle_grip),
+                                    )
+                                }),
+                        )
+                        // Clip body (Premiere two-tier header + Khmer caption + bottom fit bar)
+                        .child(
+                            div()
+                                .relative()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .px(px(3.0))
+                                .py(px(3.0))
+                                .flex()
+                                .flex_col()
+                                .justify_center()
+                                .gap(px(2.0))
+                                .when(show_two_row, |d| {
+                                    d.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .font_family(MONO_FONT_FAMILY)
+                                                            .text_size(px(9.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .opacity(0.82)
+                                                            .child(format!("#{}", idx + 1)),
+                                                    )
+                                                    .when(width >= 112.0, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .px(px(3.5))
+                                                                .rounded(px(3.0))
+                                                                .bg(color_with_alpha(
+                                                                    if p.is_dark { 0x000000 } else { 0xffffff },
+                                                                    0.28,
+                                                                ))
+                                                                .font_family(MONO_FONT_FAMILY)
+                                                                .text_size(px(8.5))
+                                                                .opacity(0.9)
+                                                                .child(spk_short.clone()),
+                                                        )
+                                                    })
+                                                    .when(width >= 82.0, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .font_family(MONO_FONT_FAMILY)
+                                                                .text_size(px(8.5))
+                                                                .opacity(0.68)
+                                                                .child(format!("{:.1}s", dur_s)),
+                                                        )
+                                                    }),
+                                            )
+                                            .when_some(
+                                                preview.filter(|pr| width >= 76.0 && pr.tempo > 1.04),
+                                                |d, pr| {
+                                                    let badge_col = if pr.tempo > 1.4 {
+                                                        p.error
+                                                    } else if pr.tempo > 1.18 {
+                                                        p.warning
+                                                    } else {
+                                                        clip_text
+                                                    };
+                                                    d.child(
+                                                        div()
+                                                            .px(px(3.5))
+                                                            .rounded(px(3.0))
+                                                            .bg(color_with_alpha(0x000000, 0.36))
+                                                            .font_family(MONO_FONT_FAMILY)
+                                                            .text_size(px(8.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(badge_col)
+                                                            .child(format!("{:.2}x", pr.tempo)),
+                                                    )
+                                                },
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(label.clone()),
+                                    )
+                                })
+                                .when(!show_two_row, |d| {
+                                    d.child(
+                                        div()
+                                            .w_full()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
                                             .font_family(MONO_FONT_FAMILY)
                                             .text_size(px(9.5))
-                                            .opacity(0.75)
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .child(format!("#{}", idx + 1)),
                                     )
                                 })
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .whitespace_nowrap()
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(label),
-                                )
-                                .when_some(
-                                    preview.filter(|pr| width >= 88.0 && pr.tempo > 1.05),
-                                    |d, pr| {
-                                        d.child(
-                                            div()
-                                                .px(px(3.0))
-                                                .rounded(px(3.0))
-                                                .bg(color_with_alpha(0x000000, 0.35))
-                                                .font_family(MONO_FONT_FAMILY)
-                                                .text_size(px(9.5))
-                                                .child(format!("{:.1}x", pr.tempo)),
-                                        )
-                                    },
-                                ),
+                                .when_some(fit_bar_color, |d, bar_col| {
+                                    d.child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .right_0()
+                                            .bottom_0()
+                                            .h(px(2.5))
+                                            .bg(bar_col),
+                                    )
+                                }),
                         )
                         // Right trim handle
                         .child(
                             div()
                                 .id(SharedString::from(format!("tl-trim-r-{idx}")))
-                                .w(px(6.0))
+                                .w(px(7.0))
                                 .h_full()
                                 .flex_shrink_0()
                                 .cursor_col_resize()
-                                .hover(|s| s.bg(color_with_alpha(0xffffff, 0.25)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(color_with_alpha(0xffffff, 0.24)))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -1669,49 +2005,48 @@ impl StudioApp {
                                             });
                                         }
                                     }),
-                                ),
+                                )
+                                .when(is_active, |d| {
+                                    d.child(
+                                        div()
+                                            .w(px(1.5))
+                                            .h(px(16.0))
+                                            .rounded(px(1.0))
+                                            .bg(handle_grip),
+                                    )
+                                }),
                         ),
                 );
             }
         }
 
-        // Ruler ticks row (viewport-culled)
-        let mut ruler = div()
-            .relative()
-            .w(px(track_width))
-            .h(px(22.0))
-            .border_b_1()
-            .border_color(p.border)
-            .bg(p.bg_elevated);
-        let first_tick = (((vis_left / px_per_sec).floor() as usize) / tick_step) * tick_step;
-        let mut t = first_tick;
-        while (t as f64) <= total_dur {
-            let x = (t as f32) * px_per_sec;
-            if x > vis_right {
-                break;
-            }
-            ruler = ruler.child(
-                div()
-                    .absolute()
-                    .left(px(x + 3.0))
-                    .top(px(4.0))
-                    .font_family(MONO_FONT_FAMILY)
-                    .text_size(px(10.0))
-                    .text_color(ruler_text)
-                    .child(format_ruler_time(t as f64)),
-            );
-            t += tick_step;
-        }
-
-        // GPU-painted Waveform canvas (viewport-culled)
+        // --- 3. A2 · SRC Time-Locked Dual-Tone Waveform Canvas ---
         let wf_canvas = canvas(
             |_bounds, _window, _cx| {},
             move |bounds, _, window, _cx| {
                 let w = f32::from(bounds.size.width).max(1.0);
                 let h = f32::from(bounds.size.height).max(1.0);
-                // Grid lines (culled to visible horizontal range)
+                let mid_y = f32::from(bounds.origin.y) + h / 2.0;
+
+                // Subtle active-clip time window projection onto waveform for visual voice alignment
+                if let Some((ax0, ax1)) = active_clip_range {
+                    let x0 = ax0.max(vis_left);
+                    let x1 = ax1.min(vis_right);
+                    if x1 > x0 + 1.0 {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(bounds.origin.x + px(x0), bounds.origin.y),
+                                size(px(x1 - x0), bounds.size.height),
+                            ),
+                            color_with_alpha(0x3b82f6, if is_dark { 0.11 } else { 0.08 }),
+                        ));
+                    }
+                }
+
+                // Vertical major grid lines (culled to visible horizontal range)
+                let grid_col = color_with_alpha(if is_dark { 0x71717a } else { 0x94a3b8 }, 0.15);
                 let mut gt = first_tick;
-                while (gt as f64) <= total_dur {
+                while (gt as f64) <= max_ruler_sec {
                     let rx = (gt as f32) * px_per_sec;
                     if rx > vis_right {
                         break;
@@ -1719,48 +2054,113 @@ impl StudioApp {
                     let gx = bounds.origin.x + px(rx);
                     window.paint_quad(fill(
                         Bounds::new(point(gx, bounds.origin.y), size(px(1.0), bounds.size.height)),
-                        color_with_alpha(0x71717a, 0.16),
+                        grid_col,
                     ));
                     gt += tick_step;
                 }
-                if peaks.is_empty() {
+
+                // 0 dB center axis line
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(bounds.origin.x + px(vis_left), px(mid_y)),
+                        size(px((vis_right - vis_left).max(1.0)), px(1.0)),
+                    ),
+                    color_with_alpha(if is_dark { 0xa1a1aa } else { 0x64748b }, 0.22),
+                ));
+
+                if peaks.is_empty() || wf_dur <= 0.0 {
                     return;
                 }
-                let bar_step = 3.0_f32;
-                let bar_width = 2.0_f32;
+
+                let bar_step = 2.5_f32;
+                let bar_width = 1.6_f32;
                 let bar_count = ((w / bar_step).floor() as usize).max(1);
                 let start_i = ((vis_left / bar_step).floor() as usize).min(bar_count);
                 let end_i = ((vis_right / bar_step).ceil() as usize).min(bar_count);
-                let mid_y = f32::from(bounds.origin.y) + h / 2.0;
-                let max_h = (h * 0.84).max(4.0);
+                let max_h = (h * 0.86).max(6.0);
+                let peaks_len = peaks.len() as f64;
+                let base_alpha: f32 = if wf_muted { 0.42 } else { 0.84 };
+                let core_alpha: f32 = if wf_muted { 0.56 } else { 0.96 };
+
                 for i in start_i..end_i {
-                    let from = (i * peaks.len()) / bar_count;
-                    let to = (((i + 1) * peaks.len()) / bar_count).max(from + 1).min(peaks.len());
+                    let bx_local = (i as f32) * bar_step;
+                    let t0 = (bx_local as f64) / (px_per_sec as f64);
+                    let t1 = ((bx_local + bar_step) as f64) / (px_per_sec as f64);
+                    if t0 >= wf_dur {
+                        break;
+                    }
+                    let from = ((t0 / wf_dur) * peaks_len).floor().max(0.0) as usize;
+                    let to = (((t1 / wf_dur) * peaks_len).ceil() as usize)
+                        .max(from + 1)
+                        .min(peaks.len());
+                    if from >= peaks.len() {
+                        break;
+                    }
                     let mut peak = 0.0_f64;
+                    let mut sum = 0.0_f64;
                     for &v in &peaks[from..to] {
                         if v > peak {
                             peak = v;
                         }
+                        sum += v;
                     }
+                    let avg = sum / ((to - from).max(1) as f64);
                     let bh = ((peak.clamp(0.0, 1.0) as f32) * max_h).max(2.0);
-                    let bx = f32::from(bounds.origin.x) + (i as f32) * bar_step;
-                    let by = mid_y - bh / 2.0;
+                    let core_h = ((avg.clamp(0.0, 1.0) as f32) * max_h * 0.68).max(1.5);
+                    let bx = f32::from(bounds.origin.x) + bx_local;
+                    let played = bx_local <= playhead_x;
+
+                    let outer_col = if played {
+                        Hsla {
+                            a: (base_alpha + 0.12).min(1.0),
+                            ..primary_color
+                        }
+                    } else {
+                        Hsla {
+                            a: base_alpha * 0.68,
+                            ..wf_color
+                        }
+                    };
+                    let inner_col = if played {
+                        Hsla {
+                            l: (primary_color.l + 0.12).min(0.88),
+                            a: core_alpha,
+                            ..primary_color
+                        }
+                    } else {
+                        Hsla {
+                            l: (wf_color.l + 0.08).min(0.82),
+                            a: core_alpha * 0.85,
+                            ..wf_color
+                        }
+                    };
+
                     window.paint_quad(fill(
-                        Bounds::new(point(px(bx), px(by)), size(px(bar_width), px(bh))),
-                        wf_color,
+                        Bounds::new(point(px(bx), px(mid_y - bh / 2.0)), size(px(bar_width), px(bh))),
+                        outer_col,
                     ));
+                    if bh > 5.0 {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(px(bx), px(mid_y - core_h / 2.0)),
+                                size(px(bar_width), px(core_h)),
+                            ),
+                            inner_col,
+                        ));
+                    }
                 }
             },
         )
-        .w(px(track_width))
-        .h(px(58.0));
+        .size_full();
 
-        // Main timeline canvas stack (ruler + clips + waveform + cut overlays + playhead)
+        // --- 4. Main Scrollable Track Stack ---
         let mut track_stack = div()
             .id("timeline-track-canvas")
             .relative()
             .w(px(track_width))
-            .min_h(px(144.0))
+            .min_w_full()
+            .h_full()
+            .min_h(px(TL_RULER_H + TL_CLIPS_H + TL_WAVEFORM_H))
             .flex()
             .flex_col()
             .cursor_pointer()
@@ -1769,7 +2169,7 @@ impl StudioApp {
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                     let b = this.timeline_bounds;
                     let rel_x = f32::from(ev.position.x - b.origin.x).max(0.0) as f64;
-                    let t = (rel_x / this.px_per_sec.max(20.0) as f64)
+                    let t = (rel_x / this.px_per_sec.clamp(TL_MIN_ZOOM, TL_MAX_ZOOM) as f64)
                         .clamp(0.0, this.total_timeline_duration());
                     this.seek_video((t * 100.0).round() / 100.0, cx);
                     this.timeline_drag = Some(TimelineDragKind::Scrub);
@@ -1780,7 +2180,8 @@ impl StudioApp {
             .child(
                 div()
                     .w(px(track_width))
-                    .h(px(58.0))
+                    .flex_1()
+                    .min_h(px(TL_WAVEFORM_H))
                     .bg(p.bg_panel)
                     .border_b_1()
                     .border_color(grid_color)
@@ -1813,12 +2214,24 @@ impl StudioApp {
                 div()
                     .absolute()
                     .left(px(x))
-                    .top_0()
+                    .top(px(TL_RULER_H))
                     .bottom_0()
                     .w(px(w))
                     .bg(p.cut_fill)
                     .border_x_1()
-                    .border_color(p.cut_border),
+                    .border_color(p.cut_border)
+                    .when(w >= 34.0, |d| {
+                        d.child(
+                            div()
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .font_family(MONO_FONT_FAMILY)
+                                .text_size(px(8.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.error)
+                                .child("CUT"),
+                        )
+                    }),
             );
         }
 
@@ -1848,25 +2261,363 @@ impl StudioApp {
             );
         }
 
-        // Red Playhead line + cap
+        // Live floating drag HUD pill during Move / TrimStart / TrimEnd
+        let drag_hud: Option<(f32, String)> = match self.timeline_drag {
+            Some(TimelineDragKind::Move { idx, .. })
+            | Some(TimelineDragKind::TrimStart { idx, .. })
+            | Some(TimelineDragKind::TrimEnd { idx, .. }) => self.segments.get(idx).map(|s| {
+                let x = ((s.start.max(0.0) as f32) * px_per_sec).max(4.0);
+                let text = format!(
+                    "{} → {} ({:.2}s)",
+                    format_timecode(s.start),
+                    format_timecode(s.end),
+                    (s.end - s.start).max(0.0)
+                );
+                (x, text)
+            }),
+            _ => None,
+        };
+        if let Some((hx, hud_text)) = drag_hud {
+            track_stack = track_stack.child(
+                div()
+                    .absolute()
+                    .left(px(hx))
+                    .top(px(2.0))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(p.primary)
+                    .text_color(p.primary_fg)
+                    .font_family(MONO_FONT_FAMILY)
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .whitespace_nowrap()
+                    .child(hud_text),
+            );
+        }
+
+        // Subtle end-of-media boundary line when timeline track stretches to fill wide viewports
+        if track_width > media_width + 4.0 {
+            track_stack = track_stack.child(
+                div()
+                    .absolute()
+                    .left(px(media_width))
+                    .top(px(TL_RULER_H))
+                    .bottom_0()
+                    .w(px(1.0))
+                    .bg(p.border_bright),
+            );
+        }
+
+        // Premiere-style Playhead line + cap
         track_stack = track_stack.child(
             div()
                 .absolute()
                 .left(px(playhead_x))
                 .top_0()
                 .bottom_0()
-                .w(px(2.0))
+                .w(px(1.5))
                 .bg(p.playhead)
                 .child(
                     div()
                         .absolute()
-                        .top_0()
-                        .left(px(-4.0))
-                        .size(px(10.0))
-                        .rounded_b(px(3.0))
-                        .bg(p.playhead),
+                        .top(px(1.0))
+                        .left(px(-5.0))
+                        .w(px(11.0))
+                        .h(px(12.0))
+                        .rounded_t(px(2.0))
+                        .rounded_b(px(5.0))
+                        .bg(p.playhead)
+                        .border_1()
+                        .border_color(color_with_alpha(0xffffff, 0.35)),
                 ),
         );
+
+        // --- 5. Fixed Left Track Header Gutter (Premiere Pro style) ---
+        let src_badge_text = if self.bg_volume <= 0.001 {
+            "MUTED".to_string()
+        } else if self.remove_vocals {
+            format!("BGM {}%", (self.bg_volume * 100.0).round() as u32)
+        } else {
+            format!("BG {}%", (self.bg_volume * 100.0).round() as u32)
+        };
+        let track_headers = div()
+            .w(px(TL_HEADER_W))
+            .flex_shrink_0()
+            .bg(p.bg_elevated)
+            .border_r_1()
+            .border_color(p.border)
+            .flex()
+            .flex_col()
+            // Ruler corner cell
+            .child(
+                div()
+                    .h(px(TL_RULER_H))
+                    .px(px(8.0))
+                    .bg(p.bg_root)
+                    .border_b_1()
+                    .border_color(p.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_dim)
+                            .child("TC"),
+                    )
+                    .child(
+                        div()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(9.0))
+                            .text_color(p.text_muted)
+                            .child(format!("{}px/s", px_per_sec.round() as u32)),
+                    ),
+            )
+            // A1 · DUB Track Header
+            .child(
+                div()
+                    .relative()
+                    .h(px(TL_CLIPS_H))
+                    .pl(px(9.0))
+                    .pr(px(6.0))
+                    .border_b_1()
+                    .border_color(p.border)
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(3.0))
+                            .bg(p.primary),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .px(px(4.0))
+                                    .py(px(1.0))
+                                    .rounded(px(3.0))
+                                    .bg(p.primary_bg)
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(9.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.primary)
+                                    .child("A1"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_main)
+                                    .child("DUB"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(9.5))
+                            .text_color(p.text_dim)
+                            .child(if self.segments.is_empty() {
+                                "No clips".to_string()
+                            } else {
+                                format!("{} lines", self.segments.len())
+                            }),
+                    ),
+            )
+            // A2 · SRC Track Header (clickable mute/mix toggle!)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(TL_WAVEFORM_H))
+                    .pl(px(9.0))
+                    .pr(px(6.0))
+                    .border_b_1()
+                    .border_color(p.border)
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(3.0))
+                            .bg(if wf_muted { p.border_bright } else { p.cyan }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .px(px(4.0))
+                                    .py(px(1.0))
+                                    .rounded(px(3.0))
+                                    .bg(color_with_alpha(
+                                        if wf_muted { 0x71717a } else { 0x06b6d4 },
+                                        0.16,
+                                    ))
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(9.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if wf_muted { p.text_dim } else { p.cyan })
+                                    .child("A2"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_main)
+                                    .child("SRC"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("tl-src-mix-toggle")
+                            .cursor_pointer()
+                            .px(px(4.0))
+                            .py(px(1.5))
+                            .rounded(px(3.0))
+                            .bg(p.bg_panel)
+                            .border_1()
+                            .border_color(p.border)
+                            .hover(|s| s.border_color(p.border_bright))
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(8.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if wf_muted { p.text_dim } else { p.cyan })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.running {
+                                    if this.bg_volume <= 0.001 {
+                                        this.bg_volume = 0.15;
+                                        this.duck = true;
+                                    } else {
+                                        this.bg_volume = 0.0;
+                                    }
+                                    cx.notify();
+                                }
+                            }))
+                            .child(src_badge_text),
+                    ),
+            );
+
+        // --- 6. Full-Length Timeline Overview Minimap ---
+        let minimap_clips: Vec<(f32, f32, u32)> = self
+            .segments
+            .iter()
+            .map(|seg| {
+                let pal = get_speaker_palette(&seg.speaker, &speakers);
+                (
+                    (seg.start.max(0.0) / total_dur) as f32,
+                    (seg.end.max(seg.start) / total_dur) as f32,
+                    pal.border,
+                )
+            })
+            .collect();
+        let minimap_cuts: Vec<(f32, f32)> = self
+            .cut_ranges
+            .iter()
+            .map(|r| ((r.start / total_dur) as f32, (r.end / total_dur) as f32))
+            .collect();
+        let vp_frac_start = (scroll_x / track_width).clamp(0.0, 1.0);
+        let vp_frac_end = ((scroll_x + viewport_w) / track_width).clamp(vp_frac_start, 1.0);
+        let playhead_frac = ((self.current_time / total_dur) as f32).clamp(0.0, 1.0);
+
+        let minimap_canvas = canvas(
+            {
+                let entity = cx.entity().downgrade();
+                move |bounds, _window, cx| {
+                    if let Some(app) = entity.upgrade() {
+                        app.update(cx, |this, _| {
+                            this.timeline_minimap_bounds = bounds;
+                        });
+                    }
+                }
+            },
+            move |bounds, _, window, _cx| {
+                let w = f32::from(bounds.size.width).max(1.0);
+                let h = f32::from(bounds.size.height).max(1.0);
+
+                // Clip density ticks
+                for &(s_frac, e_frac, hex) in &minimap_clips {
+                    let x0 = s_frac * w;
+                    let cw = ((e_frac - s_frac) * w).max(1.5);
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(bounds.origin.x + px(x0), bounds.origin.y + px(5.0)),
+                            size(px(cw), px((h - 10.0).max(4.0))),
+                        ),
+                        color_with_alpha(hex, 0.78),
+                    ));
+                }
+
+                // Cut range indicators
+                for &(s_frac, e_frac) in &minimap_cuts {
+                    let x0 = s_frac * w;
+                    let cw = ((e_frac - s_frac) * w).max(2.0);
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(bounds.origin.x + px(x0), bounds.origin.y),
+                            size(px(cw), bounds.size.height),
+                        ),
+                        cut_fill,
+                    ));
+                }
+
+                // Visible viewport window bracket
+                let vx0 = vp_frac_start * w;
+                let vw = ((vp_frac_end - vp_frac_start) * w).max(14.0).min(w - vx0);
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(bounds.origin.x + px(vx0), bounds.origin.y + px(1.0)),
+                        size(px(vw), px((h - 2.0).max(4.0))),
+                    ),
+                    color_with_alpha(if is_dark { 0xffffff } else { 0x0f172a }, 0.12),
+                ));
+                // Left/right viewport edge ticks
+                let edge_col = color_with_alpha(if is_dark { 0xe4e4e7 } else { 0x334155 }, 0.55);
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(bounds.origin.x + px(vx0), bounds.origin.y + px(1.0)),
+                        size(px(1.5), px((h - 2.0).max(4.0))),
+                    ),
+                    edge_col,
+                ));
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(bounds.origin.x + px((vx0 + vw - 1.5).max(vx0)), bounds.origin.y + px(1.0)),
+                        size(px(1.5), px((h - 2.0).max(4.0))),
+                    ),
+                    edge_col,
+                ));
+
+                // Playhead needle
+                let px_x = playhead_frac * w;
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(bounds.origin.x + px(px_x), bounds.origin.y),
+                        size(px(2.0), bounds.size.height),
+                    ),
+                    playhead_color,
+                ));
+            },
+        )
+        .size_full();
 
         div()
             .size_full()
@@ -1911,14 +2662,33 @@ impl StudioApp {
                                 })),
                                 "Collapse timeline dock",
                             ))
+                            // Premiere-style blue timecode + total duration
                             .child(
                                 div()
-                                    .px(px(5.0))
-                                    .font_family(MONO_FONT_FAMILY)
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.primary)
-                                    .child(format_timecode(self.current_time)),
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(p.bg_root)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .font_family(MONO_FONT_FAMILY)
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.primary)
+                                            .child(format_timecode(self.current_time)),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(MONO_FONT_FAMILY)
+                                            .text_size(px(10.0))
+                                            .text_color(p.text_dim)
+                                            .child(format!("/ {}", format_timecode(total_dur))),
+                                    ),
                             )
                             .child(toolbar_sep(p))
                             .child(with_tooltip(
@@ -1932,8 +2702,7 @@ impl StudioApp {
                                 .h(px(22.0))
                                 .min_w(px(22.0))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.px_per_sec = (this.px_per_sec * 0.8).clamp(20.0, 160.0);
-                                    cx.notify();
+                                    this.zoom_timeline(this.px_per_sec * 0.78, None, cx);
                                 })),
                                 "Zoom out timeline (Ctrl+Scroll)",
                             ))
@@ -1948,8 +2717,7 @@ impl StudioApp {
                                 .h(px(22.0))
                                 .min_w(px(22.0))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.px_per_sec = (this.px_per_sec * 1.25).clamp(20.0, 160.0);
-                                    cx.notify();
+                                    this.zoom_timeline(this.px_per_sec * 1.28, None, cx);
                                 })),
                                 "Zoom in timeline (Ctrl+Scroll)",
                             ))
@@ -1963,19 +2731,63 @@ impl StudioApp {
                                     p,
                                 )
                                 .h(px(22.0))
-                                .px(px(7.0))
+                                .px(px(6.0))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let dur = this.total_timeline_duration().max(1.0) as f32;
                                     let avail =
                                         f32::from(this.timeline_viewport_bounds.size.width)
                                             .max(480.0)
-                                            - 24.0;
-                                    this.px_per_sec = (avail / dur).clamp(20.0, 160.0);
+                                            - 16.0;
+                                    this.px_per_sec = (avail / dur).clamp(TL_MIN_ZOOM, TL_MAX_ZOOM);
+                                    this.timeline_scroll_handle
+                                        .set_offset(point(px(0.0), px(0.0)));
                                     cx.notify();
                                 })),
                                 "Fit entire timeline duration to viewport",
                             ))
-                            .when(self.active_index.is_some(), |d| {
+                            .child(toolbar_sep(p))
+                            .child(with_tooltip(
+                                studio_btn_icon(
+                                    "tl-snap-toggle",
+                                    IconName::Crosshair,
+                                    "Snap",
+                                    if self.timeline_snap {
+                                        PillVariant::PrimaryGhost
+                                    } else {
+                                        PillVariant::Subtle
+                                    },
+                                    false,
+                                    p,
+                                )
+                                .h(px(22.0))
+                                .px(px(6.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.timeline_snap = !this.timeline_snap;
+                                    cx.notify();
+                                })),
+                                "Magnetic clip snapping (hold Alt while dragging to bypass)",
+                            ))
+                            .child(with_tooltip(
+                                studio_btn(
+                                    "tl-follow-toggle",
+                                    "Follow",
+                                    if self.timeline_follow {
+                                        PillVariant::PrimaryGhost
+                                    } else {
+                                        PillVariant::Subtle
+                                    },
+                                    false,
+                                    p,
+                                )
+                                .h(px(22.0))
+                                .px(px(6.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.timeline_follow = !this.timeline_follow;
+                                    cx.notify();
+                                })),
+                                "Auto-scroll timeline to follow playhead during playback",
+                            ))
+                            .when_some(self.active_index, |d, active_idx| {
                                 d.child(toolbar_sep(p))
                                     .child(with_tooltip(
                                         studio_btn(
@@ -1987,7 +2799,7 @@ impl StudioApp {
                                         )
                                         .font_family(MONO_FONT_FAMILY)
                                         .h(px(22.0))
-                                        .px(px(7.0))
+                                        .px(px(6.0))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.nudge_active_segment(-0.1, cx);
                                         })),
@@ -2003,7 +2815,7 @@ impl StudioApp {
                                         )
                                         .font_family(MONO_FONT_FAMILY)
                                         .h(px(22.0))
-                                        .px(px(7.0))
+                                        .px(px(6.0))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.nudge_active_segment(0.1, cx);
                                         })),
@@ -2019,13 +2831,28 @@ impl StudioApp {
                                             p,
                                         )
                                         .h(px(22.0))
-                                        .px(px(7.0))
+                                        .px(px(6.0))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             if let Some(idx) = this.active_index {
                                                 this.split_segment(idx, window, cx);
                                             }
                                         })),
                                         "Split active clip at playhead or midpoint",
+                                    ))
+                                    .child(with_tooltip(
+                                        studio_icon_btn_svg(
+                                            "tl-preview-active",
+                                            IconName::Play,
+                                            PillVariant::Subtle,
+                                            self.running,
+                                            p,
+                                        )
+                                        .h(px(22.0))
+                                        .min_w(px(22.0))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.preview_segment(active_idx, cx);
+                                        })),
+                                        "Preview Khmer voice for active clip (or double-click clip)",
                                     ))
                             }),
                     )
@@ -2116,51 +2943,165 @@ impl StudioApp {
                         )
                     }),
             )
-            // Horizontally scrollable track container (viewport measured + Ctrl/Alt+Wheel zoom)
+            // Main track body: Fixed left headers + Horizontally scrollable lanes
             .child(
                 div()
-                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .flex()
+                    .overflow_hidden()
+                    .child(track_headers)
                     .child(
-                        canvas(
-                            {
-                                let entity = cx.entity().downgrade();
-                                move |bounds, _window, cx| {
-                                    if let Some(app) = entity.upgrade() {
-                                        app.update(cx, |this, _| {
-                                            this.timeline_viewport_bounds = bounds;
-                                        });
-                                    }
-                                }
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .inset_0(),
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(
+                                canvas(
+                                    {
+                                        let entity = cx.entity().downgrade();
+                                        move |bounds, _window, cx| {
+                                            if let Some(app) = entity.upgrade() {
+                                                app.update(cx, |this, cx| {
+                                                    let prev_w = f32::from(
+                                                        this.timeline_viewport_bounds.size.width,
+                                                    );
+                                                    let next_w = f32::from(bounds.size.width);
+                                                    this.timeline_viewport_bounds = bounds;
+                                                    if (next_w - prev_w).abs() > 1.0 {
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .child(
+                                div()
+                                    .id("timeline-track-scroller")
+                                    .flex_1()
+                                    .w_full()
+                                    .h_full()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .overflow_x_scroll()
+                                    .track_scroll(&self.timeline_scroll_handle)
+                                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                                        let (dx, dy) = match ev.delta {
+                                            ScrollDelta::Pixels(pt) => {
+                                                (f32::from(pt.x), f32::from(pt.y))
+                                            }
+                                            ScrollDelta::Lines(pt) => (pt.x * 36.0, pt.y * 36.0),
+                                        };
+                                        if ev.modifiers.control
+                                            || ev.modifiers.alt
+                                            || ev.modifiers.platform
+                                        {
+                                            if dy.abs() > 0.1 {
+                                                let factor = if dy > 0.0 { 1.16 } else { 0.86 };
+                                                this.zoom_timeline(
+                                                    this.px_per_sec * factor,
+                                                    Some(f32::from(ev.position.x)),
+                                                    cx,
+                                                );
+                                            }
+                                        } else if dx.abs() < 0.1 && dy.abs() > 0.1 {
+                                            // Map plain vertical scroll wheel to smooth horizontal timeline pan
+                                            let zoom =
+                                                this.px_per_sec.clamp(TL_MIN_ZOOM, TL_MAX_ZOOM);
+                                            let vp_w = f32::from(
+                                                this.timeline_viewport_bounds.size.width,
+                                            )
+                                            .max(200.0);
+                                            let max_scroll = ((this.total_timeline_duration()
+                                                as f32)
+                                                * zoom
+                                                - vp_w)
+                                                .max(0.0);
+                                            let cur = (-f32::from(
+                                                this.timeline_scroll_handle.offset().x,
+                                            ))
+                                            .max(0.0);
+                                            let next = (cur - dy).clamp(0.0, max_scroll);
+                                            this.timeline_scroll_handle
+                                                .set_offset(point(px(-next), px(0.0)));
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(track_stack),
+                            ),
+                    ),
+            )
+            // Bottom Full-Length Timeline Overview Minimap Bar
+            .child(
+                div()
+                    .h(px(TL_MINIMAP_H))
+                    .flex_shrink_0()
+                    .bg(p.bg_root)
+                    .border_t_1()
+                    .border_color(p.border)
+                    .flex()
+                    .items_stretch()
+                    .child(
+                        div()
+                            .w(px(TL_HEADER_W))
+                            .flex_shrink_0()
+                            .px(px(8.0))
+                            .border_r_1()
+                            .border_color(p.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(8.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_dim)
+                                    .child("MAP"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(8.5))
+                                    .text_color(p.text_muted)
+                                    .child(format_ruler_time(total_dur)),
+                            ),
                     )
                     .child(
                         div()
-                            .id("timeline-track-scroller")
-                            .size_full()
-                            .overflow_x_scroll()
-                            .track_scroll(&self.timeline_scroll_handle)
-                            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                                if ev.modifiers.control || ev.modifiers.alt || ev.modifiers.platform {
-                                    let dy = match ev.delta {
-                                        ScrollDelta::Pixels(pt) => f32::from(pt.y),
-                                        ScrollDelta::Lines(pt) => pt.y * 24.0,
-                                    };
-                                    if dy.abs() > 0.1 {
-                                        let factor = if dy > 0.0 { 1.15 } else { 0.87 };
-                                        this.px_per_sec =
-                                            (this.px_per_sec * factor).clamp(20.0, 160.0);
-                                        cx.notify();
-                                    }
-                                }
-                            }))
-                            .child(track_stack),
+                            .id("timeline-minimap")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                    let b = this.timeline_minimap_bounds;
+                                    let w = f32::from(b.size.width).max(1.0);
+                                    let rel = ((f32::from(ev.position.x - b.origin.x)) / w)
+                                        .clamp(0.0, 1.0)
+                                        as f64;
+                                    let t = ((rel * this.total_timeline_duration()) * 100.0)
+                                        .round()
+                                        / 100.0;
+                                    this.seek_video(t, cx);
+                                    this.center_timeline_on_time(t);
+                                    this.timeline_drag = Some(TimelineDragKind::MinimapScrub);
+                                }),
+                            )
+                            .child(minimap_canvas),
                     ),
             )
     }

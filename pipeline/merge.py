@@ -86,18 +86,28 @@ def _build_mix_filter_complex(
     duck: bool,
     fg_filters: list[str],
 ) -> str:
-    """Build shared FFmpeg filter_complex graph for dub + background mixing."""
+    """Build shared FFmpeg filter_complex graph for dub + background mixing.
+
+    Original video audio (0:a:0) is normalized with ``aresample=async=1:first_pts=0``
+    to match the exact sample clock used by ``extract_audio`` during ASR, keeping
+    dubbed speech and original background audio sample-locked.
+    """
     fg_chain = ",".join(fg_filters) if fg_filters else "anull"
+    bg_chain = (
+        f"aresample=async=1:first_pts=0,volume={bg_volume:.3f}"
+        if bg_input == "0:a:0"
+        else f"volume={bg_volume:.3f}"
+    )
     if duck:
         return (
-            f"[{bg_input}]volume={bg_volume:.3f}[bg];"
-            f"[1:a:0]{fg_chain},aresample=async=1,asplit=2[fg1][fg2];"
+            f"[{bg_input}]{bg_chain}[bg];"
+            f"[1:a:0]{fg_chain},aresample=async=1:first_pts=0,asplit=2[fg1][fg2];"
             "[bg][fg1]sidechaincompress=threshold=0.02:ratio=6:attack=40:release=250[ducked];"
             "[ducked][fg2]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]"
         )
     return (
-        f"[{bg_input}]volume={bg_volume:.3f}[bg];"
-        f"[1:a:0]{fg_chain},aresample=async=1[fg];"
+        f"[{bg_input}]{bg_chain}[bg];"
+        f"[1:a:0]{fg_chain},aresample=async=1:first_pts=0[fg];"
         "[bg][fg]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]"
     )
 
@@ -146,7 +156,8 @@ def build_audio_mix_cmd(
     ]
 
     if bg_volume == 0.0 or (not video_has_audio and not use_external_bg):
-        audio_filter_args = ["-af", ",".join(fg_filters)] if fg_filters else []
+        replace_filters = [*fg_filters, "aresample=async=1:first_pts=0"]
+        audio_filter_args = ["-af", ",".join(replace_filters)]
         return [*base, "-map", "1:a:0", *audio_filter_args, *pcm_args]
 
     bg_input = "2:a:0" if use_external_bg else "0:a:0"
@@ -318,9 +329,8 @@ def build_merge_cmd(
             v_map = "[vmasked]"
 
         if bg_volume == 0.0 or (not video_has_audio and not use_external_bg):
-            audio_filter_args = (
-                ["-af", ",".join(fg_filters)] if fg_filters else []
-            )
+            replace_filters = [*fg_filters, "aresample=async=1:first_pts=0"]
+            audio_filter_args = ["-af", ",".join(replace_filters)]
             return [
                 *base,
                 "-filter_complex",
@@ -335,6 +345,8 @@ def build_merge_cmd(
                 "aac",
                 "-b:a",
                 "192k",
+                "-avoid_negative_ts",
+                "make_zero",
                 "-movflags",
                 "+faststart",
                 str(output_video_path),
@@ -355,6 +367,8 @@ def build_merge_cmd(
             "aac",
             "-b:a",
             "192k",
+            "-avoid_negative_ts",
+            "make_zero",
             "-movflags",
             "+faststart",
             str(output_video_path),
@@ -366,9 +380,8 @@ def build_merge_cmd(
         video_args = ["-c:v", "copy"]
 
     if bg_volume == 0.0 or (not video_has_audio and not use_external_bg):
-        audio_filter_args = (
-            ["-af", ",".join(fg_filters)] if fg_filters else []
-        )
+        replace_filters = [*fg_filters, "aresample=async=1:first_pts=0"]
+        audio_filter_args = ["-af", ",".join(replace_filters)]
         return [
             *base,
             "-map",
@@ -381,6 +394,8 @@ def build_merge_cmd(
             "aac",
             "-b:a",
             "192k",
+            "-avoid_negative_ts",
+            "make_zero",
             "-movflags",
             "+faststart",
             str(output_video_path),
@@ -402,6 +417,8 @@ def build_merge_cmd(
         "aac",
         "-b:a",
         "192k",
+        "-avoid_negative_ts",
+        "make_zero",
         "-movflags",
         "+faststart",
         str(output_video_path),

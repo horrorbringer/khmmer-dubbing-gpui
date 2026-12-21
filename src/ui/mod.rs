@@ -116,6 +116,7 @@ pub enum TimelineDragKind {
         recorded_undo: bool,
     },
     Scrub,
+    MinimapScrub,
     MonitorScrub,
     BgVolumeSlider,
     DubVolumeSlider,
@@ -200,6 +201,7 @@ pub struct StudioApp {
     pub mix_preview_loading: bool,
     pub mix_preview_playing: bool,
     pub mix_preview_saved_mute: Option<bool>,
+    pub last_mix_sync_at: Option<Instant>,
     pub tuning_row_idx: Option<usize>,
 
     // Pipeline runtime state
@@ -281,10 +283,13 @@ pub struct StudioApp {
     pub pending_cut_start: Option<f64>,
     pub cutting_video: bool,
     pub px_per_sec: f32,
+    pub timeline_snap: bool,
+    pub timeline_follow: bool,
     pub timeline_drag: Option<TimelineDragKind>,
     pub snap_guide_time: Option<f64>,
     pub timeline_bounds: Bounds<Pixels>,
     pub timeline_viewport_bounds: Bounds<Pixels>,
+    pub timeline_minimap_bounds: Bounds<Pixels>,
     pub scrubber_bounds: Bounds<Pixels>,
     pub bg_slider_bounds: Bounds<Pixels>,
     pub dub_slider_bounds: Bounds<Pixels>,
@@ -568,6 +573,7 @@ impl StudioApp {
             mix_preview_loading: false,
             mix_preview_playing: false,
             mix_preview_saved_mute: None,
+            last_mix_sync_at: None,
             tuning_row_idx: None,
             running: false,
             running_mode: None,
@@ -635,10 +641,13 @@ impl StudioApp {
             pending_cut_start: None,
             cutting_video: false,
             px_per_sec: 56.0,
+            timeline_snap: true,
+            timeline_follow: true,
             timeline_drag: None,
             snap_guide_time: None,
             timeline_bounds: Bounds::default(),
             timeline_viewport_bounds: Bounds::default(),
+            timeline_minimap_bounds: Bounds::default(),
             scrubber_bounds: Bounds::default(),
             bg_slider_bounds: Bounds::default(),
             dub_slider_bounds: Bounds::default(),
@@ -976,6 +985,10 @@ impl StudioApp {
                         }
                         if (pos - app.current_time).abs() > 0.02 {
                             app.current_time = pos;
+                            if app.is_playing && app.timeline_follow && app.timeline_drag.is_none()
+                            {
+                                app.follow_playhead_in_timeline(pos);
+                            }
                             changed = true;
                         }
                         if dur > 0.0 && (dur - app.video_duration).abs() > 0.05 {
@@ -988,10 +1001,23 @@ impl StudioApp {
                             changed = true;
                         }
 
-                        // Sync mix preview audio playing flag & restore video mute on finish
-                        if app.mix_preview_playing && !app.audio_player.is_playing() {
-                            app.stop_mix_preview_sync();
-                            changed = true;
+                        // Sync mix preview audio playing flag, drift-lock, & restore video mute on finish
+                        if app.mix_preview_playing {
+                            if !app.audio_player.is_playing() {
+                                app.stop_mix_preview_sync();
+                                changed = true;
+                            } else if app.is_playing {
+                                if let Some(audio_pos) = app.audio_player.position() {
+                                    let drift = (audio_pos - pos).abs();
+                                    let can_resync = app
+                                        .last_mix_sync_at
+                                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
+                                    if drift > 0.08 && can_resync {
+                                        app.audio_player.seek(pos);
+                                        app.last_mix_sync_at = Some(Instant::now());
+                                    }
+                                }
+                            }
                         }
 
                         // Update elapsed pipeline timer
@@ -1057,7 +1083,7 @@ impl StudioApp {
         cx.spawn(async move |this, cx| {
             let wf = cx
                 .background_executor()
-                .spawn(async move { backend::extract_waveform(&media_for_wf, 360) })
+                .spawn(async move { backend::extract_waveform(&media_for_wf, 1200) })
                 .await;
             if let Ok(res) = wf {
                 let _ = this.update(cx, |app, cx| {
@@ -1140,6 +1166,11 @@ impl StudioApp {
         }
         self.is_playing = self.video_player.toggle_play();
         if self.mix_preview_playing {
+            if self.is_playing {
+                let pos = self.video_player.position();
+                self.audio_player.seek(pos);
+                self.last_mix_sync_at = Some(Instant::now());
+            }
             self.audio_player.set_paused(!self.is_playing);
         }
         cx.notify();
@@ -1151,6 +1182,7 @@ impl StudioApp {
         self.video_player.seek(clamped);
         if self.mix_preview_playing {
             self.audio_player.seek(clamped);
+            self.last_mix_sync_at = Some(Instant::now());
         }
         self.current_time = clamped;
         cx.notify();
@@ -1159,6 +1191,7 @@ impl StudioApp {
     fn stop_mix_preview_sync(&mut self) {
         self.audio_player.stop();
         self.mix_preview_playing = false;
+        self.last_mix_sync_at = None;
         if let Some(prev_mute) = self.mix_preview_saved_mute.take() {
             self.is_muted = prev_mute;
             self.video_player.set_muted(prev_mute);
@@ -1172,6 +1205,10 @@ impl StudioApp {
     pub fn set_playback_rate(&mut self, rate: f64, cx: &mut Context<Self>) {
         self.playback_rate = rate;
         self.video_player.set_rate(rate);
+        if self.mix_preview_playing {
+            self.audio_player.set_rate(rate);
+            self.last_mix_sync_at = Some(Instant::now());
+        }
         cx.notify();
     }
 
@@ -2422,11 +2459,18 @@ impl StudioApp {
                         app.mix_preview_saved_mute = Some(app.is_muted);
                         app.is_muted = true;
                         app.video_player.set_muted(true);
-                        app.video_player.seek(start_at);
+                        // Preroll both pipelines to the exact target timestamp before starting
+                        // them together so A/V start latency is near zero.
+                        app.video_player.seek_and_preroll(start_at);
                         app.current_time = start_at;
-                        match app.audio_player.play_from(&mix.output_wav, start_at) {
+                        match app
+                            .audio_player
+                            .prepare_from_with_rate(&mix.output_wav, start_at, app.playback_rate)
+                            .and_then(|()| app.audio_player.start_prepared())
+                        {
                             Ok(()) => {
                                 app.mix_preview_playing = true;
+                                app.last_mix_sync_at = Some(Instant::now());
                                 app.video_player.play();
                                 app.is_playing = app.video_player.is_playing();
                             }

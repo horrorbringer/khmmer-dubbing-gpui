@@ -51,7 +51,7 @@ def _emit_event(
         print(f"Dubbed video ready: {payload['output_video']}", flush=True)
 
 
-ASR_CACHE_VERSION = "v6_clean_speakers"
+ASR_CACHE_VERSION = "v7_acoustic_sync"
 
 
 def _get_asr_cache_path(

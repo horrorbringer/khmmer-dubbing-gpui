@@ -126,6 +126,8 @@ impl VideoPlayer {
         appsink.set_max_buffers(2);
         appsink.set_drop(true);
         appsink.set_sync(true);
+        appsink.set_qos(true);
+        appsink.set_property("max-lateness", 40_000_000i64);
 
         let slot_for_sample = Arc::clone(&self.slot);
         let slot_for_preroll = Arc::clone(&self.slot);
@@ -260,7 +262,7 @@ impl VideoPlayer {
         let pos = gst::ClockTime::from_nseconds((seconds.max(0.0) * 1_000_000_000.0) as u64);
         pipe.seek(
             rate,
-            gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
+            gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
             gst::SeekType::Set,
             pos,
             gst::SeekType::None,

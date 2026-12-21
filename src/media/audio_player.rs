@@ -34,6 +34,10 @@ impl AudioPreviewPlayer {
     }
 
     pub fn play(&mut self, path: &str) -> Result<(), String> {
+        self.play_from(path, 0.0)
+    }
+
+    pub fn play_from(&mut self, path: &str, start_sec: f64) -> Result<(), String> {
         init_gstreamer()?;
         self.stop();
 
@@ -63,12 +67,39 @@ impl AudioPreviewPlayer {
             });
         }
 
+        if start_sec > 0.05 {
+            playbin
+                .set_state(gst::State::Paused)
+                .map_err(|e| format!("Failed to prepare audio preview: {e}"))?;
+            let _ = playbin.state(gst::ClockTime::from_mseconds(400));
+            let pos = gst::ClockTime::from_nseconds((start_sec * 1_000_000_000.0) as u64);
+            let _ = playbin.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, pos);
+        }
+
         playbin
             .set_state(gst::State::Playing)
             .map_err(|e| format!("Failed to play audio preview: {e}"))?;
         self.playing.store(true, Ordering::Release);
         self.pipeline = Some(playbin);
         Ok(())
+    }
+
+    pub fn seek(&mut self, seconds: f64) {
+        if let Some(pipe) = &self.pipeline {
+            let pos = gst::ClockTime::from_nseconds((seconds.max(0.0) * 1_000_000_000.0) as u64);
+            let _ = pipe.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, pos);
+        }
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        if let Some(pipe) = &self.pipeline {
+            let target = if paused {
+                gst::State::Paused
+            } else {
+                gst::State::Playing
+            };
+            let _ = pipe.set_state(target);
+        }
     }
 
     pub fn is_playing(&self) -> bool {

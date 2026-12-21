@@ -420,8 +420,9 @@ def _compute_gap_aware_max_slot(
     end_sec: float,
     total_duration: float,
     min_pause: float = 0.12,
+    max_borrow_sec: float = 0.85,
 ) -> float:
-    """Compute max available slot duration by borrowing trailing silence safely."""
+    """Compute max available slot duration by borrowing bounded trailing silence safely."""
     next_spoken_start = _find_next_spoken_start(segments, index, start_sec, end_sec)
 
     if next_spoken_start is not None:
@@ -431,6 +432,7 @@ def _compute_gap_aware_max_slot(
     else:
         available_end = end_sec
 
+    available_end = min(available_end, end_sec + max(0.0, max_borrow_sec))
     return max(0.0, available_end - start_sec)
 
 
@@ -681,6 +683,7 @@ def _build_cache_paths(
     cache_dir.mkdir(parents=True, exist_ok=True)
     digest = _compute_segment_cache_key(
         {
+            "v": 2,
             "text": spoken_text,
             "backend": backend,
             "voice": voice,
@@ -715,6 +718,7 @@ def _build_raw_cache_path(
     raw_dir.mkdir(parents=True, exist_ok=True)
     digest = _compute_segment_cache_key(
         {
+            "v": 2,
             "text": spoken_text,
             "backend": backend,
             "voice": voice,
@@ -850,7 +854,7 @@ def _synthesize_fitted_segment(
                     )
                 except Exception:
                     pass
-        trim_wav_silence(raw_seg_wav)
+        trim_wav_silence(raw_seg_wav, pad_ms=12.0)
         raw_duration = get_wav_duration(raw_seg_wav)
         max_slot = max(slot_duration, max_slot_duration or slot_duration)
         effective_slot = slot_duration
@@ -899,6 +903,8 @@ def _synthesize_fitted_segment(
                 sample_rate=sample_rate,
                 tempo=applied_tempo,
             )
+            # Remove WSOLA/atempo trailing padding so clip stays tightly inside slot
+            trim_wav_silence(out_wav, pad_ms=12.0)
     final_duration = get_wav_duration(out_wav)
     if cache_file is not None:
         try:
@@ -1324,8 +1330,40 @@ def synthesize_segments(
 
             start_sec = job["start_sec"]
             max_slot = job["max_slot"]
+            hard_limit = job["hard_slot_limit"]
             placed_start = max(cursor_sec, start_sec)
             drift_sec = max(0.0, round(placed_start - start_sec, 3))
+
+            # Active drift recovery: if an earlier segment pushed this line late
+            # (or FFmpeg atempo overshot slightly), tighten this segment so the
+            # timeline catches back up to zero drift instead of snowballing.
+            if (
+                prevent_drift
+                and hard_limit is not None
+                and final_seg_duration > 0.25
+            ):
+                hard_end = start_sec + hard_limit
+                remaining_budget = max(0.25, hard_end - placed_start)
+                if final_seg_duration > remaining_budget + 0.03:
+                    extra_tempo = final_seg_duration / remaining_budget
+                    max_extra = max(1.0, 2.0 / max(applied_tempo, 1.0))
+                    needed = min(extra_tempo, max_extra)
+                    if needed > 1.03:
+                        tmp_tight = seg_wav.with_suffix(".tight.wav")
+                        try:
+                            convert_to_wav(
+                                seg_wav,
+                                tmp_tight,
+                                sample_rate=sample_rate,
+                                tempo=needed,
+                            )
+                            trim_wav_silence(tmp_tight, pad_ms=10.0)
+                            tmp_tight.replace(seg_wav)
+                            final_seg_duration = get_wav_duration(seg_wav)
+                            applied_tempo = round(applied_tempo * needed, 3)
+                        except Exception:
+                            tmp_tight.unlink(missing_ok=True)
+
             if drift_sec > max_drift_sec:
                 max_drift_sec = drift_sec
             cursor_sec = placed_start + final_seg_duration

@@ -156,6 +156,7 @@ pub struct StudioApp {
     pub retranslating_idx: Option<usize>,
     pub mix_preview_loading: bool,
     pub mix_preview_playing: bool,
+    pub mix_preview_saved_mute: Option<bool>,
     pub tuning_row_idx: Option<usize>,
 
     // Pipeline runtime state
@@ -284,7 +285,7 @@ impl StudioApp {
         let top_split = cx.new(|_| ResizableState::default());
         let dock_split = cx.new(|_| ResizableState::default());
 
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search source or Khmer…"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search script…"));
         let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find Khmer text…"));
         let replace_input = cx.new(|cx| InputState::new(window, cx).placeholder("Replace with…"));
         let active_km_input = cx.new(|cx| InputState::new(window, cx).placeholder("Enter Khmer dub text…"));
@@ -507,6 +508,7 @@ impl StudioApp {
             retranslating_idx: None,
             mix_preview_loading: false,
             mix_preview_playing: false,
+            mix_preview_saved_mute: None,
             tuning_row_idx: None,
             running: false,
             running_mode: None,
@@ -739,8 +741,10 @@ impl StudioApp {
             loop {
                 let tick_ms = this
                     .read_with(cx, |app, _| {
-                        if app.is_playing || app.running || app.retranslating || app.mix_preview_playing {
-                            33u64 // ~30 FPS video & live timer cadence
+                        if app.is_playing || app.mix_preview_playing {
+                            16u64 // ~60 FPS video frame lockstep with audio clock
+                        } else if app.running || app.retranslating {
+                            50u64
                         } else if !app.active_video_path().is_empty() && app.current_frame.is_none() {
                             60u64 // waiting for initial preroll frame
                         } else {
@@ -782,9 +786,9 @@ impl StudioApp {
                             changed = true;
                         }
 
-                        // Sync mix preview audio playing flag
+                        // Sync mix preview audio playing flag & restore video mute on finish
                         if app.mix_preview_playing && !app.audio_player.is_playing() {
-                            app.mix_preview_playing = false;
+                            app.stop_mix_preview_sync();
                             changed = true;
                         }
 
@@ -933,6 +937,9 @@ impl StudioApp {
             return;
         }
         self.is_playing = self.video_player.toggle_play();
+        if self.mix_preview_playing {
+            self.audio_player.set_paused(!self.is_playing);
+        }
         cx.notify();
     }
 
@@ -940,8 +947,24 @@ impl StudioApp {
         let max_d = self.video_duration.max(self.waveform_duration).max(0.1);
         let clamped = time.clamp(0.0, max_d);
         self.video_player.seek(clamped);
+        if self.mix_preview_playing {
+            self.audio_player.seek(clamped);
+        }
         self.current_time = clamped;
         cx.notify();
+    }
+
+    fn stop_mix_preview_sync(&mut self) {
+        self.audio_player.stop();
+        self.mix_preview_playing = false;
+        if let Some(prev_mute) = self.mix_preview_saved_mute.take() {
+            self.is_muted = prev_mute;
+            self.video_player.set_muted(prev_mute);
+        }
+        if self.is_playing {
+            self.video_player.pause();
+            self.is_playing = false;
+        }
     }
 
     pub fn set_playback_rate(&mut self, rate: f64, cx: &mut Context<Self>) {
@@ -2131,8 +2154,7 @@ impl StudioApp {
 
     pub fn preview_dub_mix(&mut self, cx: &mut Context<Self>) {
         if self.mix_preview_playing {
-            self.audio_player.stop();
-            self.mix_preview_playing = false;
+            self.stop_mix_preview_sync();
             cx.notify();
             return;
         }
@@ -2174,12 +2196,31 @@ impl StudioApp {
                 match res {
                     Ok(mix) => {
                         app.status_label = format!(
-                            "Playing mix preview ({:.1}s · {} lines)",
-                            mix.duration, mix.segment_count
+                            "Playing synced mix preview ({:.1}s · {} lines · max drift {:.2}s)",
+                            mix.duration, mix.segment_count, mix.max_drift_sec
                         );
-                        match app.audio_player.play(&mix.output_wav) {
-                            Ok(()) => app.mix_preview_playing = true,
-                            Err(e) => app.error_msg = e,
+                        let start_at = if app.video_duration > 0.5
+                            && app.current_time >= app.video_duration - 0.4
+                        {
+                            0.0
+                        } else {
+                            app.current_time
+                        };
+                        app.mix_preview_saved_mute = Some(app.is_muted);
+                        app.is_muted = true;
+                        app.video_player.set_muted(true);
+                        app.video_player.seek(start_at);
+                        app.current_time = start_at;
+                        match app.audio_player.play_from(&mix.output_wav, start_at) {
+                            Ok(()) => {
+                                app.mix_preview_playing = true;
+                                app.video_player.play();
+                                app.is_playing = app.video_player.is_playing();
+                            }
+                            Err(e) => {
+                                app.stop_mix_preview_sync();
+                                app.error_msg = e;
+                            }
                         }
                     }
                     Err(e) => app.error_msg = e,

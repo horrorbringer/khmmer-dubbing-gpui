@@ -51,7 +51,7 @@ impl StudioApp {
                 c
             }
             ActiveMenu::AsrBackend => {
-                let mut c = popup_card(230.0, p);
+                let mut c = popup_card(248.0, p).child(menu_header("SPEECH RECOGNITION", p));
                 for b in AsrBackend::ALL {
                     let active = self.asr_backend == b;
                     c = c.child(
@@ -69,10 +69,39 @@ impl StudioApp {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.asr_backend = b;
                             this.sync_cloud_asr_inputs(window, cx);
-                            this.active_menu = None;
+                            if b != AsrBackend::Local {
+                                this.active_menu = None;
+                            }
                             cx.notify();
                         })),
                     );
+                }
+                if self.asr_backend == AsrBackend::Local {
+                    c = c
+                        .child(div().h(px(1.0)).my(px(4.0)).bg(p.border))
+                        .child(menu_header("LOCAL WHISPER MODEL", p));
+                    for m in ASR_LOCAL_MODELS {
+                        let active = self.asr_model == m.value;
+                        let val = m.value.to_string();
+                        c = c.child(
+                            menu_row(
+                                SharedString::from(format!("am-{}", m.value)),
+                                if active {
+                                    format!("✓ {}", m.label)
+                                } else {
+                                    m.label.to_string()
+                                },
+                                false,
+                                false,
+                                p,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.asr_model = val.clone();
+                                this.active_menu = None;
+                                cx.notify();
+                            })),
+                        );
+                    }
                 }
                 c
             }
@@ -629,13 +658,14 @@ impl StudioApp {
         let fast_indices = get_fast_line_indices(&self.segments, &self.preview_meta);
         let fast_cnt = fast_indices.len();
         let has_segs = !self.segments.is_empty();
-        let has_media = !self.finished_video.is_empty() || !self.video_path.is_empty();
+        let has_video = !self.video_path.trim().is_empty();
+        let has_media = !self.finished_video.is_empty() || has_video;
 
-        popup_card(270.0, p)
+        popup_card(260.0, p)
             .child(
                 menu_row(
                     "tm-glossary",
-                    format!("📖 Glossary ({})", self.glossary_map().len()),
+                    format!("Glossary ({})", self.glossary_map().len()),
                     self.running || self.retranslating,
                     false,
                     p,
@@ -646,6 +676,21 @@ impl StudioApp {
                     cx.notify();
                 })),
             )
+            .when(has_video && has_segs, |c| {
+                c.child(
+                    menu_row(
+                        "tm-retranscribe",
+                        "↻ Re-transcribe Video (M1–M2)",
+                        self.running || self.retranslating,
+                        false,
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.active_menu = None;
+                        this.run_pipeline("prepare", cx);
+                    })),
+                )
+            })
             .child(
                 menu_row(
                     "tm-autofit",

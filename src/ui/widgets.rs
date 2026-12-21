@@ -11,6 +11,7 @@ pub enum PillVariant {
     PrimaryGhost,
     Danger,
     DangerGhost,
+    WarningGhost,
     SuccessGhost,
     Subtle,
 }
@@ -29,6 +30,7 @@ pub fn studio_btn(
         PillVariant::PrimaryGhost => (p.primary_bg, p.primary_bg, p.primary_border, p.primary),
         PillVariant::Danger => (p.error, p.error, p.error, rgb(0xffffff).into()),
         PillVariant::DangerGhost => (p.error_bg, p.error_bg, p.error_border, p.error),
+        PillVariant::WarningGhost => (p.warning_bg, p.warning_bg, p.warning_border, p.warning),
         PillVariant::SuccessGhost => (p.success_bg, p.success_bg, p.success_border, p.success),
         PillVariant::Subtle => (
             gpui_kit::transparent_black(),
@@ -75,6 +77,58 @@ pub fn studio_icon_btn(
     studio_btn(id, symbol, variant, disabled, p)
         .px(px(6.0))
         .min_w(px(26.0))
+}
+
+/// Clean borderless inline selector for toolbars (value + muted chevron).
+pub fn studio_select(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    disabled: bool,
+    p: &StudioPalette,
+) -> Stateful<Div> {
+    let hover_bg = p.bg_hover;
+    let mut el = div()
+        .id(id)
+        .h(px(26.0))
+        .px(px(7.0))
+        .rounded(px(6.0))
+        .bg(if active {
+            p.bg_hover
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if active { p.primary } else { p.text_main })
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .whitespace_nowrap()
+        .child(label.into())
+        .child(
+            div()
+                .text_size(px(10.0))
+                .text_color(if active { p.primary } else { p.text_dim })
+                .child("▾"),
+        );
+
+    if disabled {
+        el = el.opacity(0.45);
+    } else {
+        el = el.cursor_pointer().hover(move |s| s.bg(hover_bg));
+    }
+    el
+}
+
+/// Subtle 1px vertical toolbar divider.
+pub fn toolbar_sep(p: &StudioPalette) -> Div {
+    div()
+        .w(px(1.0))
+        .h(px(13.0))
+        .mx(px(2.0))
+        .bg(p.border)
+        .flex_shrink_0()
 }
 
 /// Small pill badge/tag.

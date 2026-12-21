@@ -6,7 +6,7 @@ use gpui_kit::*;
 use crate::models::*;
 use crate::theme::{color_with_alpha, StudioPalette};
 use crate::ui::widgets::{
-    studio_bar, studio_btn, studio_icon_btn, studio_tag, PillVariant,
+    studio_bar, studio_btn, studio_icon_btn, studio_select, studio_tag, toolbar_sep, PillVariant,
 };
 use crate::ui::{ActiveMenu, SettingsTab, StudioApp};
 
@@ -28,21 +28,33 @@ impl StudioApp {
             .filter(|s| !s.km_text.trim().is_empty())
             .count();
 
-        let src_lang_label = SOURCE_LANGUAGES
-            .iter()
-            .find(|(id, _)| *id == self.source_lang)
-            .map(|(_, l)| *l)
-            .unwrap_or("Auto-detect");
-        let translate_label = TRANSLATE_BACKENDS
-            .iter()
-            .find(|(id, _)| *id == self.translate_backend)
-            .map(|(_, l)| *l)
-            .unwrap_or("NLLB-200");
-        let tts_label = TTS_BACKENDS
-            .iter()
-            .find(|(id, _)| *id == self.tts_backend)
-            .map(|(_, l)| *l)
-            .unwrap_or("Edge Neural TTS");
+        let src_lang_label = match self.source_lang.as_str() {
+            "auto" => "Auto",
+            code => SOURCE_LANGUAGES
+                .iter()
+                .find(|(id, _)| *id == code)
+                .map(|(_, l)| l.split(" (").next().unwrap_or(*l))
+                .unwrap_or("Auto"),
+        };
+        let asr_short_label = match self.asr_backend {
+            AsrBackend::Local => format!("Whisper · {}", self.asr_model),
+            AsrBackend::Groq => "Groq ASR".to_string(),
+            AsrBackend::Openai => "OpenAI ASR".to_string(),
+            AsrBackend::Gemini => "Gemini ASR".to_string(),
+        };
+        let translate_short_label = match self.translate_backend.as_str() {
+            "nllb" => "NLLB",
+            "google" => "Google",
+            "llm" => "LLM",
+            "mymemory" => "MyMemory",
+            other => other,
+        };
+        let tts_short_label = match self.tts_backend.as_str() {
+            "edge" => "Edge TTS",
+            "gtts" => "gTTS",
+            "mms" => "MMS",
+            other => other,
+        };
 
         let asr_needs_key = self.asr_backend != AsrBackend::Local
             && self
@@ -61,6 +73,10 @@ impl StudioApp {
         let has_video = !self.video_path.trim().is_empty();
         let has_segments = !self.segments.is_empty();
         let has_text_embedded_subs = self.embedded_subs.iter().any(|s| s.is_text);
+        let is_filtered = !self.search_query.trim().is_empty()
+            || self.warnings_only
+            || self.speaker_filter.is_some();
+        let has_history = !self.undo_stack.is_empty() || !self.redo_stack.is_empty();
 
         div()
             .size_full()
@@ -71,11 +87,11 @@ impl StudioApp {
             .border_color(p.border)
             .rounded(px(10.0))
             .overflow_hidden()
-            // 1. ENGINE BAR
+            // 1. UNIFIED PIPELINE BAR (Source · ASR · Translate · TTS | Voices · Auto-Dub · Tools)
             .child(
                 div()
-                    .px(px(12.0))
-                    .py(px(8.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
                     .flex_shrink_0()
                     .border_b_1()
                     .border_color(p.border)
@@ -89,12 +105,12 @@ impl StudioApp {
                             .flex()
                             .items_center()
                             .flex_wrap()
-                            .gap(px(6.0))
+                            .gap(px(2.0))
                             .child(
-                                studio_btn(
+                                studio_select(
                                     "eng-src-lang",
-                                    format!("{src_lang_label} ▾"),
-                                    PillVariant::Default,
+                                    src_lang_label,
+                                    self.active_menu == Some(ActiveMenu::SourceLang),
                                     self.running,
                                     p,
                                 )
@@ -102,12 +118,12 @@ impl StudioApp {
                                     this.toggle_menu(ActiveMenu::SourceLang, cx);
                                 })),
                             )
-                            .child(studio_tag("→ Khmer", p.success, p.success_bg, p.success_border))
+                            .child(toolbar_sep(p))
                             .child(
-                                studio_btn(
+                                studio_select(
                                     "eng-asr-backend",
-                                    format!("{} ▾", self.asr_backend.label()),
-                                    PillVariant::Default,
+                                    asr_short_label,
+                                    self.active_menu == Some(ActiveMenu::AsrBackend),
                                     self.running,
                                     p,
                                 )
@@ -115,29 +131,15 @@ impl StudioApp {
                                     this.toggle_menu(ActiveMenu::AsrBackend, cx);
                                 })),
                             )
-                            .when(self.asr_backend == AsrBackend::Local, |d| {
-                                d.child(
-                                    studio_btn(
-                                        "eng-asr-model",
-                                        format!("Whisper: {} ▾", self.asr_model),
-                                        PillVariant::Default,
-                                        self.running,
-                                        p,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_menu(ActiveMenu::AsrModel, cx);
-                                    })),
-                                )
-                            })
                             .when(self.asr_backend != AsrBackend::Local, |d| {
                                 d.child(
                                     studio_btn(
                                         "eng-asr-cfg",
-                                        "ASR Key",
+                                        if asr_needs_key { "Set Key" } else { "Key" },
                                         if asr_needs_key {
-                                            PillVariant::PrimaryGhost
+                                            PillVariant::WarningGhost
                                         } else {
-                                            PillVariant::Default
+                                            PillVariant::Subtle
                                         },
                                         false,
                                         p,
@@ -150,11 +152,12 @@ impl StudioApp {
                                     })),
                                 )
                             })
+                            .child(toolbar_sep(p))
                             .child(
-                                studio_btn(
+                                studio_select(
                                     "eng-translate",
-                                    format!("{translate_label} ▾"),
-                                    PillVariant::Default,
+                                    translate_short_label,
+                                    self.active_menu == Some(ActiveMenu::TranslateBackend),
                                     self.running,
                                     p,
                                 )
@@ -166,11 +169,11 @@ impl StudioApp {
                                 d.child(
                                     studio_btn(
                                         "eng-llm-cfg",
-                                        "LLM",
+                                        if llm_needs_key { "Set Key" } else { "Config" },
                                         if llm_needs_key {
-                                            PillVariant::PrimaryGhost
+                                            PillVariant::WarningGhost
                                         } else {
-                                            PillVariant::Default
+                                            PillVariant::Subtle
                                         },
                                         false,
                                         p,
@@ -182,197 +185,40 @@ impl StudioApp {
                                         cx.notify();
                                     })),
                                 )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                studio_btn(
-                                    "eng-auto-dub",
-                                    if self.running && self.running_mode.as_deref() == Some("full") {
-                                        "Dubbing…"
-                                    } else {
-                                        "⚡ Auto-Dub"
-                                    },
-                                    PillVariant::Default,
-                                    self.running || !has_video,
-                                    p,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.run_pipeline("full", cx);
-                                })),
-                            )
-                            .when(has_segments, |d| {
-                                d.child(
-                                    studio_btn(
-                                        "eng-retranscribe",
-                                        "Re-transcribe",
-                                        PillVariant::Default,
-                                        self.running || !has_video,
-                                        p,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.run_pipeline("prepare", cx);
-                                    })),
-                                )
                             })
-                            .when(!has_segments && self.can_retry_translate, |d| {
-                                d.child(
-                                    studio_btn(
-                                        "eng-retry-translate",
-                                        "Retry Translate",
-                                        PillVariant::Primary,
-                                        self.running || !has_video,
-                                        p,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.run_pipeline("prepare", cx);
-                                    })),
-                                )
-                            }),
-                    ),
-            )
-            // 2. SCRIPT & VOICE TOOLBAR
-            .child(
-                div()
-                    .px(px(12.0))
-                    .py(px(7.0))
-                    .flex_shrink_0()
-                    .border_b_1()
-                    .border_color(p.border)
-                    .bg(p.bg_elevated)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap(px(6.0))
+                            .child(toolbar_sep(p))
                             .child(
-                                div()
-                                    .w(px(178.0))
-                                    .child(Input::new(&self.search_input).xsmall().cleanable(true)),
-                            )
-                            .child(
-                                studio_btn(
-                                    "tb-replace",
-                                    "Replace",
-                                    if self.show_replace_bar {
-                                        PillVariant::PrimaryGhost
-                                    } else {
-                                        PillVariant::Default
-                                    },
-                                    !has_segments,
-                                    p,
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if this.segments.is_empty() {
-                                        return;
-                                    }
-                                    this.show_replace_bar = !this.show_replace_bar;
-                                    if this.show_replace_bar
-                                        && this.find_text.is_empty()
-                                        && !this.search_query.trim().is_empty()
-                                    {
-                                        let q = this.search_query.trim().to_string();
-                                        this.find_text = q.clone();
-                                        this.find_input
-                                            .update(cx, |i, cx| i.set_value(q, window, cx));
-                                    }
-                                    cx.notify();
-                                })),
-                            )
-                            .child(
-                                studio_btn(
-                                    "tb-warnings",
-                                    format!("⚠ Warnings ({})", warning_indices.len()),
-                                    if self.warnings_only {
-                                        PillVariant::DangerGhost
-                                    } else {
-                                        PillVariant::Default
-                                    },
-                                    !has_segments,
-                                    p,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if !this.segments.is_empty() {
-                                        this.warnings_only = !this.warnings_only;
-                                        cx.notify();
-                                    }
-                                })),
-                            )
-                            .when(!warning_indices.is_empty(), |d| {
-                                d.child(
-                                    studio_icon_btn(
-                                        "tb-jump-warn",
-                                        "◎",
-                                        PillVariant::Default,
-                                        false,
-                                        p,
-                                    )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.jump_next_warning(window, cx);
-                                    })),
-                                )
-                            })
-                            .when(timing_issues > 0, |d| {
-                                d.child(
-                                    studio_btn(
-                                        "tb-fix-timing",
-                                        format!("Fix Timing ({timing_issues})"),
-                                        PillVariant::PrimaryGhost,
-                                        self.running,
-                                        p,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.auto_fix_timing(cx);
-                                    })),
-                                )
-                            })
-                            .when_some(self.speaker_filter.clone(), |d, spk| {
-                                let cnt = speaker_counts.get(&spk).copied().unwrap_or(0);
-                                d.child(
-                                    studio_btn(
-                                        "tb-clear-spk-filter",
-                                        format!("{spk} ({cnt}) ✕"),
-                                        PillVariant::PrimaryGhost,
-                                        false,
-                                        p,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.speaker_filter = None;
-                                        cx.notify();
-                                    })),
-                                )
-                            })
-                            .child(
-                                studio_btn(
+                                studio_select(
                                     "tb-tts-backend",
-                                    format!("{tts_label} ▾"),
-                                    PillVariant::Default,
+                                    tts_short_label,
+                                    self.active_menu == Some(ActiveMenu::TtsBackend),
                                     self.running,
                                     p,
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_menu(ActiveMenu::TtsBackend, cx);
                                 })),
-                            )
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
                             .when(self.tts_backend == "edge", |d| {
+                                let label = if speakers.len() > 1 {
+                                    format!("Voices ({})", speakers.len())
+                                } else {
+                                    "Voices".to_string()
+                                };
                                 d.child(
                                     studio_btn(
                                         "tb-voices-bar",
-                                        format!("Voices ({})", speakers.len()),
+                                        label,
                                         if self.show_speaker_bar {
                                             PillVariant::PrimaryGhost
                                         } else {
-                                            PillVariant::Default
+                                            PillVariant::Subtle
                                         },
                                         false,
                                         p,
@@ -382,62 +228,251 @@ impl StudioApp {
                                         cx.notify();
                                     })),
                                 )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .child(
-                                studio_icon_btn(
-                                    "tb-undo",
-                                    "↶",
-                                    PillVariant::Default,
-                                    self.running || self.retranslating || self.undo_stack.is_empty(),
-                                    p,
+                            })
+                            .when(has_video, |d| {
+                                d.child(
+                                    studio_btn(
+                                        "eng-auto-dub",
+                                        if self.running && self.running_mode.as_deref() == Some("full") {
+                                            "Dubbing…"
+                                        } else {
+                                            "Auto-Dub"
+                                        },
+                                        PillVariant::Default,
+                                        self.running,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_pipeline("full", cx);
+                                    })),
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.undo(window, cx);
-                                })),
-                            )
-                            .child(
-                                studio_icon_btn(
-                                    "tb-redo",
-                                    "↷",
-                                    PillVariant::Default,
-                                    self.running || self.retranslating || self.redo_stack.is_empty(),
-                                    p,
+                            })
+                            .when(!has_segments && self.can_retry_translate && has_video, |d| {
+                                d.child(
+                                    studio_btn(
+                                        "eng-retry-translate",
+                                        "Retry Translate",
+                                        PillVariant::Primary,
+                                        self.running,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_pipeline("prepare", cx);
+                                    })),
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.redo(window, cx);
-                                })),
-                            )
+                            })
                             .child(
-                                studio_btn(
+                                studio_select(
                                     "tb-tools-menu",
-                                    "Tools ▾",
-                                    if self.active_menu == Some(ActiveMenu::Tools) {
-                                        PillVariant::PrimaryGhost
-                                    } else {
-                                        PillVariant::Default
-                                    },
+                                    "Tools",
+                                    self.active_menu == Some(ActiveMenu::Tools),
                                     self.running,
                                     p,
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_menu(ActiveMenu::Tools, cx);
                                 })),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(p.text_dim)
-                                    .whitespace_nowrap()
-                                    .child(format!("{}/{}", filtered_rows.len(), self.segments.len())),
                             ),
                     ),
             )
+            // 2. SCRIPT FILTER & EDIT BAR (only when lines are loaded)
+            .when(has_segments, |d| {
+                d.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .flex_shrink_0()
+                        .border_b_1()
+                        .border_color(p.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .w(px(200.0))
+                                        .child(Input::new(&self.search_input).xsmall().cleanable(true)),
+                                )
+                                .child(
+                                    studio_btn(
+                                        "tb-replace",
+                                        "Replace",
+                                        if self.show_replace_bar {
+                                            PillVariant::PrimaryGhost
+                                        } else {
+                                            PillVariant::Subtle
+                                        },
+                                        false,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.show_replace_bar = !this.show_replace_bar;
+                                        if this.show_replace_bar
+                                            && this.find_text.is_empty()
+                                            && !this.search_query.trim().is_empty()
+                                        {
+                                            let q = this.search_query.trim().to_string();
+                                            this.find_text = q.clone();
+                                            this.find_input
+                                                .update(cx, |i, cx| i.set_value(q, window, cx));
+                                        }
+                                        cx.notify();
+                                    })),
+                                )
+                                .when(!warning_indices.is_empty(), |row| {
+                                    let warn_n = warning_indices.len();
+                                    let warn_label = if warn_n == 1 {
+                                        "1 warning".to_string()
+                                    } else {
+                                        format!("{warn_n} warnings")
+                                    };
+                                    row.child(
+                                        div()
+                                            .id("tb-warnings")
+                                            .h(px(26.0))
+                                            .px(px(8.0))
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .border_1()
+                                            .border_color(if self.warnings_only {
+                                                p.error_border
+                                            } else {
+                                                p.warning_border
+                                            })
+                                            .bg(if self.warnings_only {
+                                                p.error_bg
+                                            } else {
+                                                p.warning_bg
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if self.warnings_only {
+                                                p.error
+                                            } else {
+                                                p.warning
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.warnings_only = !this.warnings_only;
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .size(px(6.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(if self.warnings_only {
+                                                        p.error
+                                                    } else {
+                                                        p.warning
+                                                    }),
+                                            )
+                                            .child(warn_label),
+                                    )
+                                    .child(
+                                        studio_icon_btn(
+                                            "tb-jump-warn",
+                                            "↓",
+                                            PillVariant::Subtle,
+                                            false,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.jump_next_warning(window, cx);
+                                        })),
+                                    )
+                                })
+                                .when(timing_issues > 0, |row| {
+                                    row.child(
+                                        studio_btn(
+                                            "tb-fix-timing",
+                                            format!("Fix Timing ({timing_issues})"),
+                                            PillVariant::PrimaryGhost,
+                                            self.running,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.auto_fix_timing(cx);
+                                        })),
+                                    )
+                                })
+                                .when_some(self.speaker_filter.clone(), |row, spk| {
+                                    let cnt = speaker_counts.get(&spk).copied().unwrap_or(0);
+                                    row.child(
+                                        studio_btn(
+                                            "tb-clear-spk-filter",
+                                            format!("{spk} ({cnt}) ✕"),
+                                            PillVariant::PrimaryGhost,
+                                            false,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.speaker_filter = None;
+                                            cx.notify();
+                                        })),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .when(is_filtered, |row| {
+                                    row.child(
+                                        div()
+                                            .px(px(4.0))
+                                            .text_size(px(11.0))
+                                            .text_color(p.text_dim)
+                                            .whitespace_nowrap()
+                                            .child(format!(
+                                                "{}/{} shown",
+                                                filtered_rows.len(),
+                                                self.segments.len()
+                                            )),
+                                    )
+                                })
+                                .when(has_history, |row| {
+                                    row.child(
+                                        studio_icon_btn(
+                                            "tb-undo",
+                                            "↶",
+                                            PillVariant::Subtle,
+                                            self.running
+                                                || self.retranslating
+                                                || self.undo_stack.is_empty(),
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.undo(window, cx);
+                                        })),
+                                    )
+                                    .child(
+                                        studio_icon_btn(
+                                            "tb-redo",
+                                            "↷",
+                                            PillVariant::Subtle,
+                                            self.running
+                                                || self.retranslating
+                                                || self.redo_stack.is_empty(),
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.redo(window, cx);
+                                        })),
+                                    )
+                                }),
+                        ),
+                )
+            })
             // 3. COLLAPSIBLE FIND & REPLACE BAR
             .when(self.show_replace_bar && has_segments, |d| {
                 let (lines, hits) = count_khmer_matches(
@@ -633,27 +668,29 @@ impl StudioApp {
                         ),
                 )
             })
-            // 7. TABLE COLUMN HEADER
-            .child(
-                div()
-                    .px(px(12.0))
-                    .py(px(6.0))
-                    .flex_shrink_0()
-                    .border_b_1()
-                    .border_color(p.border)
-                    .bg(p.bg_elevated)
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_dim)
-                    .child(div().w(px(34.0)).child("#"))
-                    .child(div().w(px(108.0)).child("START / END"))
-                    .child(div().w(px(124.0)).child("SPEAKER"))
-                    .child(div().flex_1().child("DUB TEXT (KHMER)"))
-                    .child(div().w(px(96.0)).text_right().child("AUDIO")),
-            )
+            // 7. TABLE COLUMN HEADER (only when segments exist)
+            .when(has_segments, |d| {
+                d.child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(5.0))
+                        .flex_shrink_0()
+                        .border_b_1()
+                        .border_color(p.border)
+                        .bg(p.bg_elevated)
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_dim)
+                        .child(div().w(px(34.0)).child("#"))
+                        .child(div().w(px(108.0)).child("START / END"))
+                        .child(div().w(px(124.0)).child("SPEAKER"))
+                        .child(div().flex_1().child("DUB TEXT (KHMER)"))
+                        .child(div().w(px(96.0)).text_right().child("AUDIO")),
+                )
+            })
             // 8. VIRTUALIZED SCRIPT LIST OR EMPTY STATE
             .child(self.render_script_list(&filtered_rows, &speakers, p, window, cx))
             // 9. FOOTER LEGEND

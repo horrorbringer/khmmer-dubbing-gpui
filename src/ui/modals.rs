@@ -659,6 +659,10 @@ impl StudioApp {
         };
 
         let menu_content = div()
+            .id("active-menu-scroll")
+            .max_h(px(560.0))
+            .overflow_y_scroll()
+            .rounded(px(9.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(card);
 
@@ -710,7 +714,7 @@ impl StudioApp {
         let has_video = !self.video_path.trim().is_empty();
         let has_media = !self.finished_video.is_empty() || has_video;
 
-        popup_card(272.0, p)
+        popup_card(292.0, p)
             .child(
                 menu_row_icon(
                     "tm-glossary",
@@ -732,7 +736,7 @@ impl StudioApp {
                     menu_row_icon(
                         "tm-retranscribe",
                         Some(IconName::RefreshCw),
-                        "Re-transcribe Video (M1–M2)",
+                        "Re-transcribe Video (M1)",
                         false,
                         self.running || self.retranslating,
                         false,
@@ -740,7 +744,7 @@ impl StudioApp {
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.close_menu();
-                        this.run_pipeline("prepare", cx);
+                        this.run_pipeline("transcribe", cx);
                     })),
                 )
             })
@@ -895,7 +899,7 @@ impl StudioApp {
                 menu_row_icon(
                     "tm-exp-short",
                     Some(IconName::Film),
-                    "Export 9:16 Vertical Short (TikTok/Reels)",
+                    "Export 9:16 Short (TikTok/Reels)",
                     false,
                     self.running || !has_media,
                     false,
@@ -3144,7 +3148,6 @@ impl StudioApp {
 fn popup_card(width: f32, p: &StudioPalette) -> Div {
     div()
         .w(px(width))
-        .max_h(px(420.0))
         .bg(p.bg_panel)
         .border_1()
         .border_color(p.border_bright)
@@ -3153,7 +3156,7 @@ fn popup_card(width: f32, p: &StudioPalette) -> Div {
         .shadow_lg()
         .flex()
         .flex_col()
-        .gap(px(2.0))
+        .gap(px(1.5))
 }
 
 fn menu_header(title: &str, p: &StudioPalette) -> Div {

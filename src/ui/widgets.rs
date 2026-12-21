@@ -475,15 +475,16 @@ pub fn menu_row_icon(
     let mut el = div()
         .id(id)
         .w_full()
+        .flex_shrink_0()
         .px(px(9.0))
-        .py(px(6.0))
+        .py(px(4.5))
         .rounded(px(StudioTokens::RADIUS_SM))
         .bg(if active {
             p.primary_bg
         } else {
             gpui_kit::transparent_black()
         })
-        .text_size(px(12.0))
+        .text_size(px(11.5))
         .font_weight(if active {
             FontWeight::MEDIUM
         } else {

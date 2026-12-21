@@ -340,10 +340,13 @@ where
         });
     }
 
-    if mode == "prepare" && translated_json.is_none() {
-        return Err("Prepare mode finished without returning translated_json path".to_string());
+    let is_script_only = mode == "prepare" || mode == "transcribe";
+    if is_script_only && translated_json.is_none() {
+        return Err(format!(
+            "{mode} mode finished without returning translated_json path"
+        ));
     }
-    if mode != "prepare" && output_video.is_none() {
+    if !is_script_only && output_video.is_none() {
         return Err("Pipeline finished without returning output video path".to_string());
     }
 

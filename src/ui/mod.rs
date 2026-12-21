@@ -939,10 +939,10 @@ impl StudioApp {
     }
 
     pub fn live_progress_pct(&self) -> u32 {
-        let total = if self.running_mode.as_deref() == Some("prepare") {
-            2
-        } else {
-            STAGES.len() as u32
+        let total = match self.running_mode.as_deref() {
+            Some("transcribe") => 1,
+            Some("prepare") => 2,
+            _ => STAGES.len() as u32,
         };
         compute_pipeline_progress_pct(self.current_step, total, self.live_sub_fraction)
     }

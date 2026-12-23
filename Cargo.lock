@@ -3931,7 +3931,7 @@ dependencies = [
 
 [[package]]
 name = "khmer-dub-studio"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "chrono",

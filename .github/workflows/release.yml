@@ -295,13 +295,25 @@ jobs:
           } else {
             # Stagger Windows downloads so multiple runners do not hit Fastly simultaneously
             $staggerSec = if ($gstArch -eq "arm64") { 25 } else { 10 }
-            Write-Host "Waiting ${staggerSec}s before downloading GStreamer ${gstVer} (${gstArch}) from ${downloadUrl}..."
+            Write-Host "Waiting ${staggerSec}s before downloading GStreamer ${gstVer} (${gstArch})..."
             Start-Sleep -Seconds $staggerSec
 
-            $waits = @(10, 20, 30, 45, 60)
-            for ($attempt = 1; $attempt -le 6; $attempt++) {
+            $ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+            $candidateUrls = @(
+              "https://gstreamer.freedesktop.org/data/pkg/windows/${gstVer}/msvc/gstreamer-1.0-msvc-${gstArch}-${gstVer}.exe",
+              "https://gstreamer.freedesktop.org/data/pkg/windows/${gstVer}/msvc/gstreamer-1.0-msvc-${gstArch}-${gstVer}.exe?cb=${ts}a",
+              "https://gstreamer.freedesktop.org/data/pkg/windows/1.28.8/msvc/gstreamer-1.0-msvc-${gstArch}-1.28.8.exe",
+              "https://gstreamer.freedesktop.org/data/pkg/windows/1.28.9/msvc/gstreamer-1.0-msvc-${gstArch}-1.28.9.exe",
+              "https://gstreamer.freedesktop.org/data/pkg/windows/${gstVer}/msvc/gstreamer-1.0-msvc-${gstArch}-${gstVer}.exe?cb=${ts}b",
+              "https://gstreamer.freedesktop.org/data/pkg/windows/1.28.8/msvc/gstreamer-1.0-msvc-${gstArch}-1.28.8.exe?cb=${ts}c"
+            )
+            $waits = @(10, 15, 20, 30, 45)
+            $downloaded = $false
+            for ($attempt = 1; $attempt -le $candidateUrls.Count; $attempt++) {
+              $url = $candidateUrls[$attempt - 1]
+              Write-Host "Download attempt ${attempt}/$($candidateUrls.Count): ${url}"
               if (Test-Path $partPath) { Remove-Item -Force $partPath }
-              $curlArgs = @('-fsSL', '--connect-timeout', '30', '--max-time', '600', $downloadUrl, '-o', $partPath)
+              $curlArgs = @('-fsSL', '--connect-timeout', '30', '--max-time', '600', $url, '-o', $partPath)
               if ($attempt % 2 -eq 1) {
                 $curlArgs = @('--http1.1') + $curlArgs
               }
@@ -312,15 +324,18 @@ jobs:
               $ErrorActionPreference = $prevPref
               if ($rc -eq 0 -and (Test-Path $partPath) -and ((Get-Item $partPath).Length -gt 0)) {
                 Move-Item -Force $partPath $installerPath
+                $downloaded = $true
                 break
               }
               if (Test-Path $partPath) { Remove-Item -Force $partPath }
-              if ($attempt -eq 6) {
-                throw "Failed to download ${downloadUrl} after 6 attempts (curl exit ${rc})"
+              if ($attempt -lt $candidateUrls.Count) {
+                $waitSec = $waits[$attempt - 1]
+                Write-Warning "Download attempt ${attempt} failed (curl exit ${rc}); retrying in ${waitSec}s..."
+                Start-Sleep -Seconds $waitSec
               }
-              $waitSec = $waits[$attempt - 1]
-              Write-Warning "Download attempt ${attempt} failed (curl exit ${rc}); retrying in ${waitSec}s..."
-              Start-Sleep -Seconds $waitSec
+            }
+            if (-not $downloaded) {
+              throw "Failed to download GStreamer Windows installer after $($candidateUrls.Count) attempts."
             }
           }
 

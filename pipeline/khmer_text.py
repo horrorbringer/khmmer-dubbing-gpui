@@ -119,6 +119,8 @@ def normalize_khmer_tts_text(text: str) -> str:
 
     # Strip emoji / non-BMP decorative glyphs that cause Edge TTS NoAudioReceived.
     out = re.sub(r"[\U00010000-\U0010ffff\u2600-\u27BF]+", " ", out)
+    # Strip CJK/subtitle brackets & decorative quotes that introduce unnatural TTS pauses.
+    out = re.sub(r"[【】「」『』《》〈〉«»“”\"\[\]]+", " ", out)
     out = re.sub(r"\s*&\s*", " និង ", out)
     out = _DOLLAR_RE.sub(
         lambda m: f" {numeric_token_to_khmer(m.group(1) or m.group(2))}ដុល្លារ ",
@@ -139,6 +141,7 @@ def normalize_khmer_tts_text(text: str) -> str:
     out = _ACRONYM_RE.sub(lambda m: f" {_ACRONYMS[m.group(1)]} ", out)
 
     out = re.sub(r"\.\.\.|…", " ", out)
+    out = re.sub(r"([!?។]){2,}", r"\1", out)
     out = re.sub(r"(?<!\S)\.(?!\S)|(?<=\S)\.(?=\s|$)", "។", out)
     out = re.sub(r"\s+([។!?])", r"\1", out)
     out = re.sub(r"\s+", " ", out).strip()

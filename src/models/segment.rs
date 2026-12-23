@@ -376,6 +376,7 @@ pub fn merge_imported_subtitle_preserving_speakers(
 }
 
 /// Build a ready-to-paste browser LLM prompt for manual translation of `segments[start_idx..end_idx]`.
+/// Includes each line's `(Xs)` video slot duration so the translated Khmer fits naturally at 1.0x speed.
 pub fn build_manual_translate_prompt(
     segments: &[Segment],
     start_idx: usize,
@@ -384,19 +385,22 @@ pub fn build_manual_translate_prompt(
     let lo = start_idx.min(segments.len());
     let hi = end_idx.min(segments.len());
     let mut out = String::from(
-        "Translate each numbered dialogue line below into natural, concise spoken Khmer for video dubbing.\n\
+        "Translate each numbered dialogue line below into natural, conversational spoken Khmer for video dubbing.\n\
          Rules:\n\
-         - Keep the EXACT [number] prefix on every line (e.g. [1] ...).\n\
+         - Match the spoken duration shown in parentheses (e.g. 1.2s -> ~12–16 Khmer chars) so the Khmer voice syncs naturally with the video without rushing.\n\
+         - Keep the EXACT [number] prefix on every line (do NOT include the (Xs) duration in your output).\n\
+         - Use natural spoken Khmer phrasing (not stiff literal book translation), with clean Khmer punctuation (។ ? !).\n\
          - Return ONLY the numbered Khmer lines, one line per number, with no extra commentary.\n\n",
     );
     for (offset, seg) in segments[lo..hi].iter().enumerate() {
         let num = lo + offset + 1;
+        let dur = (seg.end - seg.start).max(0.2);
         let text = if !seg.source_text.trim().is_empty() {
             seg.source_text.trim()
         } else {
             seg.km_text.trim()
         };
-        out.push_str(&format!("[{num}] {text}\n"));
+        out.push_str(&format!("[{num}] ({dur:.1}s) {text}\n"));
     }
     out
 }
@@ -538,8 +542,26 @@ pub fn parse_manual_translate_reply(
     result
 }
 
+fn strip_optional_duration_prefix(s: &str) -> &str {
+    let trimmed = s.trim();
+    if let Some(after_open) = trimmed.strip_prefix('(') {
+        if let Some(close) = after_open.find(')') {
+            let inner = after_open[..close].trim();
+            if inner.ends_with('s')
+                && inner.len() <= 8
+                && inner[..inner.len() - 1]
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '.')
+            {
+                return after_open[close + 1..].trim();
+            }
+        }
+    }
+    trimmed
+}
+
 fn parse_numbered_prefix(s: &str) -> Option<(usize, &str)> {
-    // Handle "[12] text" or "[12]: text"
+    // Handle "[12] text" or "[12]: (1.4s) text"
     if let Some(after_open) = s.strip_prefix('[') {
         let close = after_open.find(']')?;
         let digits = after_open[..close].trim();
@@ -551,7 +573,7 @@ fn parse_numbered_prefix(s: &str) -> Option<(usize, &str)> {
             .trim_start_matches('*')
             .trim_start_matches([':', '.', '-', ')', ' '])
             .trim();
-        return Some((num, rest));
+        return Some((num, strip_optional_duration_prefix(rest)));
     }
     // Handle "12. text", "12) text", "12: text", "12 - text"
     let digit_len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
@@ -571,7 +593,7 @@ fn parse_numbered_prefix(s: &str) -> Option<(usize, &str)> {
     } else {
         return None;
     };
-    Some((num, rest.trim()))
+    Some((num, strip_optional_duration_prefix(rest)))
 }
 
 #[cfg(test)]
@@ -665,7 +687,7 @@ mod tests {
 
     #[test]
     fn parses_manual_browser_translation_formats() {
-        let numbered = "```text\n[1] សួស្តី!\n2. មានរឿងអី?\n**[3]** ល្អណាស់\n```";
+        let numbered = "```text\n[1] (1.2s) សួស្តី!\n2. មានរឿងអី?\n**[3]** (2.5s) ល្អណាស់\n```";
         let map = parse_manual_translate_reply(numbered, 5, 0);
         assert_eq!(map.get(&0).map(String::as_str), Some("សួស្តី!"));
         assert_eq!(map.get(&1).map(String::as_str), Some("មានរឿងអី?"));

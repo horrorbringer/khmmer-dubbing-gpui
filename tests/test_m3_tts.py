@@ -813,3 +813,19 @@ def test_compress_internal_silences_fits_slot_with_lower_tempo(tmp_path: Path) -
     # Without pause compression, 1.80s -> 1.40s would need ~1.29x tempo; with compression it stays ~1.0x
     assert seg["tempo"] <= 1.06
     assert seg["final_tts_duration"] <= 1.45
+
+
+def test_khmer_tts_normalization_strips_cjk_brackets_and_repeated_punct() -> None:
+    from pipeline.khmer_text import normalize_khmer_tts_text
+
+    assert normalize_khmer_tts_text("【សួស្តី】 មានរឿងអី???") == "សួស្តី មានរឿងអី?"
+    assert normalize_khmer_tts_text("«ល្អណាស់»!!!") == "ល្អណាស់!"
+
+
+def test_rubberband_tempo_filter_preserves_formants_when_available() -> None:
+    expr = audio._build_tempo_filter(1.25)
+    if audio._has_rubberband_filter():
+        assert "rubberband=tempo=1.2500" in expr
+        assert "formant=preserved" in expr
+    else:
+        assert "atempo=1.2500" in expr

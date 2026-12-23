@@ -699,8 +699,8 @@ def _create_whisper_model(
 DEFAULT_VAD_PARAMETERS: dict[str, Any] = {
     "threshold": 0.30,
     "min_speech_duration_ms": 150,
-    "min_silence_duration_ms": 500,
-    "speech_pad_ms": 300,
+    "min_silence_duration_ms": 450,
+    "speech_pad_ms": 180,
 }
 
 _WHISPER_HALLUCINATION_PHRASES: tuple[str, ...] = (
@@ -1183,7 +1183,17 @@ def align_segments_to_speech_onset(
     if num_frames < 10:
         return segments
 
-    frames = samples[: num_frames * hop].reshape(num_frames, hop)
+    # Zero-phase vocal-bandpass (220 Hz - 3400 Hz) strips sub-bass BGM drums and
+    # high-frequency SFX hiss so speech-onset energy locks onto human voices.
+    try:
+        spec = np.fft.rfft(samples)
+        freqs = np.fft.rfftfreq(samples.size, d=1.0 / float(sample_rate))
+        band_mask = (freqs >= 220.0) & (freqs <= 3400.0)
+        vocal_samples = np.fft.irfft(spec * band_mask, n=samples.size).astype(np.float32)
+    except Exception:
+        vocal_samples = samples
+
+    frames = vocal_samples[: num_frames * hop].reshape(num_frames, hop)
     rms = np.sqrt(np.mean(frames * frames, axis=1))
     total_dur = float(samples.size) / float(sample_rate)
 

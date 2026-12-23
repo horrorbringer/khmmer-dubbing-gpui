@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import shutil
 import subprocess
 import wave
@@ -93,6 +94,35 @@ def _build_atempo_filter(tempo: float) -> str:
     return ",".join(f"atempo={factor:.4f}" for factor in factors)
 
 
+@lru_cache(maxsize=1)
+def _has_rubberband_filter() -> bool:
+    """Return True if the system FFmpeg build includes librubberband for formant-preserving stretch."""
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        return False
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-hide_banner", "-filters"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return proc.returncode == 0 and " rubberband " in proc.stdout
+    except Exception:
+        return False
+
+
+def _build_tempo_filter(tempo: float) -> str:
+    """Build highest-quality available FFmpeg tempo filter (formant-preserving rubberband > atempo)."""
+    if 0.5 <= tempo <= 2.0 and _has_rubberband_filter():
+        return (
+            f"rubberband=tempo={tempo:.4f}:formant=preserved:"
+            "pitchq=quality:transients=crisp"
+        )
+    return _build_atempo_filter(tempo)
+
+
 def convert_to_wav(
     input_audio_path: Path,
     output_wav_path: Path,
@@ -118,7 +148,7 @@ def convert_to_wav(
         "1",
     ]
     if abs(tempo - 1.0) > 1e-3:
-        cmd.extend(["-filter:a", _build_atempo_filter(tempo)])
+        cmd.extend(["-filter:a", _build_tempo_filter(tempo)])
     cmd.append(str(output_wav_path))
 
     _run_ffmpeg(cmd, f"converting '{input_audio_path.name}' to WAV")

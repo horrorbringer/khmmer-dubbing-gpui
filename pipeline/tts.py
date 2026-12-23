@@ -690,7 +690,7 @@ def _build_cache_paths(
     cache_dir.mkdir(parents=True, exist_ok=True)
     digest = _compute_segment_cache_key(
         {
-            "v": 3,
+            "v": 4,
             "text": spoken_text,
             "backend": backend,
             "voice": voice,
@@ -885,6 +885,88 @@ def _synthesize_fitted_segment(
         ):
             comfortable_slot = (fit_source_duration / base_tempo) / 1.08
             effective_slot = min(max_slot, max(slot_duration, comfortable_slot))
+
+        # Native Edge Neural speaking-rate adaptation: for extreme overflows
+        # (>1.45x, where even formant-preserving rubberband would sound rushed),
+        # re-synthesize ONCE with Edge TTS's native neural prosody rate so fast
+        # dialogue sounds like a natural Khmer voice actor. Moderate fits (<=1.45x)
+        # stay zero-extra-network via formant-preserving rubberband.
+        if (
+            backend == "edge"
+            and synth is _synthesize_edge
+            and effective_slot > 0.25
+        ):
+            target_natural_slot = effective_slot
+            if prevent_drift and hard_slot_limit is not None and hard_slot_limit > 0.25:
+                target_natural_slot = min(target_natural_slot, hard_slot_limit)
+            needed_ratio = fit_source_duration / max(target_natural_slot, 0.25)
+            if needed_ratio > 1.45:
+                boost_pct = min(45, max(18, int(round((needed_ratio - 1.0) * 80.0))))
+                adaptive_rate = max(-25, min(50, int(round(rate_pct)) + boost_pct))
+                if adaptive_rate >= int(round(rate_pct)) + 6:
+                    fast_raw_wav = Path(tmp_dir) / "raw_fast.wav"
+                    fast_cache_path = _build_raw_cache_path(
+                        cache_dir=cache_dir,
+                        spoken_text=spoken_text,
+                        backend=backend,
+                        voice=voice,
+                        mms_model=mms_model,
+                        rate_pct=adaptive_rate,
+                        pitch_hz=pitch_hz,
+                        sample_rate=sample_rate,
+                    )
+                    try:
+                        if _is_usable_cached_wav(fast_cache_path, sample_rate):
+                            assert fast_cache_path is not None
+                            shutil.copy2(fast_cache_path, fast_raw_wav)
+                        else:
+                            fv, fp, fr = resolve_edge_voice_preset(
+                                voice, pitch_hz=pitch_hz, rate_pct=adaptive_rate
+                            )
+                            synth(
+                                spoken_text,
+                                fast_raw_wav,
+                                sample_rate=sample_rate,
+                                voice=fv,
+                                mms_model=mms_model,
+                                rate_pct=fr,
+                                pitch_hz=fp,
+                            )
+                            if fast_cache_path is not None and _is_usable_cached_wav(
+                                fast_raw_wav, sample_rate
+                            ):
+                                try:
+                                    _atomic_save_wav(
+                                        fast_raw_wav,
+                                        fast_cache_path,
+                                        sample_rate,
+                                        copy_only=True,
+                                    )
+                                except Exception:
+                                    pass
+                        if _is_usable_cached_wav(fast_raw_wav, sample_rate):
+                            trim_wav_silence(fast_raw_wav, pad_ms=10.0)
+                            fast_dur = get_wav_duration(fast_raw_wav)
+                            if slot_duration > 0.0 and fast_dur > slot_duration * 1.03:
+                                fast_dur = compress_internal_silences(
+                                    fast_raw_wav,
+                                    target_duration=slot_duration,
+                                )
+                            if 0.1 < fast_dur < fit_source_duration * 0.96:
+                                shutil.copy2(fast_raw_wav, raw_seg_wav)
+                                fit_source_duration = fast_dur
+                                # Recompute comfortable gap borrow for the faster native clip
+                                effective_slot = slot_duration
+                                if (
+                                    max_slot > slot_duration
+                                    and fit_source_duration > slot_duration * 1.05
+                                ):
+                                    effective_slot = min(
+                                        max_slot,
+                                        max(slot_duration, fit_source_duration / 1.06),
+                                    )
+                    except Exception:
+                        pass
 
         applied_tempo = base_tempo
         expected_duration = (
@@ -1414,10 +1496,31 @@ def synthesize_segments(
 
             if drift_sec > max_drift_sec:
                 max_drift_sec = drift_sec
-            cursor_sec = placed_start + final_seg_duration
+
+            # When a short Khmer exclamation has plenty of room inside a longer
+            # dialogue slot, gently center it inside the actor's speech window
+            # (up to +140ms) instead of firing early at the leading edge.
+            slot_dur = job["slot_duration"]
+            timeline_start = start_sec
+            if (
+                placed_start <= start_sec + 0.005
+                and slot_dur >= 1.2
+                and 0.15 < final_seg_duration < slot_dur * 0.65
+            ):
+                slack = slot_dur - final_seg_duration
+                nudge = min(0.14, slack * 0.18)
+                max_safe_end = (
+                    start_sec + hard_limit
+                    if hard_limit is not None
+                    else job["end_sec"]
+                )
+                if start_sec + nudge + final_seg_duration <= max_safe_end:
+                    timeline_start = round(start_sec + nudge, 3)
+
+            cursor_sec = max(placed_start, timeline_start) + final_seg_duration
 
             overflow_sec = max(0.0, round(final_seg_duration - max_slot, 3)) if max_slot > 0 else 0.0
-            timeline_entries.append((start_sec, seg_wav))
+            timeline_entries.append((timeline_start, seg_wav))
             segment_reports.append(
                 {
                     "index": idx,

@@ -62,7 +62,7 @@ def _transcribe_and_optionally_diarize(
         transcribe_kwargs["base_url"] = asr_base_url
 
     speaker_wav = diarize_wav_path if (diarize_wav_path and diarize_wav_path.is_file()) else wav_path
-    transcript = transcribe_audio(wav_path, **transcribe_kwargs)  # type: ignore[arg-type]
+    transcript = transcribe_audio(speaker_wav, **transcribe_kwargs)  # type: ignore[arg-type]
     if isinstance(transcript.get("segments"), list) and transcript["segments"]:
         try:
             transcript["segments"] = align_segments_to_speech_onset(

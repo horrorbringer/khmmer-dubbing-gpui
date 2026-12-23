@@ -295,6 +295,285 @@ pub fn split_text_near_ratio(text: &str, ratio: f64) -> (String, String) {
     )
 }
 
+/// Merge imported subtitle segments into existing transcribed segments while preserving
+/// speaker labels (`SPEAKER_00`, `SPEAKER_01`, ...), voice tuning (`rate`/`pitch`), and `source_text`.
+pub fn merge_imported_subtitle_preserving_speakers(
+    existing: &[Segment],
+    imported: &[Segment],
+) -> (Vec<Segment>, usize) {
+    if existing.is_empty() || imported.is_empty() {
+        return (imported.to_vec(), 0);
+    }
+
+    let imported_has_speakers = imported
+        .iter()
+        .any(|s| !s.speaker.is_empty() && s.speaker != "SPEAKER_00");
+    if imported_has_speakers {
+        // Subtitle already carries explicit speaker tags (e.g. ASS Actor / [SPEAKER_01]:)
+        return (imported.to_vec(), 0);
+    }
+
+    // Fast path: exact 1:1 cue count round-trip (exported SRT translated line-for-line).
+    if existing.len() == imported.len() {
+        let mut merged = existing.to_vec();
+        let mut updated = 0usize;
+        for (dst, src) in merged.iter_mut().zip(imported.iter()) {
+            let next_km = if !src.km_text.trim().is_empty() {
+                src.km_text.trim()
+            } else {
+                src.source_text.trim()
+            };
+            if !next_km.is_empty() {
+                dst.km_text = next_km.to_string();
+                updated += 1;
+            }
+        }
+        return (merged, updated);
+    }
+
+    // Fallback: align each imported cue to the existing segment with greatest timestamp overlap.
+    let mut merged = Vec::with_capacity(imported.len());
+    let mut preserved = 0usize;
+    for imp in imported {
+        let mut best_match: Option<&Segment> = None;
+        let mut best_overlap = 0.0_f64;
+        for ex in existing {
+            let ov = (imp.end.min(ex.end) - imp.start.max(ex.start)).max(0.0);
+            if ov > best_overlap {
+                best_overlap = ov;
+                best_match = Some(ex);
+            }
+        }
+        if best_match.is_none() {
+            let imp_mid = 0.5 * (imp.start + imp.end);
+            best_match = existing
+                .iter()
+                .min_by(|a, b| {
+                    let da = (0.5 * (a.start + a.end) - imp_mid).abs();
+                    let db = (0.5 * (b.start + b.end) - imp_mid).abs();
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .filter(|ex| (0.5 * (ex.start + ex.end) - imp_mid).abs() <= 1.5);
+        }
+
+        let mut seg = imp.clone();
+        if let Some(ex) = best_match {
+            seg.speaker = ex.speaker.clone();
+            if seg.source_text.trim().is_empty() {
+                seg.source_text = ex.source_text.clone();
+            }
+            if seg.rate.is_none() {
+                seg.rate = ex.rate;
+            }
+            if seg.pitch.is_none() {
+                seg.pitch = ex.pitch;
+            }
+            preserved += 1;
+        }
+        merged.push(seg);
+    }
+    (merged, preserved)
+}
+
+/// Build a ready-to-paste browser LLM prompt for manual translation of `segments[start_idx..end_idx]`.
+pub fn build_manual_translate_prompt(
+    segments: &[Segment],
+    start_idx: usize,
+    end_idx: usize,
+) -> String {
+    let lo = start_idx.min(segments.len());
+    let hi = end_idx.min(segments.len());
+    let mut out = String::from(
+        "Translate each numbered dialogue line below into natural, concise spoken Khmer for video dubbing.\n\
+         Rules:\n\
+         - Keep the EXACT [number] prefix on every line (e.g. [1] ...).\n\
+         - Return ONLY the numbered Khmer lines, one line per number, with no extra commentary.\n\n",
+    );
+    for (offset, seg) in segments[lo..hi].iter().enumerate() {
+        let num = lo + offset + 1;
+        let text = if !seg.source_text.trim().is_empty() {
+            seg.source_text.trim()
+        } else {
+            seg.km_text.trim()
+        };
+        out.push_str(&format!("[{num}] {text}\n"));
+    }
+    out
+}
+
+/// Parse pasted browser translation output (numbered `[1] ...` / `1. ...`, SRT, JSON, or plain lines)
+/// into a `0-based segment_index -> Khmer text` map.
+pub fn parse_manual_translate_reply(
+    raw: &str,
+    total_segments: usize,
+    fallback_start_idx: usize,
+) -> HashMap<usize, String> {
+    let mut result = HashMap::new();
+    if total_segments == 0 {
+        return result;
+    }
+
+    // Strip optional markdown code fences (```...```)
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return result;
+    }
+    let unfenced: String = trimmed
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("```"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let body = unfenced.trim();
+
+    // 1. JSON array or {"segments": [...]}
+    if body.starts_with('[') || body.starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
+            if let Some(arr) = val
+                .as_array()
+                .or_else(|| val.get("segments").and_then(|s| s.as_array()))
+                .or_else(|| val.get("translations").and_then(|s| s.as_array()))
+            {
+                for (pos, item) in arr.iter().enumerate() {
+                    if let Some(s) = item.as_str() {
+                        let idx = fallback_start_idx + pos;
+                        if idx < total_segments && !s.trim().is_empty() {
+                            result.insert(idx, s.trim().to_string());
+                        }
+                    } else if let Some(obj) = item.as_object() {
+                        let text = obj
+                            .get("km_text")
+                            .or_else(|| obj.get("text"))
+                            .or_else(|| obj.get("khmer"))
+                            .or_else(|| obj.get("translation"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if text.is_empty() {
+                            continue;
+                        }
+                        let idx = obj
+                            .get("index")
+                            .or_else(|| obj.get("id"))
+                            .and_then(|v| v.as_u64())
+                            .map(|n| {
+                                let n = n as usize;
+                                if n > 0 && n <= total_segments && obj.get("id").is_some() {
+                                    n - 1
+                                } else {
+                                    n
+                                }
+                            })
+                            .unwrap_or(fallback_start_idx + pos);
+                        if idx < total_segments {
+                            result.insert(idx, text.to_string());
+                        }
+                    }
+                }
+                if !result.is_empty() {
+                    return result;
+                }
+            }
+        }
+    }
+
+    // 2. SRT blocks pasted directly (contains " --> ")
+    if body.contains(" --> ") {
+        let mut cue_pos = 0usize;
+        for block in body.split("\n\n") {
+            let lines: Vec<&str> = block
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            if let Some(ts_i) = lines.iter().position(|l| l.contains(" --> ")) {
+                let text = lines[ts_i + 1..].join(" ");
+                let text = text.trim();
+                let explicit_idx = if ts_i > 0 {
+                    lines[0].parse::<usize>().ok().and_then(|n| n.checked_sub(1))
+                } else {
+                    None
+                };
+                let idx = explicit_idx.unwrap_or(fallback_start_idx + cue_pos);
+                cue_pos += 1;
+                if idx < total_segments && !text.is_empty() {
+                    result.insert(idx, text.to_string());
+                }
+            }
+        }
+        if !result.is_empty() {
+            return result;
+        }
+    }
+
+    // 3. Numbered lines: "[1] text", "1. text", "1) text", "1: text", "**[1]** text"
+    let mut numbered_hits = 0usize;
+    let mut plain_lines: Vec<String> = Vec::new();
+    for raw_line in body.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let stripped = line.trim_start_matches('*').trim_start();
+        if let Some((num, rest)) = parse_numbered_prefix(stripped) {
+            if num >= 1 && num <= total_segments && !rest.is_empty() {
+                result.insert(num - 1, rest.to_string());
+                numbered_hits += 1;
+                continue;
+            }
+        }
+        plain_lines.push(line.to_string());
+    }
+    if numbered_hits > 0 {
+        return result;
+    }
+
+    // 4. Plain unnumbered line-by-line fallback starting at `fallback_start_idx`
+    for (offset, text) in plain_lines.into_iter().enumerate() {
+        let idx = fallback_start_idx + offset;
+        if idx < total_segments {
+            result.insert(idx, text);
+        }
+    }
+    result
+}
+
+fn parse_numbered_prefix(s: &str) -> Option<(usize, &str)> {
+    // Handle "[12] text" or "[12]: text"
+    if let Some(after_open) = s.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let digits = after_open[..close].trim();
+        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let num = digits.parse::<usize>().ok()?;
+        let rest = after_open[close + 1..]
+            .trim_start_matches('*')
+            .trim_start_matches([':', '.', '-', ')', ' '])
+            .trim();
+        return Some((num, rest));
+    }
+    // Handle "12. text", "12) text", "12: text", "12 - text"
+    let digit_len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len == 0 || digit_len > 5 {
+        return None;
+    }
+    let num = s[..digit_len].parse::<usize>().ok()?;
+    let after = s[digit_len..].trim_start_matches('*');
+    let rest = if let Some(r) = after.strip_prefix('.') {
+        r
+    } else if let Some(r) = after.strip_prefix(')') {
+        r
+    } else if let Some(r) = after.strip_prefix(':') {
+        r
+    } else if let Some(r) = after.strip_prefix(" - ") {
+        r
+    } else {
+        return None;
+    };
+    Some((num, rest.trim()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,5 +625,55 @@ mod tests {
         let (c, d) = split_text_near_ratio("hello wonderful world", 0.5);
         assert_eq!(c, "hello wonderful");
         assert_eq!(d, "world");
+    }
+
+    #[test]
+    fn merges_imported_subtitles_preserving_speakers_and_voices() {
+        let existing = vec![
+            Segment {
+                start: 0.0,
+                end: 2.0,
+                speaker: "SPEAKER_01".into(),
+                source_text: "你好".into(),
+                km_text: "".into(),
+                rate: Some(5),
+                pitch: Some(-2),
+            },
+            Segment {
+                start: 2.2,
+                end: 4.0,
+                speaker: "SPEAKER_02".into(),
+                source_text: "怎么了".into(),
+                km_text: "".into(),
+                rate: None,
+                pitch: None,
+            },
+        ];
+        let imported = vec![
+            seg(0.0, 2.0, "សួស្តី"),
+            seg(2.2, 4.0, "មានរឿងអី?"),
+        ];
+        let (merged, count) = merge_imported_subtitle_preserving_speakers(&existing, &imported);
+        assert_eq!(count, 2);
+        assert_eq!(merged[0].speaker, "SPEAKER_01");
+        assert_eq!(merged[0].source_text, "你好");
+        assert_eq!(merged[0].km_text, "សួស្តី");
+        assert_eq!(merged[0].rate, Some(5));
+        assert_eq!(merged[1].speaker, "SPEAKER_02");
+        assert_eq!(merged[1].km_text, "មានរឿងអី?");
+    }
+
+    #[test]
+    fn parses_manual_browser_translation_formats() {
+        let numbered = "```text\n[1] សួស្តី!\n2. មានរឿងអី?\n**[3]** ល្អណាស់\n```";
+        let map = parse_manual_translate_reply(numbered, 5, 0);
+        assert_eq!(map.get(&0).map(String::as_str), Some("សួស្តី!"));
+        assert_eq!(map.get(&1).map(String::as_str), Some("មានរឿងអី?"));
+        assert_eq!(map.get(&2).map(String::as_str), Some("ល្អណាស់"));
+
+        let srt = "1\n00:00:00,000 --> 00:00:02,000\nសួស្តី\n\n2\n00:00:02,200 --> 00:00:04,000\nអរគុណ";
+        let srt_map = parse_manual_translate_reply(srt, 5, 0);
+        assert_eq!(srt_map.get(&0).map(String::as_str), Some("សួស្តី"));
+        assert_eq!(srt_map.get(&1).map(String::as_str), Some("អរគុណ"));
     }
 }

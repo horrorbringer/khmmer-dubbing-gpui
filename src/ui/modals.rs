@@ -783,6 +783,23 @@ impl StudioApp {
             )
             .child(
                 menu_row_icon(
+                    "tm-manual-trans",
+                    Some(IconName::ExternalLink),
+                    "Manual Translate (Browser)…",
+                    false,
+                    self.running || self.retranslating || !has_segs,
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.close_menu();
+                    this.manual_translate_batch_idx = 0;
+                    this.show_manual_translate_modal = true;
+                    cx.notify();
+                })),
+            )
+            .child(
+                menu_row_icon(
                     "tm-retrans-all",
                     Some(IconName::Sparkles),
                     format!("Re-translate All ({})", self.translate_backend),
@@ -934,6 +951,9 @@ impl StudioApp {
         }
         if self.show_glossary_modal {
             layers.push(self.render_glossary_modal(p, cx));
+        }
+        if self.show_manual_translate_modal {
+            layers.push(self.render_manual_translate_modal(p, cx));
         }
         if self.show_settings_modal {
             layers.push(self.render_settings_modal(p, window, cx));
@@ -1681,6 +1701,267 @@ impl StudioApp {
                     ),
             )
             .into_any_element()
+    }
+
+    fn render_manual_translate_modal(
+        &self,
+        p: &StudioPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        const BATCH: usize = 50;
+        let total = self.segments.len();
+        let translated_cnt = self
+            .segments
+            .iter()
+            .filter(|s| !s.km_text.trim().is_empty())
+            .count();
+        let spk_cnt = self.speakers().len();
+        let batch_count = total.div_ceil(BATCH);
+        let (range_start, range_end) = self.manual_translate_range();
+
+        let mut batch_pills = div().flex().items_center().flex_wrap().gap(px(5.0)).child(
+            studio_btn(
+                "mt-batch-all",
+                format!("All (1–{total})"),
+                if self.manual_translate_batch_idx == 0 {
+                    PillVariant::PrimaryGhost
+                } else {
+                    PillVariant::Default
+                },
+                total == 0,
+                p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.manual_translate_batch_idx = 0;
+                cx.notify();
+            })),
+        );
+
+        if batch_count > 1 {
+            for b in 1..=batch_count {
+                let s = (b - 1) * BATCH + 1;
+                let e = (b * BATCH).min(total);
+                let active = self.manual_translate_batch_idx == b;
+                let batch_done = self.segments[(s - 1)..e]
+                    .iter()
+                    .all(|seg| !seg.km_text.trim().is_empty());
+                batch_pills = batch_pills.child(
+                    studio_btn(
+                        SharedString::from(format!("mt-batch-{b}")),
+                        if batch_done {
+                            format!("{s}–{e} ✓")
+                        } else {
+                            format!("{s}–{e}")
+                        },
+                        if active {
+                            PillVariant::PrimaryGhost
+                        } else if batch_done {
+                            PillVariant::SuccessGhost
+                        } else {
+                            PillVariant::Default
+                        },
+                        false,
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.manual_translate_batch_idx = b;
+                        cx.notify();
+                    })),
+                );
+            }
+        }
+
+        let preview_lines: Vec<String> = self
+            .segments
+            .get(range_start..range_end)
+            .unwrap_or(&[])
+            .iter()
+            .take(4)
+            .enumerate()
+            .map(|(i, s)| {
+                let txt = if !s.source_text.trim().is_empty() {
+                    s.source_text.trim()
+                } else {
+                    s.km_text.trim()
+                };
+                format!("[{}] {}", range_start + i + 1, txt)
+            })
+            .collect();
+
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            // Status summary + speaker preservation guarantee
+            .child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(6.0))
+                    .bg(p.bg_elevated)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_main)
+                            .child(format!("{translated_cnt}/{total} lines translated")),
+                    )
+                    .child(studio_tag(
+                        format!(
+                            "{spk_cnt} speaker{} & voices preserved",
+                            if spk_cnt == 1 { "" } else { "s" }
+                        ),
+                        p.success,
+                        p.success_bg,
+                        p.success_border,
+                    )),
+            )
+            // Step 1: Pick chunk & copy / export
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_dim)
+                            .child("STEP 1 · COPY OR EXPORT FOR BROWSER (CHATGPT / GEMINI / CLAUDE)"),
+                    )
+                    .child(batch_pills)
+                    .when(!preview_lines.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .p(px(8.0))
+                                .rounded(px(5.0))
+                                .bg(p.bg_root)
+                                .border_1()
+                                .border_color(p.border)
+                                .font_family(MONO_FONT_FAMILY)
+                                .text_size(px(10.5))
+                                .text_color(p.text_muted)
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .children(preview_lines.into_iter().map(|ln| {
+                                    div()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .child(ln)
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                studio_btn_icon(
+                                    "mt-copy-prompt",
+                                    IconName::FileText,
+                                    format!(
+                                        "Copy Prompt + Lines {}–{}",
+                                        range_start + 1,
+                                        range_end.max(range_start + 1)
+                                    ),
+                                    PillVariant::Primary,
+                                    total == 0,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.copy_manual_translate_prompt(window, cx);
+                                })),
+                            )
+                            .child(
+                                studio_btn_icon(
+                                    "mt-export-srt",
+                                    IconName::Download,
+                                    "Export Source .SRT",
+                                    PillVariant::Default,
+                                    total == 0 || self.translated_json_path.is_empty(),
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.export_subtitles_now("srt", cx);
+                                })),
+                            ),
+                    ),
+            )
+            .child(div().h(px(1.0)).bg(p.border))
+            // Step 2: Paste reply back or import translated SRT
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_dim)
+                            .child("STEP 2 · APPLY TRANSLATED KHMER BACK TO SCRIPT"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.text_muted)
+                            .child("Copy the Khmer reply from your browser (numbered [1] ..., .SRT, or JSON) and click Paste & Apply. All timestamps, speakers, and voice profiles stay intact."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                studio_btn_icon(
+                                    "mt-paste-apply",
+                                    IconName::Check,
+                                    "Paste & Apply from Clipboard",
+                                    PillVariant::Primary,
+                                    total == 0,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.apply_manual_translation_from_clipboard(window, cx);
+                                })),
+                            )
+                            .child(
+                                studio_btn_icon(
+                                    "mt-import-srt",
+                                    IconName::Upload,
+                                    "Import Translated .SRT",
+                                    PillVariant::Default,
+                                    total == 0 || self.importing_subs,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_manual_translate_modal = false;
+                                    this.pick_import_subtitle(cx);
+                                })),
+                            ),
+                    ),
+            );
+
+        modal_shell(
+            "manual-translate-modal",
+            560.0,
+            "Manual Translate (Browser)",
+            p,
+            cx.listener(|this, _, _, cx| {
+                this.show_manual_translate_modal = false;
+                cx.notify();
+            }),
+            body,
+        )
+        .into_any_element()
     }
 
     fn render_glossary_modal(&self, p: &StudioPalette, cx: &mut Context<Self>) -> AnyElement {

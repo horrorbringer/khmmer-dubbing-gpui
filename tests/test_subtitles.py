@@ -49,6 +49,15 @@ def test_build_subtitle_text_srt_and_dual_vtt() -> None:
     assert "00:00:00.000 --> 00:00:02.500\nសួស្តី។\nHello." in vtt_dual
     assert "00:00:03.200 --> 00:00:05.000\nសូមស្វាគមន៍។\nWelcome." in vtt_dual
 
+    # M1-only transcript (empty km_text, populated source_text) exports source cues cleanly.
+    untranslated = [
+        {"start": 0.0, "end": 1.8, "source_text": "你好世界", "km_text": ""},
+        {"start": 2.0, "end": 3.5, "source_text": "怎么回事", "km_text": ""},
+    ]
+    src_srt = subtitles.build_subtitle_text(untranslated, fmt="srt", dual=False)
+    assert "1\n00:00:00,000 --> 00:00:01,800\n你好世界\n\n" in src_srt
+    assert "2\n00:00:02,000 --> 00:00:03,500\n怎么回事\n" in src_srt
+
 
 def test_subtitles_cli_writes_file_and_validates_format(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]

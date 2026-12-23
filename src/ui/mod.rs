@@ -244,6 +244,8 @@ pub struct StudioApp {
     pub show_logs_drawer: bool,
     pub show_batch_drawer: bool,
     pub show_glossary_modal: bool,
+    pub show_manual_translate_modal: bool,
+    pub manual_translate_batch_idx: usize,
     pub show_settings_modal: bool,
     pub settings_tab: SettingsTab,
     pub tools_tab: ToolsTab,
@@ -610,6 +612,8 @@ impl StudioApp {
             show_logs_drawer: false,
             show_batch_drawer: false,
             show_glossary_modal: false,
+            show_manual_translate_modal: false,
+            manual_translate_batch_idx: 0,
             show_settings_modal: false,
             settings_tab: SettingsTab::General,
             tools_tab: ToolsTab::Audio,
@@ -1899,12 +1903,39 @@ impl StudioApp {
                 app.importing_subs = false;
                 match res {
                     Ok(imported) => {
-                        app.translated_json_path = imported.translated_json;
-                        app.segments = imported.segments;
+                        app.push_undo_snapshot();
+                        let had_existing = !app.segments.is_empty();
+                        let (next_segs, preserved_cnt) = if had_existing {
+                            merge_imported_subtitle_preserving_speakers(
+                                &app.segments,
+                                &imported.segments,
+                            )
+                        } else {
+                            (imported.segments, 0)
+                        };
+
+                        if had_existing && preserved_cnt > 0 && !app.translated_json_path.trim().is_empty() {
+                            // Keep existing project JSON path, speaker voices, & voice profiles intact!
+                            app.segments = next_segs;
+                            let _ = backend::save_translated_segments(
+                                &app.translated_json_path,
+                                &app.segments,
+                            );
+                            app.status_label = format!(
+                                "Imported {} translated lines (speakers & voices preserved)",
+                                preserved_cnt
+                            );
+                        } else {
+                            app.translated_json_path = imported.translated_json;
+                            app.segments = next_segs;
+                            app.status_label =
+                                format!("Imported {} subtitle lines", app.segments.len());
+                        }
                         app.preview_meta.clear();
                         app.mark_script_dirty();
-                        app.status_label =
-                            format!("Imported {} subtitle lines", app.segments.len());
+                        if app.segments.iter().any(|s| !s.km_text.trim().is_empty()) {
+                            app.current_step = app.current_step.max(2);
+                        }
                     }
                     Err(e) => {
                         app.error_msg = e;
@@ -2636,6 +2667,103 @@ impl StudioApp {
             }
         })
         .detach();
+    }
+
+    pub fn manual_translate_range(&self) -> (usize, usize) {
+        const BATCH: usize = 50;
+        let total = self.segments.len();
+        if total == 0 || self.manual_translate_batch_idx == 0 {
+            return (0, total);
+        }
+        let start = (self.manual_translate_batch_idx - 1) * BATCH;
+        if start >= total {
+            return (0, total);
+        }
+        (start, (start + BATCH).min(total))
+    }
+
+    pub fn copy_manual_translate_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.segments.is_empty() {
+            return;
+        }
+        let (start, end) = self.manual_translate_range();
+        let prompt = build_manual_translate_prompt(&self.segments, start, end);
+        cx.write_to_clipboard(ClipboardItem::new_string(prompt));
+        let count = end.saturating_sub(start);
+        self.status_label = format!(
+            "Copied lines {}–{} ({} lines) for ChatGPT / Gemini",
+            start + 1,
+            end,
+            count
+        );
+        Self::push_toast_success(
+            window,
+            format!(
+                "Copied lines {}–{} — paste into ChatGPT, Gemini, or Claude",
+                start + 1,
+                end
+            ),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn apply_manual_translation_from_clipboard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.segments.is_empty() {
+            return;
+        }
+        let Some(raw) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            Self::push_toast_info(
+                window,
+                "Clipboard is empty — copy the translated Khmer reply first",
+                cx,
+            );
+            return;
+        };
+        let (start, _) = self.manual_translate_range();
+        let parsed = parse_manual_translate_reply(&raw, self.segments.len(), start);
+        if parsed.is_empty() {
+            Self::push_toast_info(
+                window,
+                "Could not find translated lines in clipboard (expected [1] ..., SRT, or JSON)",
+                cx,
+            );
+            return;
+        }
+        self.push_undo_snapshot();
+        let mut applied = 0usize;
+        for (idx, km) in parsed {
+            if let Some(seg) = self.segments.get_mut(idx) {
+                if !km.trim().is_empty() {
+                    seg.km_text = km.trim().to_string();
+                    self.preview_meta.remove(&idx);
+                    applied += 1;
+                }
+            }
+        }
+        if applied == 0 {
+            Self::push_toast_info(window, "No non-empty Khmer lines were found to apply", cx);
+            return;
+        }
+        if !self.translated_json_path.trim().is_empty() {
+            let _ = backend::save_translated_segments(&self.translated_json_path, &self.segments);
+        }
+        self.mark_script_dirty();
+        self.current_step = self.current_step.max(2);
+        self.status_label = format!(
+            "Applied {} translated lines (speakers & voices preserved)",
+            applied
+        );
+        Self::push_toast_success(
+            window,
+            format!("Applied {applied} Khmer lines — all speakers & voice profiles preserved"),
+            cx,
+        );
+        cx.notify();
     }
 
     pub fn export_subtitles_now(&mut self, format: &str, cx: &mut Context<Self>) {

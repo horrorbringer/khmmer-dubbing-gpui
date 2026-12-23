@@ -301,7 +301,10 @@ def build_subtitle_text(
         lines: list[str] = []
         if km_text:
             lines.append(km_text)
-        if dual and source_text and source_text != km_text:
+            if dual and source_text and source_text != km_text:
+                lines.append(source_text)
+        elif source_text:
+            # Allow exporting transcribed M1 scripts (.srt/.vtt) before M2 translation.
             lines.append(source_text)
         if not lines:
             continue

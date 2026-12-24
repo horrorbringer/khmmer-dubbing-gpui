@@ -12,5 +12,5 @@ pytest>=8.0.0
 requests>=2.31.0
 sentencepiece>=0.2.0
 sherpa-onnx>=2.0.0
-torch>=2.5.0
+torch>=2.5.0,<2.16
 transformers>=5.0.0

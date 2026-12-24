@@ -843,7 +843,12 @@ where
                 "torch",
                 uv_bin.as_deref(),
                 &py_str,
-                &["--index-url", "https://download.pytorch.org/whl/cpu", "torch"],
+                &[
+                    "--index-url",
+                    "https://download.pytorch.org/whl/cpu",
+                    "torch<2.16",
+                    "torchvision",
+                ],
                 &project_root,
             );
         }
@@ -915,7 +920,8 @@ where
             "--upgrade",
             "--index-url",
             "https://download.pytorch.org/whl/cu124",
-            "torch",
+            "torch<2.16",
+            "torchvision",
         ],
         &project_root,
     )?;

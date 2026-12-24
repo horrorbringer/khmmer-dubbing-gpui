@@ -227,6 +227,9 @@ pub struct StudioApp {
     pub setup_auto_prompted: bool,
     pub update_info: Option<UpdateInfo>,
     pub checking_update: bool,
+    pub installing_update: bool,
+    pub update_error: String,
+    pub update_ready_exe: Option<String>,
     pub skipped_update_version: String,
 
     // Studio UI state
@@ -597,6 +600,9 @@ impl StudioApp {
             setup_auto_prompted: false,
             update_info: None,
             checking_update: false,
+            installing_update: false,
+            update_error: String::new(),
+            update_ready_exe: None,
             skipped_update_version,
             monitor_mode: MonitorMode::Original,
             active_index: None,
@@ -3402,11 +3408,25 @@ impl StudioApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.setup_checking = false;
-                let missing = !status.python_ok || !status.ffmpeg_ok || !status.pipeline_ok;
+                let missing = !status.python_ok
+                    || !status.ffmpeg_ok
+                    || !status.ffprobe_ok
+                    || !status.pipeline_ok;
+                let needs_sync = status.pipeline_ok
+                    && backend::requirements_sync_needed(
+                        std::path::Path::new(&status.project_root),
+                        &status.python_path,
+                        &status.runtime_mode,
+                    );
+                let can_auto_bootstrap =
+                    status.pipeline_ok && status.runtime_mode != "bundled";
                 app.env_status = Some(status);
-                if missing && !app.setup_auto_prompted {
+                if (missing || needs_sync) && !app.setup_auto_prompted {
                     app.setup_auto_prompted = true;
                     app.show_setup_wizard = true;
+                    if can_auto_bootstrap && app.setup_installing.is_none() {
+                        app.install_python_deps(cx);
+                    }
                 }
                 cx.notify();
             });
@@ -3448,7 +3468,22 @@ impl StudioApp {
                     let _ = this.update(cx, |app, cx| {
                         app.setup_installing = None;
                         match res {
-                            Ok(status) => app.env_status = Some(status),
+                            Ok(status) => {
+                                let ready = status.pipeline_ok
+                                    && status.python_ok
+                                    && status.ffmpeg_ok
+                                    && status.ffprobe_ok;
+                                app.env_status = Some(status);
+                                if ready {
+                                    app.show_setup_wizard = false;
+                                    app.status_label =
+                                        "Runtime ready — dependencies configured automatically"
+                                            .into();
+                                    if app.update_info.is_none() {
+                                        app.check_updates(cx);
+                                    }
+                                }
+                            }
                             Err(e) => app.setup_error = e,
                         }
                         cx.notify();
@@ -3528,6 +3563,50 @@ impl StudioApp {
                         }
                     }
                     Err(e) => app.error_msg = e,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn install_update(&mut self, cx: &mut Context<Self>) {
+        if self.installing_update {
+            return;
+        }
+        let Some(info) = self.update_info.clone() else {
+            return;
+        };
+        if info.download_url.is_empty() {
+            return;
+        }
+        self.installing_update = true;
+        self.update_error.clear();
+        self.update_ready_exe = None;
+        self.status_label = format!("Downloading update v{}…", info.latest_version);
+        cx.notify();
+
+        let dl_url = info.download_url.clone();
+        let asset_name = info.asset_name.clone();
+        let latest_ver = info.latest_version.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { backend::apply_app_update(&dl_url, &asset_name) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.installing_update = false;
+                match res {
+                    Ok(exe_path) => {
+                        app.update_ready_exe = Some(exe_path);
+                        app.status_label = format!(
+                            "Update v{latest_ver} installed — click Restart Now to finish"
+                        );
+                    }
+                    Err(e) => {
+                        app.update_error = e;
+                        app.status_label = "Update failed".into();
+                    }
                 }
                 cx.notify();
             });

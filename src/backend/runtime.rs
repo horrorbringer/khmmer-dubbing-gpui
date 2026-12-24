@@ -21,12 +21,64 @@ const CORE_REQUIRED_PACKAGES: [&str; 5] = [
     "httpx",
 ];
 
+const REQ_STAMP_FILE: &str = ".khmer_dub_req_stamp";
+
 pub fn app_local_data_dir() -> Option<PathBuf> {
     dirs::data_local_dir().map(|d| d.join("khmer-dub-studio"))
 }
 
 pub fn user_runtime_dir() -> Option<PathBuf> {
     app_local_data_dir().map(|d| d.join("runtime"))
+}
+
+pub fn cleanup_stale_update_backup() {
+    #[cfg(target_os = "windows")]
+    if let Ok(exe) = std::env::current_exe() {
+        let mut old_name = exe.as_os_str().to_os_string();
+        old_name.push(".old");
+        let old_path = PathBuf::from(old_name);
+        if old_path.is_file() {
+            let _ = std::fs::remove_file(old_path);
+        }
+    }
+}
+
+pub fn current_platform_tag() -> &'static str {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        "linux-x86_64"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        "linux-arm64"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        "macos-arm64"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        "macos-x86_64"
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        "windows-x86_64"
+    }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        "windows-arm64"
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "aarch64"),
+    )))]
+    {
+        "linux-x86_64"
+    }
 }
 
 pub fn find_project_root() -> Result<PathBuf, String> {
@@ -38,13 +90,13 @@ pub fn find_project_root() -> Result<PathBuf, String> {
     }
 
     let mut search_bases = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        search_bases.push(cwd);
-    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
             search_bases.push(parent.to_path_buf());
         }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        search_bases.push(cwd);
     }
 
     for base in search_bases {
@@ -94,6 +146,37 @@ pub fn venv_python_path(venv_dir: &Path) -> PathBuf {
     {
         venv_dir.join("bin").join("python")
     }
+}
+
+pub fn find_uv_executable(project_root: &Path) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    const UV_BIN: &str = "uv.exe";
+    #[cfg(not(target_os = "windows"))]
+    const UV_BIN: &str = "uv";
+
+    let mut candidates = vec![project_root.join("runtime").join("uv").join(UV_BIN)];
+    if let Some(rt_dir) = user_runtime_dir() {
+        candidates.push(rt_dir.join("uv").join(UV_BIN));
+    }
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join(".local").join("bin").join(UV_BIN));
+        candidates.push(home.join(".cargo").join("bin").join(UV_BIN));
+    }
+
+    for cand in candidates {
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+
+    let mut cmd = Command::new(UV_BIN);
+    cmd.arg("--version");
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    if cmd.output().map(|o| o.status.success()).unwrap_or(false) {
+        return Some(UV_BIN.to_string());
+    }
+    None
 }
 
 pub fn find_python_executable(project_root: &Path) -> String {
@@ -204,6 +287,44 @@ pub fn python_command(python: &str) -> Command {
     cmd
 }
 
+fn requirements_fingerprint(req_file: &Path) -> Option<String> {
+    let bytes = std::fs::read(req_file).ok()?;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in &bytes {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Some(format!("{}:{hash:016x}", bytes.len()))
+}
+
+fn managed_venv_dir_from_python(python_path: &str) -> Option<PathBuf> {
+    let py = Path::new(python_path);
+    // .../venv/bin/python or .../venv/Scripts/python.exe -> parent.parent == venv
+    let parent = py.parent()?;
+    let name = parent.file_name()?.to_str()?;
+    if name.eq_ignore_ascii_case("bin") || name.eq_ignore_ascii_case("Scripts") {
+        return parent.parent().map(Path::to_path_buf);
+    }
+    None
+}
+
+pub fn requirements_sync_needed(project_root: &Path, python_path: &str, runtime_mode: &str) -> bool {
+    if runtime_mode != "appdata" {
+        return false;
+    }
+    let Some(venv_dir) = managed_venv_dir_from_python(python_path) else {
+        return false;
+    };
+    let stamp_path = venv_dir.join(REQ_STAMP_FILE);
+    let Ok(existing) = std::fs::read_to_string(&stamp_path) else {
+        return false;
+    };
+    let Some(current) = requirements_fingerprint(&project_root.join("requirements.txt")) else {
+        return false;
+    };
+    existing.trim() != current
+}
+
 fn detect_nvidia_gpu_name(augmented_path: &OsStr) -> String {
     let mut cmd = Command::new("nvidia-smi");
     cmd.args(["--query-gpu=name", "--format=csv,noheader"])
@@ -297,15 +418,14 @@ pub fn inspect_environment() -> EnvStatus {
     let setup_hint = if !pipeline_ok {
         "Pipeline scripts folder was not found next to the app.".to_string()
     } else if !python_found {
-        "No Python runtime found. Install Python 3.11+ or click Install / Repair Python Packages."
-            .to_string()
+        "Preparing standalone Python 3.12 runtime and dependencies automatically…".to_string()
     } else if !python_ok {
         format!(
             "Missing required Python packages: {}.",
             missing_packages.join(", ")
         )
-    } else if !ffmpeg_ok {
-        "FFmpeg binary was not found on PATH or runtime/ffmpeg.".to_string()
+    } else if !ffmpeg_ok || !ffprobe_ok {
+        "FFmpeg / FFprobe not found — will be installed automatically into app runtime.".to_string()
     } else if !missing_packages.is_empty() {
         format!(
             "Core pipeline ready. Optional packages not installed: {}.",
@@ -344,12 +464,13 @@ pub fn inspect_environment() -> EnvStatus {
     }
 }
 
-fn run_logged_command<F>(
+fn run_logged_command_with_env<F>(
     on_event: &F,
     step: &str,
     program: &str,
     args: &[&str],
     cwd: Option<&Path>,
+    extra_env: &[(&str, &str)],
 ) -> Result<(), String>
 where
     F: Fn(SetupEvent),
@@ -360,6 +481,9 @@ where
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -430,6 +554,19 @@ where
     Ok(())
 }
 
+fn run_logged_command<F>(
+    on_event: &F,
+    step: &str,
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+) -> Result<(), String>
+where
+    F: Fn(SetupEvent),
+{
+    run_logged_command_with_env(on_event, step, program, args, cwd, &[])
+}
+
 fn probe_python_minor(prog: &str, prefix: &[&str]) -> Option<(u32, u32)> {
     let mut cmd = python_command(prog);
     cmd.args(prefix)
@@ -474,71 +611,158 @@ fn find_system_python_cmd() -> Option<(String, Vec<&'static str>)> {
     fallback
 }
 
-fn dir_is_writable(dir: &Path) -> bool {
-    let probe = dir.join(".khmer_dub_write_probe");
-    if std::fs::write(&probe, b"ok").is_ok() {
-        let _ = std::fs::remove_file(&probe);
-        return true;
+fn uv_env_pairs() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Some(rt_dir) = user_runtime_dir() {
+        let py_dir = rt_dir.join("python-versions");
+        let cache_dir = rt_dir.join("uv-cache");
+        let _ = std::fs::create_dir_all(&py_dir);
+        let _ = std::fs::create_dir_all(&cache_dir);
+        out.push((
+            "UV_PYTHON_INSTALL_DIR".to_string(),
+            py_dir.to_string_lossy().into_owned(),
+        ));
+        out.push((
+            "UV_CACHE_DIR".to_string(),
+            cache_dir.to_string_lossy().into_owned(),
+        ));
     }
-    false
+    out
 }
 
-fn create_python_venv<F>(on_event: &F, venv_dir: &Path, cwd: &Path) -> Result<(), String>
+fn create_python_venv<F>(
+    on_event: &F,
+    project_root: &Path,
+    venv_dir: &Path,
+    cwd: &Path,
+) -> Result<(), String>
 where
     F: Fn(SetupEvent),
 {
     let venv_str = venv_dir.to_string_lossy().into_owned();
-    if let Some((sys_py, prefix)) = find_system_python_cmd() {
-        let is_compatible = probe_python_minor(&sys_py, &prefix)
-            .map(|(maj, min)| maj == 3 && (11..=13).contains(&min))
-            .unwrap_or(false);
-        if is_compatible {
-            on_event(SetupEvent {
-                step: "venv".into(),
-                message: format!("Creating Python virtual environment at {}...", venv_dir.display()),
-                done: false,
-                ok: true,
-            });
-            let mut args: Vec<&str> = prefix;
-            args.push("-m");
-            args.push("venv");
-            args.push(&venv_str);
-            return run_logged_command(on_event, "venv", &sys_py, &args, Some(cwd));
-        }
-    }
 
-    if Command::new("uv")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
+    // Prefer uv first: automatically fetches portable Python 3.12 with zero system Python needed.
+    if let Some(uv_bin) = find_uv_executable(project_root) {
         on_event(SetupEvent {
             step: "venv".into(),
             message: format!(
-                "Creating Python 3.12 virtual environment via uv at {}...",
+                "Provisioning managed Python 3.12 runtime via uv at {}…",
                 venv_dir.display()
             ),
             done: false,
             ok: true,
         });
-        return run_logged_command(
+        let owned_env = uv_env_pairs();
+        let env_refs: Vec<(&str, &str)> = owned_env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        if run_logged_command_with_env(
             on_event,
             "venv",
-            "uv",
+            &uv_bin,
             &["venv", "--python", "3.12", "--seed", &venv_str],
             Some(cwd),
-        );
+            &env_refs,
+        )
+        .is_ok()
+        {
+            return Ok(());
+        }
+        on_event(SetupEvent {
+            step: "venv".into(),
+            message: "uv venv failed; falling back to system Python…".into(),
+            done: false,
+            ok: true,
+        });
     }
 
-    let (sys_py, prefix) = find_system_python_cmd().ok_or_else(|| {
-        "Python 3.11-3.13 was not found on PATH. Install Python 3.12 or uv first.".to_string()
-    })?;
-    let mut args: Vec<&str> = prefix;
-    args.push("-m");
-    args.push("venv");
-    args.push(&venv_str);
-    run_logged_command(on_event, "venv", &sys_py, &args, Some(cwd))
+    if let Some((sys_py, prefix)) = find_system_python_cmd() {
+        on_event(SetupEvent {
+            step: "venv".into(),
+            message: format!("Creating Python virtual environment at {}…", venv_dir.display()),
+            done: false,
+            ok: true,
+        });
+        let mut args: Vec<&str> = prefix;
+        args.push("-m");
+        args.push("venv");
+        args.push(&venv_str);
+        return run_logged_command(on_event, "venv", &sys_py, &args, Some(cwd));
+    }
+
+    Err(
+        "Python 3.11-3.13 was not found and uv is unavailable. Install Python 3.12 or uv first."
+            .to_string(),
+    )
+}
+
+fn ensure_ffmpeg_installed<F>(
+    on_event: &F,
+    project_root: &Path,
+    python_bin: &str,
+) -> Result<(), String>
+where
+    F: Fn(SetupEvent),
+{
+    let rt_dir = user_runtime_dir()
+        .ok_or_else(|| "Unable to resolve local application data directory for FFmpeg.".to_string())?;
+    let ff_bin = rt_dir.join("ffmpeg").join("bin");
+    let ff_bin_str = ff_bin.to_string_lossy().into_owned();
+    let root_str = project_root.to_string_lossy().into_owned();
+
+    on_event(SetupEvent {
+        step: "ffmpeg".into(),
+        message: format!("Installing static FFmpeg + FFprobe into {}…", ff_bin.display()),
+        done: false,
+        ok: true,
+    });
+
+    run_logged_command_with_env(
+        on_event,
+        "ffmpeg",
+        python_bin,
+        &["-u", "-m", "pipeline.bootstrap_ffmpeg", "--dest", &ff_bin_str],
+        Some(project_root),
+        &[("PYTHONPATH", &root_str)],
+    )
+}
+
+fn run_pip_install<F>(
+    on_event: &F,
+    step: &str,
+    uv_bin: Option<&str>,
+    python_bin: &str,
+    pip_args: &[&str],
+    project_root: &Path,
+) -> Result<(), String>
+where
+    F: Fn(SetupEvent),
+{
+    if let Some(uv) = uv_bin {
+        let owned_env = uv_env_pairs();
+        let env_refs: Vec<(&str, &str)> = owned_env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let mut args = vec!["pip", "install", "--python", python_bin];
+        args.extend_from_slice(pip_args);
+        if run_logged_command_with_env(on_event, step, uv, &args, Some(project_root), &env_refs)
+            .is_ok()
+        {
+            return Ok(());
+        }
+        on_event(SetupEvent {
+            step: step.to_string(),
+            message: "uv pip install failed; retrying with standard pip…".into(),
+            done: false,
+            ok: true,
+        });
+    }
+
+    let mut args = vec!["-m", "pip", "install"];
+    args.extend_from_slice(pip_args);
+    run_logged_command(on_event, step, python_bin, &args, Some(project_root))
 }
 
 pub fn install_python_dependencies<F>(on_event: F) -> Result<EnvStatus, String>
@@ -552,88 +776,114 @@ where
     }
 
     let current_env = inspect_environment();
-    let target_venv_py = if current_env.runtime_mode == "bundled"
+    let uv_bin = find_uv_executable(&project_root);
+
+    // Keep an existing repo-local .venv if present (developer checkout), otherwise ALWAYS store
+    // the managed venv in persistent user app data so future app updates reuse it with zero setup.
+    let (target_venv_dir, target_venv_py) = if current_env.runtime_mode == "bundled"
         && Path::new(&current_env.python_path).is_file()
     {
-        PathBuf::from(&current_env.python_path)
-    } else if project_root.join(".venv").is_dir() || dir_is_writable(&project_root) {
+        (None, PathBuf::from(&current_env.python_path))
+    } else if project_root.join(".venv").is_dir() {
         let venv_dir = project_root.join(".venv");
         let py = venv_python_path(&venv_dir);
         if !py.is_file() {
-            create_python_venv(&on_event, &venv_dir, &project_root)?;
+            create_python_venv(&on_event, &project_root, &venv_dir, &project_root)?;
         }
-        py
-    } else {
-        let rt_dir = user_runtime_dir()
-            .ok_or_else(|| "Unable to resolve local application data directory.".to_string())?;
+        (Some(venv_dir), py)
+    } else if let Some(rt_dir) = user_runtime_dir() {
         let _ = std::fs::create_dir_all(&rt_dir);
         let venv_dir = rt_dir.join(".venv");
         let py = venv_python_path(&venv_dir);
         if !py.is_file() {
-            create_python_venv(&on_event, &venv_dir, &rt_dir)?;
+            create_python_venv(&on_event, &project_root, &venv_dir, &rt_dir)?;
         }
-        py
+        (Some(venv_dir), py)
+    } else {
+        let venv_dir = project_root.join(".venv");
+        let py = venv_python_path(&venv_dir);
+        if !py.is_file() {
+            create_python_venv(&on_event, &project_root, &venv_dir, &project_root)?;
+        }
+        (Some(venv_dir), py)
     };
 
     let py_str = target_venv_py.to_string_lossy().into_owned();
-    on_event(SetupEvent {
-        step: "pip".into(),
-        message: "Upgrading pip...".into(),
-        done: false,
-        ok: true,
-    });
-    run_logged_command(
-        &on_event,
-        "pip",
-        &py_str,
-        &["-m", "pip", "install", "--upgrade", "pip"],
-        Some(&project_root),
-    )?;
+    let needs_py_install = !current_env.python_ok
+        || !current_env.missing_packages.is_empty()
+        || requirements_sync_needed(&project_root, &py_str, &current_env.runtime_mode);
 
-    if current_env.missing_packages.iter().any(|p| p == "torch") {
+    if needs_py_install {
+        if uv_bin.is_none() {
+            on_event(SetupEvent {
+                step: "pip".into(),
+                message: "Upgrading pip…".into(),
+                done: false,
+                ok: true,
+            });
+            run_logged_command(
+                &on_event,
+                "pip",
+                &py_str,
+                &["-m", "pip", "install", "--upgrade", "pip"],
+                Some(&project_root),
+            )?;
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        if !current_env.python_found || current_env.missing_packages.iter().any(|p| p == "torch") {
+            on_event(SetupEvent {
+                step: "torch".into(),
+                message: "Installing PyTorch CPU wheel (this may take a few minutes)…".into(),
+                done: false,
+                ok: true,
+            });
+            let _ = run_pip_install(
+                &on_event,
+                "torch",
+                uv_bin.as_deref(),
+                &py_str,
+                &["--index-url", "https://download.pytorch.org/whl/cpu", "torch"],
+                &project_root,
+            );
+        }
+
+        let req_str = req_file.to_string_lossy().into_owned();
         on_event(SetupEvent {
-            step: "torch".into(),
-            message: "Installing PyTorch CPU wheel (this may take a few minutes)...".into(),
+            step: "requirements".into(),
+            message: format!("Installing Python packages from {}…", req_file.display()),
             done: false,
             ok: true,
         });
-        let _ = run_logged_command(
+        run_pip_install(
             &on_event,
-            "torch",
+            "requirements",
+            uv_bin.as_deref(),
             &py_str,
-            &[
-                "-m",
-                "pip",
-                "install",
-                "--index-url",
-                "https://download.pytorch.org/whl/cpu",
-                "torch",
-            ],
-            Some(&project_root),
-        );
+            &["-r", &req_str],
+            &project_root,
+        )?;
+
+        if let (Some(venv_dir), Some(fp)) = (&target_venv_dir, requirements_fingerprint(&req_file)) {
+            let _ = std::fs::write(venv_dir.join(REQ_STAMP_FILE), fp);
+        }
     }
 
-    let req_str = req_file.to_string_lossy().into_owned();
-    on_event(SetupEvent {
-        step: "requirements".into(),
-        message: format!("Installing packages from {}...", req_file.display()),
-        done: false,
-        ok: true,
-    });
-    run_logged_command(
-        &on_event,
-        "requirements",
-        &py_str,
-        &["-m", "pip", "install", "-r", &req_str],
-        Some(&project_root),
-    )?;
+    // Automatically install static FFmpeg + FFprobe into persistent runtime if missing on PATH.
+    if !current_env.ffmpeg_ok || !current_env.ffprobe_ok {
+        ensure_ffmpeg_installed(&on_event, &project_root, &py_str)?;
+    }
 
     let updated = inspect_environment();
     on_event(SetupEvent {
         step: "complete".into(),
-        message: "Python dependency check finished.".into(),
+        message: if updated.python_ok && updated.ffmpeg_ok && updated.ffprobe_ok {
+            "Runtime setup complete — ready to dub!".into()
+        } else {
+            "Runtime dependency check finished.".into()
+        },
         done: true,
-        ok: updated.python_ok,
+        ok: updated.python_ok && updated.ffmpeg_ok,
     });
     Ok(updated)
 }
@@ -646,37 +896,36 @@ where
     let current_env = inspect_environment();
     if !current_env.python_found {
         return Err(
-            "Python runtime not found yet. Run 'Install / Repair Python Packages' first."
-                .to_string(),
+            "Python runtime not found yet. Run 'Install / Repair Runtime' first.".to_string(),
         );
     }
+    let uv_bin = find_uv_executable(&project_root);
     on_event(SetupEvent {
         step: "cuda".into(),
-        message: "Installing PyTorch CUDA 12.4 wheel and onnxruntime-gpu...".into(),
+        message: "Installing PyTorch CUDA 12.4 wheel and onnxruntime-gpu…".into(),
         done: false,
         ok: true,
     });
-    run_logged_command(
+    run_pip_install(
         &on_event,
         "cuda",
+        uv_bin.as_deref(),
         &current_env.python_path,
         &[
-            "-m",
-            "pip",
-            "install",
             "--upgrade",
             "--index-url",
             "https://download.pytorch.org/whl/cu124",
             "torch",
         ],
-        Some(&project_root),
+        &project_root,
     )?;
-    let _ = run_logged_command(
+    let _ = run_pip_install(
         &on_event,
         "cuda",
+        uv_bin.as_deref(),
         &current_env.python_path,
-        &["-m", "pip", "install", "--upgrade", "onnxruntime-gpu"],
-        Some(&project_root),
+        &["--upgrade", "onnxruntime-gpu"],
+        &project_root,
     );
     let updated = inspect_environment();
     on_event(SetupEvent {

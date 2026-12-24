@@ -1432,6 +1432,8 @@ pub fn check_for_updates() -> Result<UpdateInfo, String> {
         "check",
         "--current-version",
         &current_ver,
+        "--platform",
+        crate::backend::current_platform_tag(),
         "--json",
     ])
     .current_dir(&root)
@@ -1503,6 +1505,72 @@ pub fn check_for_updates() -> Result<UpdateInfo, String> {
             .unwrap_or_default()
             .to_string(),
     })
+}
+
+pub fn apply_app_update(download_url: &str, asset_name: &str) -> Result<String, String> {
+    let root = find_project_root()?;
+    let python = find_python_executable(&root);
+    let ffmpeg_dir = find_ffmpeg_dir(&root);
+    let augmented_path = build_augmented_path(ffmpeg_dir.as_deref());
+    let root_str = root.to_string_lossy().into_owned();
+
+    let mut args = vec![
+        "-u",
+        "-m",
+        "pipeline.updater",
+        "apply",
+        "--url",
+        download_url,
+        "--install-dir",
+        &root_str,
+        "--json",
+    ];
+    if !asset_name.trim().is_empty() {
+        args.push("--filename");
+        args.push(asset_name);
+    }
+
+    let mut cmd = python_command(&python);
+    cmd.args(&args)
+        .current_dir(&root)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONPATH", &root)
+        .env("PATH", &augmented_path);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to run updater ({python}): {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("Updater exited with status {}", out.status)
+        } else {
+            err
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
+        .map_err(|e| format!("Invalid update apply JSON: {e}"))?;
+    let exe = parsed
+        .get("executable")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| "Updater did not return updated executable path".to_string())?;
+    Ok(exe)
+}
+
+pub fn relaunch_application(executable_path: &str) -> Result<(), String> {
+    let mut cmd = Command::new(executable_path);
+    if let Some(parent) = Path::new(executable_path).parent() {
+        cmd.current_dir(parent);
+    }
+    cmd.spawn()
+        .map_err(|e| format!("Failed to relaunch updated app ({executable_path}): {e}"))?;
+    Ok(())
 }
 
 pub fn reveal_in_file_manager(path: &str) -> Result<(), String> {

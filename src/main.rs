@@ -15,6 +15,7 @@ use crate::ui::{
 };
 
 fn main() {
+    backend::cleanup_stale_update_backup();
     let _ = media::init_gstreamer();
 
     gpui_kit::application()

@@ -3085,9 +3085,16 @@ impl StudioApp {
     fn render_setup_wizard(&self, p: &StudioPalette, cx: &mut Context<Self>) -> AnyElement {
         let busy = self.setup_checking || self.setup_installing.is_some();
         let env = self.env_status.as_ref();
-        let missing_core = env.map(|e| !e.pipeline_ok || !e.python_ok || !e.ffmpeg_ok).unwrap_or(true);
+        let missing_core = env
+            .map(|e| !e.pipeline_ok || !e.python_ok || !e.ffmpeg_ok || !e.ffprobe_ok)
+            .unwrap_or(true);
         let can_install_py = env.is_some_and(|e| {
-            e.pipeline_ok && (!e.python_ok || !e.missing_packages.is_empty()) && e.runtime_mode != "bundled"
+            e.pipeline_ok
+                && (!e.python_ok
+                    || !e.ffmpeg_ok
+                    || !e.ffprobe_ok
+                    || !e.missing_packages.is_empty())
+                && e.runtime_mode != "bundled"
         });
         let can_cuda = env.is_some_and(|e| {
             e.pipeline_ok && e.python_ok && !e.gpu_name.is_empty() && !e.cuda_ok && e.runtime_mode != "bundled"
@@ -3103,10 +3110,12 @@ impl StudioApp {
                 .border_color(if missing_core { p.warning_border } else { p.success_border })
                 .text_size(px(12.0))
                 .text_color(if missing_core { p.warning } else { p.success })
-                .child(
+                .child(if self.setup_installing.as_deref() == Some("python") {
+                    "Setting up standalone Python 3.12 runtime & FFmpeg automatically (one-time — preserved across future app updates)…".to_string()
+                } else {
                     env.map(|e| e.setup_hint.clone())
-                        .unwrap_or_else(|| "Checking Python, ML packages, pipeline scripts, and FFmpeg…".into()),
-                ),
+                        .unwrap_or_else(|| "Checking Python, ML packages, pipeline scripts, and FFmpeg…".into())
+                }),
         );
 
         if !self.setup_error.is_empty() {
@@ -3213,7 +3222,7 @@ impl StudioApp {
                                     if self.setup_installing.as_deref() == Some("python") {
                                         "Installing…"
                                     } else {
-                                        "Install / Repair Python Packages"
+                                        "Install / Repair Runtime"
                                     },
                                     PillVariant::Primary,
                                     busy,
@@ -3347,16 +3356,22 @@ impl StudioApp {
         }
         let ver_skip = info.latest_version.clone();
         let rel_url = info.release_url.clone();
+        let can_self_update = !info.download_url.is_empty()
+            && (info.asset_name.ends_with(".tar.gz") || info.asset_name.ends_with(".zip"));
+        let ready_exe = self.update_ready_exe.clone();
+        let installing = self.installing_update;
 
         Some(
             modal_shell(
                 "update-modal",
-                460.0,
+                480.0,
                 &format!("Update Available · v{} → v{}", info.current_version, info.latest_version),
                 p,
                 cx.listener(|this, _, _, cx| {
-                    this.show_update_modal = false;
-                    cx.notify();
+                    if !this.installing_update {
+                        this.show_update_modal = false;
+                        cx.notify();
+                    }
                 }),
                 div()
                     .flex()
@@ -3367,15 +3382,46 @@ impl StudioApp {
                             .text_size(px(12.0))
                             .text_color(p.text_muted)
                             .child(format!(
-                                "A newer release ({}) is available ({}).",
+                                "A newer release ({}) is available ({}). Your Python runtime, FFmpeg, and settings stay intact across updates.",
                                 info.tag_name,
                                 format_update_bytes(info.asset_size)
                             )),
                     )
+                    .when(!self.update_error.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .p(px(8.0))
+                                .rounded(px(6.0))
+                                .bg(p.error_bg)
+                                .border_1()
+                                .border_color(p.error_border)
+                                .text_size(px(11.5))
+                                .text_color(p.error)
+                                .child(self.update_error.clone()),
+                        )
+                    })
+                    .when(ready_exe.is_some(), |d| {
+                        d.child(
+                            div()
+                                .p(px(8.0))
+                                .rounded(px(6.0))
+                                .bg(p.success_bg)
+                                .border_1()
+                                .border_color(p.success_border)
+                                .text_size(px(12.0))
+                                .text_color(p.success)
+                                .child(format!(
+                                    "Update v{} installed! Click Restart Now to launch the new version.",
+                                    info.latest_version
+                                )),
+                        )
+                    })
                     .when(!info.notes.is_empty(), |d| {
                         d.child(
                             div()
+                                .id("update-notes-scroll")
                                 .max_h(px(180.0))
+                                .overflow_y_scroll()
                                 .p(px(8.0))
                                 .rounded(px(6.0))
                                 .bg(p.bg_elevated)
@@ -3391,33 +3437,94 @@ impl StudioApp {
                             .flex()
                             .justify_between()
                             .child(
-                                studio_btn("upd-skip", format!("Skip v{}", info.latest_version), PillVariant::Subtle, false, p)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.skipped_update_version = ver_skip.clone();
-                                        this.storage.save_skipped_update(&ver_skip);
-                                        this.show_update_modal = false;
-                                        cx.notify();
-                                    })),
+                                studio_btn(
+                                    "upd-skip",
+                                    format!("Skip v{}", info.latest_version),
+                                    PillVariant::Subtle,
+                                    installing,
+                                    p,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.skipped_update_version = ver_skip.clone();
+                                    this.storage.save_skipped_update(&ver_skip);
+                                    this.show_update_modal = false;
+                                    cx.notify();
+                                })),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .gap(px(6.0))
                                     .child(
-                                        studio_btn("upd-later", "Later", PillVariant::Default, false, p)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.show_update_modal = false;
-                                                cx.notify();
-                                            })),
+                                        studio_btn(
+                                            "upd-later",
+                                            "Later",
+                                            PillVariant::Default,
+                                            installing,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_update_modal = false;
+                                            cx.notify();
+                                        })),
                                     )
                                     .child(
-                                        studio_btn("upd-open", "Open Release", PillVariant::Primary, rel_url.is_empty(), p)
+                                        studio_btn(
+                                            "upd-open",
+                                            "Open Release",
+                                            if can_self_update {
+                                                PillVariant::Default
+                                            } else {
+                                                PillVariant::Primary
+                                            },
+                                            rel_url.is_empty() || installing,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.open_url(&rel_url);
+                                            this.show_update_modal = false;
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .when(ready_exe.is_some(), |d| {
+                                        let exe = ready_exe.clone().unwrap_or_default();
+                                        d.child(
+                                            studio_btn(
+                                                "upd-restart",
+                                                "Restart Now",
+                                                PillVariant::Primary,
+                                                false,
+                                                p,
+                                            )
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.open_url(&rel_url);
-                                                this.show_update_modal = false;
-                                                cx.notify();
+                                                match backend::relaunch_application(&exe) {
+                                                    Ok(()) => cx.quit(),
+                                                    Err(e) => {
+                                                        this.update_error = e;
+                                                        cx.notify();
+                                                    }
+                                                }
                                             })),
-                                    ),
+                                        )
+                                    })
+                                    .when(ready_exe.is_none() && can_self_update, |d| {
+                                        d.child(
+                                            studio_btn(
+                                                "upd-install",
+                                                if installing {
+                                                    "Updating…"
+                                                } else {
+                                                    "Update Now"
+                                                },
+                                                PillVariant::Primary,
+                                                installing,
+                                                p,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.install_update(cx);
+                                            })),
+                                        )
+                                    }),
                             ),
                     ),
             )

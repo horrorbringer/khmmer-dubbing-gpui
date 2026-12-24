@@ -29,6 +29,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_PROFILE_RELEASE_STRIP: symbols
   GST_VERSION: '1.28.10'
+  UV_VERSION: '0.14.0'
 
 jobs:
   prepare:
@@ -416,13 +417,26 @@ jobs:
           asset_name="${APP_NAME}-${{ needs.prepare.outputs.tag }}-${{ matrix.platform }}"
           stage_dir="staging/${asset_name}"
 
-          mkdir -p "${stage_dir}" dist
+          mkdir -p "${stage_dir}/runtime/uv" dist
           cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "${stage_dir}/${{ matrix.binary }}"
           chmod +x "${stage_dir}/${{ matrix.binary }}"
           cp -R pipeline "${stage_dir}/pipeline"
           find "${stage_dir}/pipeline" -type d -name '__pycache__' -exec rm -rf {} +
           find "${stage_dir}/pipeline" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
           cp requirements.txt README.md "${stage_dir}/"
+
+          uv_url="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${{ matrix.target }}.tar.gz"
+          uv_tmp="${RUNNER_TEMP}/uv-extract"
+          rm -rf "${uv_tmp}" && mkdir -p "${uv_tmp}"
+          curl --retry 3 --retry-delay 5 -fsSL "${uv_url}" -o "${uv_tmp}/uv.tar.gz"
+          tar -xzf "${uv_tmp}/uv.tar.gz" -C "${uv_tmp}"
+          uv_bin="$(find "${uv_tmp}" -type f -name uv | head -n 1)"
+          if [[ -z "${uv_bin}" ]]; then
+            echo "::error::Failed to locate uv binary in ${uv_url}"
+            exit 1
+          fi
+          cp "${uv_bin}" "${stage_dir}/runtime/uv/uv"
+          chmod +x "${stage_dir}/runtime/uv/uv"
 
           tar -czf "dist/${asset_name}.tar.gz" -C staging "${asset_name}"
           ls -lh "dist/${asset_name}.tar.gz"
@@ -434,8 +448,9 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $assetName = "$env:APP_NAME-${{ needs.prepare.outputs.tag }}-${{ matrix.platform }}"
           $stageDir = Join-Path "staging" $assetName
+          $uvDir = Join-Path $stageDir "runtime\uv"
 
-          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          New-Item -ItemType Directory -Force -Path $uvDir | Out-Null
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
 
           Copy-Item -Path "target\${{ matrix.target }}\release\${{ matrix.binary }}" -Destination (Join-Path $stageDir "${{ matrix.binary }}") -Force
@@ -443,6 +458,18 @@ jobs:
           Get-ChildItem -Path (Join-Path $stageDir "pipeline") -Include "__pycache__" -Recurse -Directory | Remove-Item -Recurse -Force
           Get-ChildItem -Path (Join-Path $stageDir "pipeline") -Include "*.pyc", "*.pyo" -Recurse -File | Remove-Item -Force
           Copy-Item -Path "requirements.txt", "README.md" -Destination $stageDir -Force
+
+          $uvUrl = "https://github.com/astral-sh/uv/releases/download/$env:UV_VERSION/uv-${{ matrix.target }}.zip"
+          $uvTmp = Join-Path $env:RUNNER_TEMP "uv-extract"
+          if (Test-Path $uvTmp) { Remove-Item -Recurse -Force $uvTmp }
+          New-Item -ItemType Directory -Force -Path $uvTmp | Out-Null
+          $uvZip = Join-Path $uvTmp "uv.zip"
+          & curl.exe -fsSL --retry 3 --retry-delay 5 $uvUrl -o $uvZip
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download ${uvUrl}" }
+          Expand-Archive -Path $uvZip -DestinationPath $uvTmp -Force
+          $uvExe = Get-ChildItem -Path $uvTmp -Filter "uv.exe" -Recurse | Select-Object -First 1
+          if (-not $uvExe) { throw "Failed to locate uv.exe in ${uvUrl}" }
+          Copy-Item -Path $uvExe.FullName -Destination (Join-Path $uvDir "uv.exe") -Force
 
           $zipPath = Join-Path "dist" "${assetName}.zip"
           Compress-Archive -Path $stageDir -DestinationPath $zipPath -Force
@@ -501,7 +528,7 @@ jobs:
 
             Checksums are provided in `SHA256SUMS.txt`.
 
-            ### Runtime Prerequisites
-            - **GStreamer 1.0** runtime & plugins (`base`, `good`, `bad` / `libav`)
-            - **FFmpeg** (`ffmpeg` and `ffprobe`) on `PATH`
-            - **Python 3.11–3.13** (packages can be installed automatically via the in-app **Setup Wizard** or `pip install -r requirements.txt`)
+            ### Zero-Setup Runtime & In-App Updates
+            - **Zero-click first run**: Each archive bundles `uv` (`v${{ env.UV_VERSION }}`). On first launch, Khmer Dub Studio automatically provisions standalone Python 3.12, Python dependencies, and static FFmpeg/FFprobe into your persistent app data folder — no manual Python or FFmpeg install needed.
+            - **Fast, clean updates**: Future updates reuse your persistent Python runtime, FFmpeg, CUDA packages, and settings, and can be applied in-place via **Update Now** inside the app.
+            - **System prerequisite**: **GStreamer 1.0** runtime & plugins (`base`, `good`, `bad` / `libav`) for native video playback.

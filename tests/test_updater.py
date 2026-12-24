@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import tarfile
 from pathlib import Path
 
 import httpx
@@ -14,7 +15,7 @@ from pipeline import updater
 def test_parse_semver_and_check_latest_release(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert updater.parse_semver("v0.2.1") > updater.parse_semver("0.1.9")
+    assert updater.parse_semver("v0.2.5") > updater.parse_semver("0.2.4")
     assert updater.parse_semver("0.1.0") == (0, 1, 0)
 
     class FakeResp:
@@ -31,26 +32,33 @@ def test_parse_semver_and_check_latest_release(
         lambda *_args, **_kwargs: FakeResp(
             200,
             {
-                "tag_name": "v0.2.0",
-                "html_url": "https://github.com/horrorbringer/khmer-dubbing/releases/tag/v0.2.0",
-                "body": "Faster TTS & Timeline UI",
+                "tag_name": "v0.3.0",
+                "html_url": "https://github.com/horrorbringer/khmmer-dubbing-gpui/releases/tag/v0.3.0",
+                "body": "Zero-setup uv runtime & in-app updates",
                 "assets": [
                     {
-                        "name": "Khmer Dubbing_0.2.0_x64-setup.exe",
-                        "size": 123456,
-                        "browser_download_url": "https://github.com/horrorbringer/khmer-dubbing/releases/download/v0.2.0/Khmer.Dubbing_0.2.0_x64-setup.exe",
-                    }
+                        "name": "khmer-dub-studio-v0.3.0-linux-x86_64.tar.gz",
+                        "size": 24000000,
+                        "browser_download_url": "https://github.com/horrorbringer/khmmer-dubbing-gpui/releases/download/v0.3.0/khmer-dub-studio-v0.3.0-linux-x86_64.tar.gz",
+                    },
+                    {
+                        "name": "khmer-dub-studio-v0.3.0-windows-x86_64.zip",
+                        "size": 25000000,
+                        "browser_download_url": "https://github.com/horrorbringer/khmmer-dubbing-gpui/releases/download/v0.3.0/khmer-dub-studio-v0.3.0-windows-x86_64.zip",
+                    },
                 ],
             },
         ),
     )
 
-    code = updater.main(["check", "--current-version", "0.1.0", "--json"])
+    code = updater.main(
+        ["check", "--current-version", "0.2.4", "--platform", "linux-x86_64", "--json"]
+    )
     assert code == 0
     out = json.loads(capsys.readouterr().out)
     assert out["update_available"] is True
-    assert out["latest_version"] == "0.2.0"
-    assert out["asset_name"] == "Khmer Dubbing_0.2.0_x64-setup.exe"
+    assert out["latest_version"] == "0.3.0"
+    assert out["asset_name"] == "khmer-dub-studio-v0.3.0-linux-x86_64.tar.gz"
 
 
 def test_download_update_installer_streams_file(
@@ -66,14 +74,47 @@ def test_download_update_installer_streams_file(
             return False
 
         def iter_bytes(self, chunk_size: int = 65536):
-            yield b"MZ_FAKE_SETUP_EXE"
+            yield b"FAKE_ARCHIVE_BYTES"
 
     monkeypatch.setattr(httpx, "stream", lambda *_args, **_kwargs: FakeStream())
     monkeypatch.setattr(updater.tempfile, "gettempdir", lambda: str(tmp_path))
 
     out_path = updater.download_update_installer(
-        "https://github.com/horrorbringer/khmer-dubbing/releases/download/v0.2.0/setup.exe",
-        filename="Khmer-setup.exe",
+        "https://github.com/horrorbringer/khmmer-dubbing-gpui/releases/download/v0.3.0/khmer-dub-studio-v0.3.0-linux-x86_64.tar.gz",
+        filename="khmer-dub-studio-v0.3.0-linux-x86_64.tar.gz",
     )
     assert out_path.is_file()
-    assert out_path.read_bytes() == b"MZ_FAKE_SETUP_EXE"
+    assert out_path.read_bytes() == b"FAKE_ARCHIVE_BYTES"
+
+
+def test_apply_release_update_replaces_app_files_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Build an existing install directory
+    install_dir = tmp_path / "installed"
+    (install_dir / "pipeline").mkdir(parents=True)
+    (install_dir / "pipeline" / "run_all.py").write_text("old", encoding="utf-8")
+    (install_dir / "requirements.txt").write_text("httpx>=0.27\n", encoding="utf-8")
+    bin_name = "khmer-dub-studio.exe" if updater.sys.platform.startswith("win") else "khmer-dub-studio"
+    (install_dir / bin_name).write_bytes(b"OLD_BIN")
+
+    # Build a fake release .tar.gz archive
+    src_stage = tmp_path / "pkg_src" / "khmer-dub-studio-v0.3.0-linux-x86_64"
+    (src_stage / "pipeline").mkdir(parents=True)
+    (src_stage / "pipeline" / "run_all.py").write_text("new_pipeline", encoding="utf-8")
+    (src_stage / "requirements.txt").write_text("httpx>=0.28\n", encoding="utf-8")
+    (src_stage / bin_name).write_bytes(b"NEW_BIN")
+    archive_file = tmp_path / "update.tar.gz"
+    with tarfile.open(archive_file, "w:gz") as tf:
+        tf.add(src_stage, arcname=src_stage.name)
+
+    monkeypatch.setattr(updater, "download_update_archive", lambda **_kw: archive_file)
+
+    result = updater.apply_release_update(
+        url="https://github.com/horrorbringer/khmmer-dubbing-gpui/releases/download/v0.3.0/update.tar.gz",
+        install_dir=install_dir,
+    )
+    assert result["ok"] is True
+    assert (install_dir / "pipeline" / "run_all.py").read_text(encoding="utf-8") == "new_pipeline"
+    assert (install_dir / "requirements.txt").read_text(encoding="utf-8") == "httpx>=0.28\n"
+    assert (install_dir / bin_name).read_bytes() == b"NEW_BIN"

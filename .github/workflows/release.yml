@@ -213,14 +213,21 @@ jobs:
             fi
             local part="${out}.part"
             local waits=(10 20 30 45 60)
-            local attempt rc
+            local attempt rc try_url proto_flag
             for attempt in 1 2 3 4 5 6; do
               rm -f "$part"
-              local proto_args=()
-              if (( attempt % 2 == 1 )); then
-                proto_args=(--http1.1)
+              if (( attempt == 1 )); then
+                try_url="$url"
+              else
+                try_url="${url}?cb=$(date +%s)_${attempt}"
               fi
-              if curl "${proto_args[@]}" -fsSL --connect-timeout 30 --max-time 600 "$url" -o "$part"; then
+              if (( attempt % 2 == 1 )); then
+                proto_flag="--http1.1"
+              else
+                proto_flag="--http2"
+              fi
+              echo "Download attempt ${attempt}/6 (${proto_flag}): ${try_url}"
+              if curl "${proto_flag}" -fsSL --connect-timeout 30 --max-time 600 "$try_url" -o "$part"; then
                 mv -f "$part" "$out"
                 return 0
               else

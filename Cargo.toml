@@ -1,6 +1,6 @@
 [package]
 name = "khmer-dub-studio"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "Lightweight native GPUI desktop studio for local Khmer video dubbing"
 

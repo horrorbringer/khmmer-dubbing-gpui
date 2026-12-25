@@ -161,3 +161,28 @@ def test_apply_release_update_copies_bundled_gstreamer_dlls_and_plugins(
     assert (
         install_dir / "libexec" / "gstreamer-1.0" / "gst-plugin-scanner.exe"
     ).read_bytes() == b"SCANNER"
+
+
+def test_select_platform_asset_prefers_windows_zip_over_setup_exe_for_in_place_updates() -> None:
+    assets = [
+        {
+            "name": "khmer-dub-studio-v0.3.2-windows-x86_64-setup.exe",
+            "browser_download_url": "https://example.com/setup.exe",
+        },
+        {
+            "name": "khmer-dub-studio-v0.3.2-windows-x86_64.zip",
+            "browser_download_url": "https://example.com/portable.zip",
+        },
+        {
+            "name": "khmer-dub-studio-v0.3.2-windows-arm64-setup.exe",
+            "browser_download_url": "https://example.com/arm64-setup.exe",
+        },
+        {
+            "name": "khmer-dub-studio-v0.3.2-windows-arm64.zip",
+            "browser_download_url": "https://example.com/arm64-portable.zip",
+        },
+    ]
+    picked_x64 = updater._select_platform_asset(assets, platform_tag="windows-x86_64")
+    picked_arm = updater._select_platform_asset(assets, platform_tag="windows-arm64")
+    assert picked_x64 is not None and picked_x64["name"].endswith("windows-x86_64.zip")
+    assert picked_arm is not None and picked_arm["name"].endswith("windows-arm64.zip")

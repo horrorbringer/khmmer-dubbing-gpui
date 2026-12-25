@@ -459,6 +459,9 @@ jobs:
           Get-ChildItem -Path (Join-Path $stageDir "pipeline") -Include "__pycache__" -Recurse -Directory | Remove-Item -Recurse -Force
           Get-ChildItem -Path (Join-Path $stageDir "pipeline") -Include "*.pyc", "*.pyo" -Recurse -File | Remove-Item -Force
           Copy-Item -Path "requirements.txt", "README.md" -Destination $stageDir -Force
+          if (Test-Path "packaging\windows\khmer-dub-studio.ico") {
+            Copy-Item -Path "packaging\windows\khmer-dub-studio.ico" -Destination (Join-Path $stageDir "khmer-dub-studio.ico") -Force
+          }
 
           $uvUrl = "https://github.com/astral-sh/uv/releases/download/$env:UV_VERSION/uv-${{ matrix.target }}.zip"
           $uvTmp = Join-Path $env:RUNNER_TEMP "uv-extract"
@@ -570,6 +573,64 @@ jobs:
           Compress-Archive -Path $stageDir -DestinationPath $zipPath -Force
           Get-Item $zipPath | Format-Table Name, Length
 
+          # Build self-contained Windows Inno Setup installer (.exe) alongside the portable .zip
+          $isccCandidates = @(
+            (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) }
+          $iscc = $isccCandidates | Select-Object -First 1
+
+          if (-not $iscc) {
+            Write-Host "Inno Setup compiler not found; installing via Chocolatey..."
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              Write-Warning "Chocolatey install returned ${LASTEXITCODE}; trying winget..."
+              winget install --id JRSoftware.InnoSetup --exact --silent --accept-package-agreements --accept-source-agreements
+            }
+            $isccCandidates = @(
+              (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { $_ -and (Test-Path $_) }
+            $iscc = $isccCandidates | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            throw "Failed to locate Inno Setup compiler (ISCC.exe)."
+          }
+
+          $appVersion = "${{ needs.prepare.outputs.version }}"
+          $numMatch = [regex]::Match($appVersion, '^\d+\.\d+\.\d+')
+          $numericVersion = if ($numMatch.Success) { "$($numMatch.Value).0" } else { "0.0.0.0" }
+          $isccVer = (Get-Item $iscc).VersionInfo.FileVersionRaw
+          $x64ArchToken = if ($isccVer -and ($isccVer -ge [version]"6.3.0.0")) { "x64compatible" } else { "x64" }
+          $innoArch = if ("${{ matrix.gst_arch }}" -eq "arm64") { "arm64" } else { $x64ArchToken }
+          $stageAbs = (Resolve-Path $stageDir).Path
+          $distAbs = (Resolve-Path "dist").Path
+          $iconAbs = (Resolve-Path "packaging\windows\khmer-dub-studio.ico").Path
+          $issAbs = (Resolve-Path "packaging\windows\khmer-dub-studio.iss").Path
+          $setupBase = "${assetName}-setup"
+
+          Write-Host "Building Inno Setup installer with ${iscc} (arch=${innoArch}, version=${appVersion})..."
+          & $iscc `
+            "/DMyAppVersion=${appVersion}" `
+            "/DMyAppNumericVersion=${numericVersion}" `
+            "/DMyAppArch=${innoArch}" `
+            "/DSourceDir=${stageAbs}" `
+            "/DOutputDir=${distAbs}" `
+            "/DOutputBaseFilename=${setupBase}" `
+            "/DIconFile=${iconAbs}" `
+            $issAbs
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup compiler failed with exit code ${LASTEXITCODE}"
+          }
+
+          $setupExe = Join-Path "dist" "${setupBase}.exe"
+          if (-not (Test-Path $setupExe)) {
+            throw "Expected installer was not created: ${setupExe}"
+          }
+          Get-Item $setupExe | Format-Table Name, Length
+
       - name: Upload platform artifact
         uses: actions/upload-artifact@v4
         with:
@@ -596,7 +657,7 @@ jobs:
         working-directory: release-assets
         run: |
           set -euo pipefail
-          LC_ALL=C sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          LC_ALL=C sha256sum *.tar.gz *.zip *.exe > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
@@ -612,19 +673,21 @@ jobs:
             ## Khmer Dub Studio ${{ needs.prepare.outputs.tag }}
 
             ### Downloads
-            | Platform | Architecture | Archive |
+            | Platform | Architecture | Download |
             | --- | --- | --- |
+            | Windows (Installer — Recommended) | x86_64 | `khmer-dub-studio-${{ needs.prepare.outputs.tag }}-windows-x86_64-setup.exe` |
+            | Windows (Installer — Recommended) | ARM64 | `khmer-dub-studio-${{ needs.prepare.outputs.tag }}-windows-arm64-setup.exe` |
+            | Windows (Portable Archive) | x86_64 | `khmer-dub-studio-${{ needs.prepare.outputs.tag }}-windows-x86_64.zip` |
+            | Windows (Portable Archive) | ARM64 | `khmer-dub-studio-${{ needs.prepare.outputs.tag }}-windows-arm64.zip` |
             | Linux | x86_64 | `khmer-dub-studio-${{ needs.prepare.outputs.tag }}-linux-x86_64.tar.gz` |
             | Linux | ARM64 | `khmer-dub-studio-${{ needs.prepare.outputs.tag }}-linux-arm64.tar.gz` |
             | macOS | Apple Silicon (ARM64) | `khmer-dub-studio-${{ needs.prepare.outputs.tag }}-macos-arm64.tar.gz` |
             | macOS | Intel (x86_64) | `khmer-dub-studio-${{ needs.prepare.outputs.tag }}-macos-x86_64.tar.gz` |
-            | Windows | x86_64 | `khmer-dub-studio-${{ needs.prepare.outputs.tag }}-windows-x86_64.zip` |
-            | Windows | ARM64 | `khmer-dub-studio-${{ needs.prepare.outputs.tag }}-windows-arm64.zip` |
 
             Checksums are provided in `SHA256SUMS.txt`.
 
             ### Zero-Setup Runtime & In-App Updates
             - **Zero-click first run**: Each archive bundles `uv` (`v${{ env.UV_VERSION }}`). On first launch, Khmer Dub Studio automatically provisions standalone Python 3.12, Python dependencies, and static FFmpeg/FFprobe into your persistent app data folder — no manual Python or FFmpeg install needed.
             - **Fast, clean updates**: Future updates reuse your persistent Python runtime, FFmpeg, CUDA packages, and settings, and can be applied in-place via **Update Now** inside the app.
-            - **Self-contained Windows package**: Windows `.zip` archives now bundle the GStreamer 1.0 runtime DLLs & media playback plugins alongside `khmer-dub-studio.exe` — no separate GStreamer installation needed on Windows.
+            - **Self-contained Windows installer & archive**: Both the Windows `-setup.exe` installer (no admin rights required) and portable `.zip` bundle the GStreamer 1.0 runtime DLLs & media playback plugins alongside `khmer-dub-studio.exe` — no separate GStreamer installation needed on Windows.
             - **Linux & macOS system prerequisite**: **GStreamer 1.0** runtime & plugins (`base`, `good`, `bad` / `libav`) for native video playback.

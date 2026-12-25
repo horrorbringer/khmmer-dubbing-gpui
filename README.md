@@ -15,7 +15,7 @@ A lightweight, GPU-accelerated native desktop studio for dubbing foreign-languag
 ## Prerequisites
 
 - **Rust** (`cargo`)
-- **GStreamer 1.0** runtime & dev libraries (`gstreamer`, `gst-plugins-base`, `gst-plugins-good`, `gst-plugins-bad` / `libav`) when building from source or running on Linux/macOS (Windows release `.zip` archives bundle GStreamer 1.0 runtime DLLs & plugins automatically)
+- **GStreamer 1.0** runtime & dev libraries (`gstreamer`, `gst-plugins-base`, `gst-plugins-good`, `gst-plugins-bad` / `libav`) when building from source or running on Linux/macOS (Windows `-setup.exe` installers and `.zip` archives bundle GStreamer 1.0 runtime DLLs & plugins automatically)
 - **FFmpeg** (and `ffprobe`) on `PATH`
 - **Python 3.11–3.13** with `pip install -r requirements.txt` (or use the in-app **Setup Wizard**; during dev, a sibling `../khmer-dubbing/.venv` is also auto-detected)
 

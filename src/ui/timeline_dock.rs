@@ -914,20 +914,49 @@ impl StudioApp {
                             }),
                         ),
                         p,
+                    ))
+                    .child(inspector_toggle_row(
+                        "Match Actor Delivery",
+                        "Follow original gender, intonation & energy per line",
+                        studio_toggle("tog-delivery", self.match_delivery, self.running, p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.running {
+                                    this.match_delivery = !this.match_delivery;
+                                    cx.notify();
+                                }
+                            })),
+                        p,
                     )),
             )
-            // 4. Speaker Detection
-            .child(
+            // 4. Speakers & Voice Management (always manageable, even with Detect Speakers off)
+            .child({
+                let speakers = self.speakers();
+                let primary_spk = speakers
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "SPEAKER_00".to_string());
+                let primary_voice = self
+                    .speaker_voices
+                    .get(&primary_spk)
+                    .map(|s| s.as_str())
+                    .unwrap_or(&self.tts_voice);
+                let primary_voice_label = edge_voice_label(primary_voice);
+                let is_previewing_primary =
+                    self.previewing_speaker.as_deref() == Some(primary_spk.as_str());
+                let spk_for_menu = primary_spk.clone();
+                let spk_for_prev = primary_spk.clone();
+                let spk_count = speakers.len();
+
                 div()
                     .px(px(12.0))
                     .py(px(10.0))
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    .child(inspector_section_label("SPEAKERS", p))
+                    .child(inspector_section_label("SPEAKERS & VOICES", p))
                     .child(inspector_toggle_row(
                         "Detect Speakers",
-                        "Separate voices during transcription",
+                        "Auto-separate voices during transcription",
                         studio_toggle("tog-diarize", self.diarize, self.running, p).on_click(
                             cx.listener(|this, _, _, cx| {
                                 if !this.running {
@@ -969,8 +998,128 @@ impl StudioApp {
                             );
                         }
                         d.child(seg)
-                    }),
-            )
+                    })
+                    .when(self.tts_backend == "edge", |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_muted)
+                                        .child(if spk_count > 1 {
+                                            format!("{primary_spk} Voice")
+                                        } else {
+                                            "Khmer Voice".to_string()
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            studio_select(
+                                                "aud-default-voice",
+                                                primary_voice_label,
+                                                self.active_menu
+                                                    == Some(ActiveMenu::SpeakerVoice(
+                                                        spk_for_menu.clone(),
+                                                    )),
+                                                self.running,
+                                                p,
+                                            )
+                                            .h(px(24.0))
+                                            .on_click(cx.listener(
+                                                move |this, ev: &ClickEvent, _, cx| {
+                                                    if !this.running {
+                                                        this.toggle_menu_at(
+                                                            ActiveMenu::SpeakerVoice(
+                                                                spk_for_menu.clone(),
+                                                            ),
+                                                            ev.position(),
+                                                            cx,
+                                                        );
+                                                    }
+                                                },
+                                            )),
+                                        )
+                                        .child(with_tooltip(
+                                            studio_icon_btn_svg(
+                                                "aud-prev-voice",
+                                                if is_previewing_primary {
+                                                    IconName::LoaderCircle
+                                                } else {
+                                                    IconName::Play
+                                                },
+                                                PillVariant::PrimaryGhost,
+                                                self.running || is_previewing_primary,
+                                                p,
+                                            )
+                                            .h(px(24.0))
+                                            .min_w(px(24.0))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.preview_speaker_voice(
+                                                    spk_for_prev.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                            "Preview Khmer voice sample",
+                                        )),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                studio_btn(
+                                    "aud-manage-voices",
+                                    format!("Manage Voices ({spk_count})"),
+                                    if self.show_speaker_bar {
+                                        PillVariant::PrimaryGhost
+                                    } else {
+                                        PillVariant::Default
+                                    },
+                                    false,
+                                    p,
+                                )
+                                .flex_1()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_speaker_bar = !this.show_speaker_bar;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                studio_btn_icon(
+                                    "aud-add-speaker",
+                                    IconName::Plus,
+                                    "Speaker",
+                                    PillVariant::Default,
+                                    self.running,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.add_speaker(cx);
+                                })),
+                            ),
+                    )
+                    .when(!self.diarize, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(p.text_dim)
+                                .child("Manual speaker & voice assignment stays active even with Detect Speakers off."),
+                        )
+                    })
+            })
     }
 
     fn render_subtitles_tools_tab(

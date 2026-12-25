@@ -147,6 +147,11 @@ pub fn build_pipeline_args(options: &DubbingOptions) -> Vec<String> {
     } else {
         args.push("--no-fit-gaps".to_string());
     }
+    if options.match_delivery {
+        args.push("--match-delivery".to_string());
+    } else {
+        args.push("--no-match-delivery".to_string());
+    }
     if let Some(sub_fmt) = &options.subtitle_format {
         if sub_fmt == "srt" || sub_fmt == "vtt" {
             args.push("--export-subtitles".to_string());
@@ -881,6 +886,11 @@ pub fn preview_dub_mix(options: &MixPreviewOptions) -> Result<MixPreviewResult, 
         args.push("--fit-gaps".to_string());
     } else {
         args.push("--no-fit-gaps".to_string());
+    }
+    if options.match_delivery {
+        args.push("--match-delivery".to_string());
+    } else {
+        args.push("--no-match-delivery".to_string());
     }
 
     let mut cmd = python_command(&python);
@@ -1692,6 +1702,7 @@ mod tests {
             subtitle_style: Some("capcut".into()),
             blur_region: None,
             fit_gaps: true,
+            match_delivery: true,
         };
         let args = build_pipeline_args(&opts);
         assert!(args.contains(&"pipeline.run_all".to_string()));

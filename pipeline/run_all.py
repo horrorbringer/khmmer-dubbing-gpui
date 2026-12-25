@@ -25,6 +25,7 @@ from pipeline.tts import (
     DEFAULT_MMS_MODEL,
     TTS_BACKENDS,
 )
+from pipeline.voice_match import delivery_source_kwargs
 from pipeline.vocals import (
     extract_instrumental_from_video,
     get_cached_instrumental_path,
@@ -239,6 +240,7 @@ def _run_render(
     subtitle_position: str = "bottom",
     subtitle_style: str = "classic",
     blur_region: dict[str, Any] | None = None,
+    match_delivery: bool = True,
 ) -> Path:
     dubbed_wav = staging_dir / "dubbed_audio.wav"
     segments_dir = staging_dir / "tts_segments"
@@ -263,6 +265,7 @@ def _run_render(
         max_speed=max_speed,
         fit_gaps=fit_gaps,
         cache_dir=tts_cache_dir,
+        **delivery_source_kwargs(resolved_video, match_delivery),
     )
     if not reports or reports[0].get("status") != "ok":
         raise RuntimeError(f"TTS stage failed: {reports}")
@@ -436,6 +439,7 @@ def run_pipeline(
     subtitle_style: str = "classic",
     blur_region: dict[str, Any] | None = None,
     progress_json: bool = False,
+    match_delivery: bool = True,
 ) -> Path:
     """Run M1-M4 (full), M1 only (transcribe), M1-M2 (prepare), or M3-M4 (render)."""
     resolved_video = video_path.resolve()
@@ -601,6 +605,7 @@ def run_pipeline(
                 subtitle_position=subtitle_position,
                 subtitle_style=subtitle_style,
                 blur_region=blur_region,
+                match_delivery=match_delivery,
             )
 
         if mode != "full":
@@ -671,6 +676,7 @@ def run_pipeline(
             subtitle_position=subtitle_position,
             subtitle_style=subtitle_style,
             blur_region=blur_region,
+            match_delivery=match_delivery,
         )
 
     if work_dir is not None:
@@ -806,6 +812,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Borrow trailing silence before the next line to avoid rushing TTS (default: true).",
     )
     parser.add_argument(
+        "--match-delivery",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Make each Khmer line follow the original actor's gender, intonation and energy (default: true).",
+    )
+    parser.add_argument(
         "--export-subtitles",
         default="none",
         choices=["none", "srt", "vtt", "ass"],
@@ -900,6 +912,7 @@ def main(argv: list[str] | None = None) -> int:
             duck=args.duck,
             max_speed=args.max_speed,
             fit_gaps=args.fit_gaps,
+            match_delivery=args.match_delivery,
             export_subtitles_fmt=args.export_subtitles,
             dual_subtitles=args.dual_subtitles,
             burn_subtitles=args.burn_subtitles,

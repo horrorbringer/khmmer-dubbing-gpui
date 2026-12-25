@@ -11,7 +11,8 @@ use crate::models::*;
 use crate::theme::{neutral_overlay, StudioPalette, StudioTokens, MONO_FONT_FAMILY};
 use crate::ui::widgets::{
     menu_row, menu_row_icon, studio_bar, studio_btn, studio_btn_icon, studio_card, studio_icon_btn,
-    studio_icon_btn_svg, studio_segment_item, studio_tag, studio_toggle, with_tooltip, PillVariant,
+    studio_icon_btn_svg, studio_segment_item, studio_svg, studio_tag, studio_toggle, with_tooltip,
+    PillVariant,
 };
 use crate::ui::{ActiveMenu, LlmHealthState, SettingsTab, StudioApp};
 
@@ -322,6 +323,25 @@ impl StudioApp {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.speaker_voices_edited = true;
                             this.speaker_voices.insert(s_name.clone(), vid.clone());
+                            if s_name == "SPEAKER_00" || this.speakers().len() <= 1 {
+                                this.tts_voice = vid.clone();
+                            }
+                            let affected: Vec<usize> = this
+                                .segments
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, seg)| {
+                                    let key = if seg.speaker.is_empty() {
+                                        "SPEAKER_00"
+                                    } else {
+                                        seg.speaker.as_str()
+                                    };
+                                    (key == s_name).then_some(i)
+                                })
+                                .collect();
+                            for i in affected {
+                                this.preview_meta.remove(&i);
+                            }
                             this.close_menu();
                             cx.notify();
                         })),
@@ -478,32 +498,129 @@ impl StudioApp {
                 let current = self
                     .segments
                     .get(idx)
-                    .map(|s| s.speaker.as_str())
-                    .unwrap_or("SPEAKER_00");
-                let mut c = popup_card(196.0, p)
+                    .map(|s| {
+                        if s.speaker.is_empty() {
+                            "SPEAKER_00"
+                        } else {
+                            s.speaker.as_str()
+                        }
+                    })
+                    .unwrap_or("SPEAKER_00")
+                    .to_string();
+                let mut c = popup_card(248.0, p)
                     .child(menu_header(&format!("LINE #{} SPEAKER", idx + 1), p));
                 for spk in &speakers {
-                    let active = current == spk;
+                    let active = current == *spk;
                     let s_owned = spk.clone();
+                    let pal = get_speaker_palette(spk, &speakers);
+                    let voice_id = self
+                        .speaker_voices
+                        .get(spk)
+                        .map(|s| s.as_str())
+                        .unwrap_or(&self.tts_voice);
+                    let label = if self.tts_backend == "edge" {
+                        format!("{spk} · {}", edge_voice_label(voice_id))
+                    } else {
+                        spk.clone()
+                    };
+                    c = c.child(
+                        div()
+                            .id(SharedString::from(format!("rs-{idx}-{spk}")))
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .rounded(px(StudioTokens::RADIUS_SM))
+                            .cursor_pointer()
+                            .bg(if active { p.primary_bg } else { gpui_kit::transparent_black() })
+                            .hover(|s| s.bg(p.bg_hover))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if idx < this.segments.len() {
+                                    this.push_undo_snapshot();
+                                    this.segments[idx].speaker = s_owned.clone();
+                                    this.preview_meta.remove(&idx);
+                                    this.mark_script_dirty();
+                                }
+                                this.close_menu();
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .size(px(7.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgb(pal.dot))
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(if active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if active { p.primary } else { p.text_main })
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(label),
+                                    ),
+                            )
+                            .when(active, |d| {
+                                d.child(studio_svg(IconName::Check, 12.0).text_color(p.primary))
+                            }),
+                    );
+                }
+                c = c.child(div().h(px(1.0)).my(px(3.0)).bg(p.border)).child(
+                    menu_row_icon(
+                        SharedString::from(format!("rs-add-{idx}")),
+                        Some(IconName::Plus),
+                        "Add New Speaker & Assign",
+                        false,
+                        false,
+                        false,
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let new_spk = this.add_speaker_returning_name(cx);
+                        if idx < this.segments.len() {
+                            this.push_undo_snapshot();
+                            this.segments[idx].speaker = new_spk.clone();
+                            this.preview_meta.remove(&idx);
+                            this.mark_script_dirty();
+                            this.status_label =
+                                format!("Added {new_spk} and assigned to line #{}", idx + 1);
+                        }
+                        this.close_menu();
+                        cx.notify();
+                    })),
+                );
+                if self.tts_backend == "edge" {
+                    let cur_for_voice = current.clone();
                     c = c.child(
                         menu_row_icon(
-                            SharedString::from(format!("rs-{idx}-{spk}")),
-                            None,
-                            spk.clone(),
-                            active,
+                            SharedString::from(format!("rs-voice-{idx}")),
+                            Some(IconName::Volume2),
+                            format!("Change Voice for {current}…"),
+                            false,
                             false,
                             false,
                             p,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if idx < this.segments.len() {
-                                this.push_undo_snapshot();
-                                this.segments[idx].speaker = s_owned.clone();
-                                this.preview_meta.remove(&idx);
-                                this.mark_script_dirty();
-                            }
-                            this.close_menu();
-                            cx.notify();
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                            this.toggle_menu_at(
+                                ActiveMenu::SpeakerVoice(cur_for_voice.clone()),
+                                ev.position(),
+                                cx,
+                            );
                         })),
                     );
                 }

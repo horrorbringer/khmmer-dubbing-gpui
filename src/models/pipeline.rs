@@ -69,6 +69,8 @@ pub struct DubbingOptions {
     pub subtitle_style: Option<String>,
     pub blur_region: Option<serde_json::Value>,
     pub fit_gaps: bool,
+    #[serde(default = "default_true")]
+    pub match_delivery: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +87,8 @@ pub struct MixPreviewOptions {
     pub dub_volume: f64,
     pub normalize_dub: bool,
     pub fit_gaps: bool,
+    #[serde(default = "default_true")]
+    pub match_delivery: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -466,4 +470,8 @@ mod tests {
         assert_eq!(td.as_deref(), Some("Processing 142/161 (88%)…"));
         assert!((tf.unwrap() - (142.0 / 161.0)).abs() < 1e-3);
     }
+}
+
+fn default_true() -> bool {
+    true
 }

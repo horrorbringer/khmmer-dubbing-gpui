@@ -214,13 +214,13 @@ impl StudioApp {
                             .flex()
                             .items_center()
                             .gap(px(4.0))
-                            .when(self.tts_backend == "edge", |d| {
+                            .child({
                                 let label = if speakers.len() > 1 {
                                     format!("Voices ({})", speakers.len())
                                 } else {
                                     "Voices".to_string()
                                 };
-                                d.child(
+                                with_tooltip(
                                     studio_btn(
                                         "tb-voices-bar",
                                         label,
@@ -236,6 +236,7 @@ impl StudioApp {
                                         this.show_speaker_bar = !this.show_speaker_bar;
                                         cx.notify();
                                     })),
+                                    "Manage speakers & Khmer voice cast (works with or without Detect Speakers)",
                                 )
                             })
                             .when(has_video, |d| {
@@ -566,8 +567,8 @@ impl StudioApp {
                         ),
                 )
             })
-            // 4. COLLAPSIBLE SPEAKER & VOICE CAST BAR
-            .when(self.show_speaker_bar && self.tts_backend == "edge", |d| {
+            // 4. COLLAPSIBLE SPEAKER & VOICE CAST BAR (works regardless of Detect Speakers or TTS engine)
+            .when(self.show_speaker_bar, |d| {
                 d.child(self.render_speaker_bar(speakers, speaker_counts, p, cx))
             })
             // 5. EMBEDDED SUBTITLE TRACK BANNER
@@ -818,6 +819,7 @@ impl StudioApp {
             let spk_for_prev = spk.clone();
             let spk_for_ren = spk.clone();
             let spk_for_merge = spk.clone();
+            let spk_for_del = spk.clone();
 
             let mut chip = div()
                 .px(px(7.0))
@@ -923,43 +925,45 @@ impl StudioApp {
                             }))
                             .child(format!("{spk} ({cnt})")),
                     )
-                    .child(
-                        studio_btn(
-                            SharedString::from(format!("spk-voice-{spk}")),
-                            v_label,
-                            PillVariant::Default,
-                            self.running,
-                            p,
+                    .when(self.tts_backend == "edge", |d| {
+                        d.child(
+                            studio_btn(
+                                SharedString::from(format!("spk-voice-{spk}")),
+                                v_label,
+                                PillVariant::Default,
+                                self.running,
+                                p,
+                            )
+                            .h(px(22.0))
+                            .child(studio_svg(IconName::ChevronDown, 11.0).text_color(p.text_dim))
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                this.toggle_menu_at(
+                                    ActiveMenu::SpeakerVoice(spk_for_voice.clone()),
+                                    ev.position(),
+                                    cx,
+                                );
+                            })),
                         )
-                        .h(px(22.0))
-                        .child(studio_svg(IconName::ChevronDown, 11.0).text_color(p.text_dim))
-                        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                            this.toggle_menu_at(
-                                ActiveMenu::SpeakerVoice(spk_for_voice.clone()),
-                                ev.position(),
-                                cx,
-                            );
-                        })),
-                    )
-                    .child(with_tooltip(
-                        studio_icon_btn_svg(
-                            SharedString::from(format!("spk-prev-{spk}")),
-                            if is_previewing {
-                                IconName::LoaderCircle
-                            } else {
-                                IconName::Play
-                            },
-                            PillVariant::PrimaryGhost,
-                            self.running || is_previewing,
-                            p,
-                        )
-                        .h(px(22.0))
-                        .min_w(px(22.0))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.preview_speaker_voice(spk_for_prev.clone(), cx);
-                        })),
-                        "Preview Khmer voice sample",
-                    ))
+                        .child(with_tooltip(
+                            studio_icon_btn_svg(
+                                SharedString::from(format!("spk-prev-{spk}")),
+                                if is_previewing {
+                                    IconName::LoaderCircle
+                                } else {
+                                    IconName::Play
+                                },
+                                PillVariant::PrimaryGhost,
+                                self.running || is_previewing,
+                                p,
+                            )
+                            .h(px(22.0))
+                            .min_w(px(22.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.preview_speaker_voice(spk_for_prev.clone(), cx);
+                            })),
+                            "Preview Khmer voice sample",
+                        ))
+                    })
                     .child(with_tooltip(
                         studio_icon_btn_svg(
                             SharedString::from(format!("spk-ren-{spk}")),
@@ -997,6 +1001,23 @@ impl StudioApp {
                                 );
                             })),
                             "Merge speaker into another",
+                        ))
+                    })
+                    .when(cnt == 0 && speakers.len() > 1, |d| {
+                        d.child(with_tooltip(
+                            studio_icon_btn_svg(
+                                SharedString::from(format!("spk-del-{spk}")),
+                                IconName::X,
+                                PillVariant::Subtle,
+                                self.running,
+                                p,
+                            )
+                            .h(px(22.0))
+                            .min_w(px(22.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_unused_speaker(&spk_for_del, cx);
+                            })),
+                            "Remove unused speaker",
                         ))
                     });
             }
@@ -1478,16 +1499,32 @@ impl StudioApp {
                             )
                             .child(studio_svg(IconName::ChevronDown, 10.5).text_color(p.text_dim)),
                     )
-                    .child(
+                    .child({
+                        let spk_for_voice_click = speaker_key.to_string();
+                        let can_pick_voice = self.tts_backend == "edge" && !self.running;
                         div()
+                            .id(SharedString::from(format!("row-voice-{idx}")))
                             .pl(px(6.0))
+                            .pr(px(4.0))
+                            .rounded(px(3.0))
                             .text_size(px(10.0))
                             .text_color(p.text_dim)
                             .overflow_hidden()
                             .text_ellipsis()
                             .whitespace_nowrap()
-                            .child(voice_caption),
-                    ),
+                            .when(can_pick_voice, |d| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.bg(p.bg_hover).text_color(p.primary))
+                                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                        this.toggle_menu_at(
+                                            ActiveMenu::SpeakerVoice(spk_for_voice_click.clone()),
+                                            ev.position(),
+                                            cx,
+                                        );
+                                    }))
+                            })
+                            .child(voice_caption)
+                    }),
             )
             // Col 4: Source text + Borderless Khmer text (Input only when selected)
             .child(

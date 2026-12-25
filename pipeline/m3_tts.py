@@ -28,8 +28,16 @@ def run_m3(
     max_speed: float = 1.35,
     fit_gaps: bool = False,
     cache_dir: Path | None = None,
+    source_audio: Path | None = None,
+    source_is_vocals: bool = True,
+    match_delivery: bool = True,
 ) -> list[dict[str, Any]]:
-    """Generate Khmer speech WAV(s) from an M2 translated_km.json file."""
+    """Generate Khmer speech WAV(s) from an M2 translated_km.json file.
+
+    When ``match_delivery`` is on and ``source_audio`` (16 kHz mono WAV of the
+    original dialogue) is given, each Khmer line follows the original actor's
+    gender, intonation and energy (see :mod:`pipeline.voice_match`).
+    """
     resolved_input = translated_path.resolve()
     if not resolved_input.is_file():
         raise FileNotFoundError(f"Translated JSON file not found: {resolved_input}")
@@ -56,6 +64,28 @@ def run_m3(
         else speaker_voices
     )
 
+    def _delivery_plan_for(name: str) -> dict[int, dict[str, Any]] | None:
+        if not match_delivery or source_audio is None or not Path(source_audio).is_file():
+            return None
+        try:
+            from pipeline.voice_match import compute_delivery_plan_for_source
+
+            return compute_delivery_plan_for_source(
+                segments,
+                Path(source_audio),
+                resolved_speaker_voices if name == "edge" else speaker_voices,
+                voice,
+                backend=name,
+                clean_vocals=source_is_vocals,
+            )
+        except Exception as exc:
+            print(
+                f"[tts] Voice match skipped ({exc}).",
+                file=sys.stderr,
+                flush=True,
+            )
+            return None
+
     if backend == "all":
         backends = sorted(TTS_BACKENDS)
         results: list[dict[str, Any]] = []
@@ -79,6 +109,7 @@ def run_m3(
                     max_speed=max_speed,
                     fit_gaps=fit_gaps,
                     cache_dir=cache_dir,
+                    delivery_plan=_delivery_plan_for(name),
                 )
                 results.append({"status": "ok", **report})
             except Exception as exc:
@@ -127,6 +158,7 @@ def run_m3(
         max_speed=max_speed,
         fit_gaps=fit_gaps,
         cache_dir=cache_dir,
+        delivery_plan=_delivery_plan_for(backend),
     )
     return [{"status": "ok", **report}]
 

@@ -11,6 +11,7 @@ from typing import Any
 
 from pipeline.audio import get_wav_duration
 from pipeline.m3_tts import run_m3
+from pipeline.voice_match import delivery_source_kwargs
 from pipeline.merge import has_audio_stream, mix_dub_audio_preview
 from pipeline.tts import DEFAULT_EDGE_VOICE, DEFAULT_MMS_MODEL, TTS_BACKENDS
 from pipeline.vocals import (
@@ -34,6 +35,7 @@ def render_mix_preview(
     normalize_dub: bool = False,
     max_speed: float = 1.35,
     fit_gaps: bool = True,
+    match_delivery: bool = True,
 ) -> dict[str, Any]:
     """Synthesize Khmer speech and mix optional background into a preview WAV."""
     resolved_video = video_path.resolve()
@@ -64,6 +66,7 @@ def render_mix_preview(
             max_speed=max_speed,
             fit_gaps=fit_gaps,
             cache_dir=tts_cache_dir,
+            **delivery_source_kwargs(resolved_video, match_delivery),
         )
         if not reports or reports[0].get("status") != "ok":
             raise RuntimeError(f"TTS stage failed: {reports}")
@@ -125,6 +128,11 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
     )
+    parser.add_argument(
+        "--match-delivery",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
     parser.add_argument("--json", action="store_true")
     return parser
 
@@ -151,6 +159,7 @@ def main(argv: list[str] | None = None) -> int:
         normalize_dub=args.normalize_dub,
         max_speed=args.max_speed,
         fit_gaps=args.fit_gaps,
+        match_delivery=args.match_delivery,
     )
     if args.json:
         print(json.dumps(report, ensure_ascii=False))

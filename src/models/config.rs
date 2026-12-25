@@ -637,6 +637,8 @@ pub struct StudioToolDefaults {
     pub normalize_dub: bool,
     #[serde(default = "default_true")]
     pub fit_gaps: bool,
+    #[serde(default = "default_true")]
+    pub match_delivery: bool,
     #[serde(default = "default_subtitle_format")]
     pub subtitle_format: String,
     #[serde(default)]
@@ -707,6 +709,7 @@ impl Default for StudioToolDefaults {
             dub_volume: 1.0,
             normalize_dub: false,
             fit_gaps: true,
+            match_delivery: true,
             subtitle_format: default_subtitle_format(),
             dual_subtitles: false,
             burn_subtitles: false,

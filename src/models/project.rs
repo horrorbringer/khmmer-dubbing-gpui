@@ -30,6 +30,8 @@ pub struct StudioSession {
     pub dub_volume: f64,
     pub normalize_dub: bool,
     pub fit_gaps: bool,
+    #[serde(default = "default_true")]
+    pub match_delivery: bool,
     pub subtitle_format: String,
     pub dual_subtitles: bool,
     pub burn_subtitles: bool,
@@ -177,4 +179,8 @@ impl KhmerDubProjectFile {
         parsed.segments = segments;
         Ok(parsed)
     }
+}
+
+fn default_true() -> bool {
+    true
 }

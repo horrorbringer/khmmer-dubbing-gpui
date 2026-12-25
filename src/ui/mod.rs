@@ -167,6 +167,7 @@ pub struct StudioApp {
     pub dub_volume: f64,
     pub normalize_dub: bool,
     pub fit_gaps: bool,
+    pub match_delivery: bool,
     pub subtitle_format: String,
     pub dual_subtitles: bool,
     pub burn_subtitles: bool,
@@ -546,6 +547,7 @@ impl StudioApp {
             dub_volume: defaults.dub_volume,
             normalize_dub: defaults.normalize_dub,
             fit_gaps: defaults.fit_gaps,
+            match_delivery: defaults.match_delivery,
             subtitle_format: defaults.subtitle_format,
             dual_subtitles: defaults.dual_subtitles,
             burn_subtitles: defaults.burn_subtitles,
@@ -753,6 +755,13 @@ impl StudioApp {
         }
 
         let mut set: HashSet<String> = self.custom_speakers.iter().cloned().collect();
+        if self.segments.is_empty() {
+            for spk in self.speaker_voices.keys() {
+                if !spk.trim().is_empty() {
+                    set.insert(spk.clone());
+                }
+            }
+        }
         let mut counts = HashMap::new();
         let mut warning_indices = Vec::new();
         let mut filtered_rows = Vec::new();
@@ -760,14 +769,12 @@ impl StudioApp {
         let q = self.search_query.trim().to_ascii_lowercase();
 
         for (idx, seg) in self.segments.iter().enumerate() {
-            if !seg.speaker.is_empty() {
-                set.insert(seg.speaker.clone());
-            }
             let spk_key = if seg.speaker.is_empty() {
                 "SPEAKER_00".to_string()
             } else {
                 seg.speaker.clone()
             };
+            set.insert(spk_key.clone());
             *counts.entry(spk_key).or_insert(0) += 1;
 
             if !seg.km_text.trim().is_empty() {
@@ -1561,7 +1568,7 @@ impl StudioApp {
         cx.notify();
     }
 
-    pub fn add_speaker(&mut self, cx: &mut Context<Self>) {
+    pub fn add_speaker_returning_name(&mut self, cx: &mut Context<Self>) -> String {
         let existing = self.speakers();
         let mut n = existing.len();
         let mut candidate = format!("SPEAKER_{n:02}");
@@ -1573,7 +1580,43 @@ impl StudioApp {
         let voice_id = EDGE_VOICES[n % EDGE_VOICES.len()].id.to_string();
         self.speaker_voices.insert(candidate.clone(), voice_id);
         self.speaker_voices_edited = true;
+        self.show_speaker_bar = true;
+        self.mark_script_dirty();
         self.status_label = format!("Added speaker {candidate}");
+        cx.notify();
+        candidate
+    }
+
+    pub fn add_speaker(&mut self, cx: &mut Context<Self>) {
+        let _ = self.add_speaker_returning_name(cx);
+    }
+
+    pub fn remove_unused_speaker(&mut self, spk: &str, cx: &mut Context<Self>) {
+        let speakers = self.speakers();
+        if speakers.len() <= 1 {
+            return;
+        }
+        let in_use = self.segments.iter().any(|s| {
+            let key = if s.speaker.is_empty() {
+                "SPEAKER_00"
+            } else {
+                s.speaker.as_str()
+            };
+            key == spk
+        });
+        if in_use {
+            return;
+        }
+        self.custom_speakers.retain(|s| s != spk);
+        self.speaker_voices.remove(spk);
+        if self.speaker_filter.as_deref() == Some(spk) {
+            self.speaker_filter = None;
+        }
+        if self.renaming_speaker.as_deref() == Some(spk) {
+            self.renaming_speaker = None;
+        }
+        self.mark_script_dirty();
+        self.status_label = format!("Removed unused speaker {spk}");
         cx.notify();
     }
 
@@ -1593,6 +1636,7 @@ impl StudioApp {
             dub_volume: self.dub_volume,
             normalize_dub: self.normalize_dub,
             fit_gaps: self.fit_gaps,
+            match_delivery: self.match_delivery,
             subtitle_format: self.subtitle_format.clone(),
             dual_subtitles: self.dual_subtitles,
             burn_subtitles: self.burn_subtitles,
@@ -1619,12 +1663,15 @@ impl StudioApp {
         self.translate_backend = d.translate_backend.clone();
         self.tts_backend = d.tts_backend.clone();
         self.tts_voice = d.tts_voice.clone();
+        self.speaker_voices
+            .insert("SPEAKER_00".to_string(), d.tts_voice.clone());
         self.bg_volume = d.bg_volume;
         self.duck = d.duck;
         self.remove_vocals = d.remove_vocals;
         self.dub_volume = d.dub_volume;
         self.normalize_dub = d.normalize_dub;
         self.fit_gaps = d.fit_gaps;
+        self.match_delivery = d.match_delivery;
         self.subtitle_format = d.subtitle_format.clone();
         self.dual_subtitles = d.dual_subtitles;
         self.burn_subtitles = d.burn_subtitles;
@@ -1704,6 +1751,7 @@ impl StudioApp {
             dub_volume: self.dub_volume,
             normalize_dub: self.normalize_dub,
             fit_gaps: self.fit_gaps,
+            match_delivery: self.match_delivery,
             subtitle_format: self.subtitle_format.clone(),
             dual_subtitles: self.dual_subtitles,
             burn_subtitles: self.burn_subtitles,
@@ -1737,6 +1785,7 @@ impl StudioApp {
         self.dub_volume = session.dub_volume;
         self.normalize_dub = session.normalize_dub;
         self.fit_gaps = session.fit_gaps;
+        self.match_delivery = session.match_delivery;
         self.subtitle_format = session.subtitle_format;
         self.dual_subtitles = session.dual_subtitles;
         self.burn_subtitles = session.burn_subtitles;
@@ -2116,6 +2165,7 @@ impl StudioApp {
             subtitle_style: Some(self.subtitle_style.as_str().to_string()),
             blur_region,
             fit_gaps: self.fit_gaps,
+            match_delivery: self.match_delivery,
         }
     }
 
@@ -2504,6 +2554,7 @@ impl StudioApp {
             dub_volume: self.dub_volume,
             normalize_dub: self.normalize_dub,
             fit_gaps: self.fit_gaps,
+            match_delivery: self.match_delivery,
         };
         self.mix_preview_loading = true;
         self.status_label = "Rendering Khmer mix preview…".to_string();

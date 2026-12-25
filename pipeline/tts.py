@@ -1237,8 +1237,14 @@ def synthesize_segments(
     cache_dir: Path | None = None,
     sample_rate: int = DEFAULT_SAMPLE_RATE,
     synthesizer_fn: Callable[..., Path] | None = None,
+    delivery_plan: dict[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Synthesize translated Khmer segments and assemble dubbed_audio.wav."""
+    """Synthesize translated Khmer segments and assemble dubbed_audio.wav.
+
+    ``delivery_plan`` (see :mod:`pipeline.voice_match`) optionally maps segment
+    indices to per-line voice swaps, pitch offsets and loudness gains that make
+    the Khmer voice follow the original actor's delivery.
+    """
     synth = synthesizer_fn or get_tts_synthesizer(backend)
     segments_dir.mkdir(parents=True, exist_ok=True)
     started_at = time.perf_counter()
@@ -1287,12 +1293,17 @@ def synthesize_segments(
             or voice
         )
         auto_pitch, auto_rate = shared_voice_offsets.get(speaker, (0, 0))
+        line_plan = (delivery_plan or {}).get(idx) or {}
+        if line_plan.get("voice") and not seg.get("voice"):
+            seg_voice = str(line_plan["voice"])
         seg_rate = int(
             round(float(seg["rate"] if seg.get("rate") is not None else auto_rate))
         )
         seg_pitch = int(
             round(float(seg["pitch"] if seg.get("pitch") is not None else auto_pitch))
         )
+        if seg.get("pitch") is None and line_plan.get("pitch_hz"):
+            seg_pitch += int(line_plan["pitch_hz"])
         spoken_text = normalize_khmer_tts_text(km_text) or km_text
 
         effective_cap = _compute_effective_speed_cap(
@@ -1353,6 +1364,8 @@ def synthesize_segments(
                 "voice": seg_voice,
                 "rate": seg_rate,
                 "pitch": seg_pitch,
+                "gain_db": float(line_plan.get("gain_db") or 0.0),
+                "voice_swapped": bool(line_plan.get("swapped")),
             }
         )
 
@@ -1517,6 +1530,15 @@ def synthesize_segments(
                 if start_sec + nudge + final_seg_duration <= max_safe_end:
                     timeline_start = round(start_sec + nudge, 3)
 
+            applied_gain_db = 0.0
+            if job["gain_db"]:
+                try:
+                    from pipeline.voice_match import apply_gain_db
+
+                    applied_gain_db = apply_gain_db(seg_wav, job["gain_db"], sample_rate)
+                except Exception:
+                    applied_gain_db = 0.0
+
             cursor_sec = max(placed_start, timeline_start) + final_seg_duration
 
             overflow_sec = max(0.0, round(final_seg_duration - max_slot, 3)) if max_slot > 0 else 0.0
@@ -1528,6 +1550,9 @@ def synthesize_segments(
                     "end": job["end_sec"],
                     "speaker": job["speaker"],
                     "voice": job["voice"],
+                    "pitch": job["pitch"],
+                    "gain_db": applied_gain_db,
+                    "voice_swapped": job["voice_swapped"],
                     "effective_slot": round(effective_slot, 3),
                     "raw_tts_duration": round(raw_duration, 3),
                     "final_tts_duration": round(final_seg_duration, 3),

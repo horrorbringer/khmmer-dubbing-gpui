@@ -520,8 +520,10 @@ impl StudioApp {
             }
         }));
 
+        let tts_backend = normalize_tts_backend(&defaults.tts_backend);
+        let tts_voice = normalize_voice_for_backend(&defaults.tts_voice, &tts_backend);
         let mut speaker_voices = HashMap::new();
-        speaker_voices.insert("SPEAKER_00".to_string(), defaults.tts_voice.clone());
+        speaker_voices.insert("SPEAKER_00".to_string(), tts_voice.clone());
 
         let mut app = Self {
             focus_handle: cx.focus_handle(),
@@ -539,8 +541,8 @@ impl StudioApp {
             diarize: defaults.diarize,
             num_speakers: defaults.num_speakers,
             translate_backend: defaults.translate_backend,
-            tts_backend: normalize_tts_backend(&defaults.tts_backend),
-            tts_voice: defaults.tts_voice,
+            tts_backend,
+            tts_voice,
             bg_volume: defaults.bg_volume,
             duck: defaults.duck,
             remove_vocals: defaults.remove_vocals,
@@ -1776,9 +1778,13 @@ impl StudioApp {
         self.num_speakers = session.num_speakers;
         self.translate_backend = session.translate_backend;
         self.tts_backend = normalize_tts_backend(&session.tts_backend);
-        self.tts_voice = session.tts_voice;
+        self.tts_voice = normalize_voice_for_backend(&session.tts_voice, &self.tts_backend);
         if !session.speaker_voices.is_empty() {
-            self.speaker_voices = session.speaker_voices;
+            self.speaker_voices = session
+                .speaker_voices
+                .into_iter()
+                .map(|(k, v)| (k, normalize_voice_for_backend(&v, &self.tts_backend)))
+                .collect();
         }
         self.bg_volume = session.bg_volume;
         self.duck = session.duck;
@@ -3124,15 +3130,19 @@ impl StudioApp {
                     self.push_undo_snapshot();
                 }
                 self.segments = proj.segments;
-                if !proj.speaker_voices.is_empty() {
-                    self.speaker_voices = proj.speaker_voices;
-                    self.speaker_voices_edited = true;
-                }
                 if let Some(b) = proj.tts_backend {
                     self.tts_backend = normalize_tts_backend(&b);
                 }
                 if let Some(v) = proj.tts_voice {
-                    self.tts_voice = v;
+                    self.tts_voice = normalize_voice_for_backend(&v, &self.tts_backend);
+                }
+                if !proj.speaker_voices.is_empty() {
+                    self.speaker_voices = proj
+                        .speaker_voices
+                        .into_iter()
+                        .map(|(k, v)| (k, normalize_voice_for_backend(&v, &self.tts_backend)))
+                        .collect();
+                    self.speaker_voices_edited = true;
                 }
                 if let Some(v) = proj.bg_volume {
                     self.bg_volume = v;

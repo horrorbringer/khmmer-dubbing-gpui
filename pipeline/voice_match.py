@@ -59,8 +59,6 @@ _EDGE_VOICE_GENDER = {
 _EDGE_OPPOSITE_GENDER_VOICE = {
     "km-KH-SreymomNeural": "km-KH-PisethNeural",
     "km-KH-PisethNeural": "km-KH-SreymomNeural",
-    "km-KH-SreymomNeural:soft": "km-KH-PisethNeural:narrator",
-    "km-KH-PisethNeural:narrator": "km-KH-SreymomNeural:soft",
     "km-KH-SreymomNeural:bright": "km-KH-PisethNeural:energetic",
     "km-KH-PisethNeural:energetic": "km-KH-SreymomNeural:bright",
 }

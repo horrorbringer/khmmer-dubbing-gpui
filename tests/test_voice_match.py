@@ -58,7 +58,8 @@ def test_voice_gender_helpers() -> None:
     assert edge_voice_gender("km-KH-PisethNeural") == "male"
     assert edge_voice_gender("km-KH-SreymomNeural:bright") == "female"
     assert edge_voice_gender("km-KH-SreymomNeural:cheerful") == "female"  # legacy alias
-    assert opposite_gender_voice("km-KH-SreymomNeural:soft") == "km-KH-PisethNeural:narrator"
+    assert opposite_gender_voice("km-KH-SreymomNeural:bright") == "km-KH-PisethNeural:energetic"
+    assert opposite_gender_voice("km-KH-SreymomNeural:soft") == "km-KH-PisethNeural"
     assert opposite_gender_voice("km-KH-PisethNeural") == "km-KH-SreymomNeural"
 
     assert gemini_voice_gender("Kore") == "female"
@@ -248,7 +249,8 @@ def test_synthesize_segments_applies_delivery_plan(tmp_path: Path) -> None:
 
 def test_gemini_voice_mapping_and_speaker_routing() -> None:
     assert tts.resolve_gemini_voice("km-KH-SreymomNeural") == "Kore"
-    assert tts.resolve_gemini_voice("km-KH-PisethNeural:narrator") == "Charon"
+    assert tts.resolve_gemini_voice("km-KH-PisethNeural:energetic") == "Fenrir"
+    assert tts.resolve_gemini_voice("km-KH-PisethNeural") == "Orus"
     assert tts.resolve_gemini_voice("zephyr") == "Zephyr"
     assert tts.resolve_gemini_voice("voice_custom_123") == "voice_custom_123"
 
@@ -323,7 +325,7 @@ def test_synthesize_gemini_pcm_rotation_and_fallback(
         "សួស្តី",
         out_wav,
         sample_rate=24000,
-        voice="km-KH-PisethNeural:narrator",
+        voice="km-KH-PisethNeural:energetic",
         style="soft, hushed whisper",
     )
     assert out_wav.is_file()
@@ -335,12 +337,12 @@ def test_synthesize_gemini_pcm_rotation_and_fallback(
     assert len(requests_seen) == 3
     # Rotated across both keys on 429
     assert requests_seen[0]["headers"]["x-goog-api-key"] != requests_seen[1]["headers"]["x-goog-api-key"]
-    # Mapped Edge voice to Charon and included speechMetadata initially, then stripped it after 400
+    # Mapped Edge voice to Fenrir and included speechMetadata initially, then stripped it after 400
     assert (
         requests_seen[0]["json"]["generationConfig"]["speechConfig"]["voiceConfig"][
             "prebuiltVoiceConfig"
         ]["voiceName"]
-        == "Charon"
+        == "Fenrir"
     )
     assert requests_seen[0]["json"]["contents"][0]["parts"][0]["speechMetadata"]["style"] == "soft, hushed whisper"
     assert "speechMetadata" not in requests_seen[2]["json"]["contents"][0]["parts"][0]

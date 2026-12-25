@@ -19,16 +19,8 @@ pub const EDGE_VOICES: &[EdgeVoice] = &[
         label: "Piseth (Male)",
     },
     EdgeVoice {
-        id: "km-KH-SreymomNeural:soft",
-        label: "Sreymom Soft (Warm Female)",
-    },
-    EdgeVoice {
         id: "km-KH-SreymomNeural:bright",
         label: "Sreymom Bright (Young Female)",
-    },
-    EdgeVoice {
-        id: "km-KH-PisethNeural:narrator",
-        label: "Piseth Narrator (Deep Male)",
     },
     EdgeVoice {
         id: "km-KH-PisethNeural:energetic",
@@ -101,11 +93,48 @@ pub fn voices_for_backend(backend: &str) -> &'static [EdgeVoice] {
     }
 }
 
+pub fn normalize_voice_for_backend(voice: &str, backend: &str) -> String {
+    let v = voice.trim();
+    if backend == "edge" {
+        return match v {
+            "km-KH-SreymomNeural:soft"
+            | "km-KH-SreymomNeural:calm"
+            | "km-KH-SreymomNeural:storyteller"
+            | "km-KH-SreymomNeural:documentary"
+            | "km-KH-SreymomNeural:newsreader" => "km-KH-SreymomNeural".to_string(),
+            "km-KH-SreymomNeural:cheerful" => "km-KH-SreymomNeural:bright".to_string(),
+            "km-KH-PisethNeural:narrator"
+            | "km-KH-PisethNeural:deep"
+            | "km-KH-PisethNeural:calm"
+            | "km-KH-PisethNeural:storyteller"
+            | "km-KH-PisethNeural:newsreader" => "km-KH-PisethNeural".to_string(),
+            "km-KH-PisethNeural:youthful" => "km-KH-PisethNeural:energetic".to_string(),
+            other => other.to_string(),
+        };
+    }
+    v.to_string()
+}
+
 pub fn voice_label(id: &str) -> &str {
+    let canonical = match id {
+        "km-KH-SreymomNeural:soft"
+        | "km-KH-SreymomNeural:calm"
+        | "km-KH-SreymomNeural:storyteller"
+        | "km-KH-SreymomNeural:documentary"
+        | "km-KH-SreymomNeural:newsreader" => "km-KH-SreymomNeural",
+        "km-KH-SreymomNeural:cheerful" => "km-KH-SreymomNeural:bright",
+        "km-KH-PisethNeural:narrator"
+        | "km-KH-PisethNeural:deep"
+        | "km-KH-PisethNeural:calm"
+        | "km-KH-PisethNeural:storyteller"
+        | "km-KH-PisethNeural:newsreader" => "km-KH-PisethNeural",
+        "km-KH-PisethNeural:youthful" => "km-KH-PisethNeural:energetic",
+        other => other,
+    };
     EDGE_VOICES
         .iter()
         .chain(GEMINI_VOICES.iter())
-        .find(|v| v.id == id)
+        .find(|v| v.id == canonical)
         .map(|v| v.label)
         .unwrap_or(id)
 }
@@ -125,9 +154,7 @@ pub fn map_voice_to_backend(voice: &str, target_backend: &str) -> String {
                     .unwrap_or_else(|| v.to_string());
             }
             match v {
-                "km-KH-SreymomNeural:soft" => "Sulafat",
                 "km-KH-SreymomNeural:bright" => "Zephyr",
-                "km-KH-PisethNeural:narrator" => "Charon",
                 "km-KH-PisethNeural:energetic" => "Fenrir",
                 s if s.starts_with("km-KH-PisethNeural") => "Orus",
                 _ => "Kore",
@@ -135,15 +162,14 @@ pub fn map_voice_to_backend(voice: &str, target_backend: &str) -> String {
             .to_string()
         }
         "edge" => {
-            if EDGE_VOICES.iter().any(|e| e.id == v) {
-                return v.to_string();
+            let norm = normalize_voice_for_backend(v, "edge");
+            if EDGE_VOICES.iter().any(|e| e.id == norm) {
+                return norm;
             }
             match v {
-                "Sulafat" | "Achernar" | "Aoede" => "km-KH-SreymomNeural:soft",
                 "Zephyr" | "Leda" => "km-KH-SreymomNeural:bright",
-                "Charon" | "Algenib" | "Enceladus" => "km-KH-PisethNeural:narrator",
                 "Fenrir" | "Puck" => "km-KH-PisethNeural:energetic",
-                "Orus" => "km-KH-PisethNeural",
+                "Orus" | "Charon" | "Algenib" | "Enceladus" => "km-KH-PisethNeural",
                 _ => "km-KH-SreymomNeural",
             }
             .to_string()
@@ -305,8 +331,8 @@ pub fn builtin_voice_casts() -> Vec<VoiceCastProfile> {
             default_voice: "km-KH-PisethNeural".into(),
             speaker_voices: HashMap::from([
                 ("SPEAKER_00".into(), "km-KH-PisethNeural".into()),
-                ("SPEAKER_01".into(), "km-KH-SreymomNeural:soft".into()),
-                ("SPEAKER_02".into(), "km-KH-PisethNeural:narrator".into()),
+                ("SPEAKER_01".into(), "km-KH-SreymomNeural".into()),
+                ("SPEAKER_02".into(), "km-KH-PisethNeural:energetic".into()),
                 ("SPEAKER_03".into(), "km-KH-SreymomNeural:bright".into()),
             ]),
             updated_at: 0,
@@ -326,10 +352,10 @@ pub fn builtin_voice_casts() -> Vec<VoiceCastProfile> {
         VoiceCastProfile {
             id: "builtin-documentary".into(),
             name: "Documentary / Narrator".into(),
-            default_voice: "km-KH-PisethNeural:narrator".into(),
+            default_voice: "km-KH-PisethNeural".into(),
             speaker_voices: HashMap::from([
-                ("SPEAKER_00".into(), "km-KH-PisethNeural:narrator".into()),
-                ("SPEAKER_01".into(), "km-KH-SreymomNeural:soft".into()),
+                ("SPEAKER_00".into(), "km-KH-PisethNeural".into()),
+                ("SPEAKER_01".into(), "km-KH-SreymomNeural".into()),
             ]),
             updated_at: 0,
         },
@@ -361,13 +387,9 @@ const MALE_PROFILE: GenderRoutingProfile = GenderRoutingProfile {
     center_hz: 120.0,
     deep_hz: 112.0,
     high_hz: 135.0,
-    deep_preset: "km-KH-PisethNeural:narrator",
+    deep_preset: "km-KH-PisethNeural",
     high_preset: "km-KH-PisethNeural:energetic",
-    palette: &[
-        "km-KH-PisethNeural:narrator",
-        "km-KH-PisethNeural",
-        "km-KH-PisethNeural:energetic",
-    ],
+    palette: &["km-KH-PisethNeural", "km-KH-PisethNeural:energetic"],
 };
 
 const FEMALE_PROFILE: GenderRoutingProfile = GenderRoutingProfile {
@@ -375,13 +397,9 @@ const FEMALE_PROFILE: GenderRoutingProfile = GenderRoutingProfile {
     center_hz: 210.0,
     deep_hz: 198.0,
     high_hz: 225.0,
-    deep_preset: "km-KH-SreymomNeural:soft",
+    deep_preset: "km-KH-SreymomNeural",
     high_preset: "km-KH-SreymomNeural:bright",
-    palette: &[
-        "km-KH-SreymomNeural:soft",
-        "km-KH-SreymomNeural",
-        "km-KH-SreymomNeural:bright",
-    ],
+    palette: &["km-KH-SreymomNeural", "km-KH-SreymomNeural:bright"],
 };
 
 const GEMINI_MALE_PROFILE: GenderRoutingProfile = GenderRoutingProfile {
@@ -580,7 +598,7 @@ mod tests {
             ("SPEAKER_02".into(), 215.0),
         ]);
         let voices = resolve_speaker_voices_from_genders(Some(&genders), Some(&pitches));
-        assert_eq!(voices["SPEAKER_01"], "km-KH-PisethNeural:narrator");
+        assert_eq!(voices["SPEAKER_01"], "km-KH-PisethNeural");
         assert_eq!(voices["SPEAKER_00"], "km-KH-PisethNeural:energetic");
         assert_eq!(voices["SPEAKER_02"], "km-KH-SreymomNeural");
 
@@ -594,10 +612,13 @@ mod tests {
     #[test]
     fn maps_voices_between_edge_and_gemini_preserving_gender() {
         assert_eq!(map_voice_to_backend("km-KH-SreymomNeural", "gemini"), "Kore");
-        assert_eq!(map_voice_to_backend("km-KH-PisethNeural:narrator", "gemini"), "Charon");
+        assert_eq!(map_voice_to_backend("km-KH-PisethNeural", "gemini"), "Orus");
+        assert_eq!(map_voice_to_backend("km-KH-PisethNeural:energetic", "gemini"), "Fenrir");
         assert_eq!(map_voice_to_backend("voice_abc123", "gemini"), "voice_abc123");
-        assert_eq!(map_voice_to_backend("Charon", "edge"), "km-KH-PisethNeural:narrator");
+        assert_eq!(map_voice_to_backend("Charon", "edge"), "km-KH-PisethNeural");
         assert_eq!(map_voice_to_backend("Zephyr", "edge"), "km-KH-SreymomNeural:bright");
+        assert_eq!(normalize_voice_for_backend("km-KH-SreymomNeural:soft", "edge"), "km-KH-SreymomNeural");
+        assert_eq!(normalize_voice_for_backend("km-KH-PisethNeural:narrator", "edge"), "km-KH-PisethNeural");
         assert_eq!(voice_label("Sulafat"), "Sulafat (Warm Female)");
     }
 }

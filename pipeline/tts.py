@@ -45,10 +45,8 @@ _GEMINI_TTS_FALLBACK_MODELS: tuple[str, ...] = (
 _DEFAULT_GEMINI_STYLE = "natural, expressive conversational Khmer"
 _EDGE_TO_GEMINI_VOICE_MAP: dict[str, str] = {
     "km-KH-SreymomNeural": "Kore",
-    "km-KH-SreymomNeural:soft": "Sulafat",
     "km-KH-SreymomNeural:bright": "Zephyr",
     "km-KH-PisethNeural": "Orus",
-    "km-KH-PisethNeural:narrator": "Charon",
     "km-KH-PisethNeural:energetic": "Fenrir",
 }
 _GEMINI_GENDER_ROUTING_PROFILES: dict[str, dict[str, Any]] = {
@@ -93,53 +91,47 @@ _GENDER_ROUTING_PROFILES: dict[str, dict[str, Any]] = {
         "center_hz": 120.0,
         "deep_hz": 112.0,
         "high_hz": 135.0,
-        "deep_preset": "km-KH-PisethNeural:narrator",
+        "deep_preset": "km-KH-PisethNeural",
         "high_preset": "km-KH-PisethNeural:energetic",
         "palette": [
-            "km-KH-PisethNeural:narrator",
             "km-KH-PisethNeural",
             "km-KH-PisethNeural:energetic",
         ],
-        "ranks": {
-            3: [0, 1, 2],
-        },
+        "ranks": {},
     },
     "female": {
         "base": "km-KH-SreymomNeural",
         "center_hz": 210.0,
         "deep_hz": 198.0,
         "high_hz": 225.0,
-        "deep_preset": "km-KH-SreymomNeural:soft",
+        "deep_preset": "km-KH-SreymomNeural",
         "high_preset": "km-KH-SreymomNeural:bright",
         "palette": [
-            "km-KH-SreymomNeural:soft",
             "km-KH-SreymomNeural",
             "km-KH-SreymomNeural:bright",
         ],
-        "ranks": {
-            3: [0, 1, 2],
-        },
+        "ranks": {},
     },
 }
 # Curated natural-sounding Edge TTS presets (mild pitch/rate deltas only so
 # voices stay clear and avoid robotic/chipmunk artifacts).
 EDGE_VOICE_PRESETS: dict[str, tuple[str, int, int]] = {
     "km-KH-SreymomNeural:bright": ("km-KH-SreymomNeural", 10, 4),
-    "km-KH-SreymomNeural:soft": ("km-KH-SreymomNeural", -8, -4),
-    "km-KH-PisethNeural:narrator": ("km-KH-PisethNeural", -10, -4),
     "km-KH-PisethNeural:energetic": ("km-KH-PisethNeural", 10, 5),
 }
 # Fallback mapping so older saved sessions referencing retired presets still
 # resolve cleanly to the nearest natural voice.
 _LEGACY_EDGE_VOICE_ALIASES: dict[str, str] = {
     "km-KH-SreymomNeural:cheerful": "km-KH-SreymomNeural:bright",
-    "km-KH-SreymomNeural:calm": "km-KH-SreymomNeural:soft",
-    "km-KH-SreymomNeural:storyteller": "km-KH-SreymomNeural:soft",
-    "km-KH-SreymomNeural:documentary": "km-KH-SreymomNeural:soft",
+    "km-KH-SreymomNeural:soft": "km-KH-SreymomNeural",
+    "km-KH-SreymomNeural:calm": "km-KH-SreymomNeural",
+    "km-KH-SreymomNeural:storyteller": "km-KH-SreymomNeural",
+    "km-KH-SreymomNeural:documentary": "km-KH-SreymomNeural",
     "km-KH-SreymomNeural:newsreader": "km-KH-SreymomNeural",
-    "km-KH-PisethNeural:deep": "km-KH-PisethNeural:narrator",
-    "km-KH-PisethNeural:calm": "km-KH-PisethNeural:narrator",
-    "km-KH-PisethNeural:storyteller": "km-KH-PisethNeural:narrator",
+    "km-KH-PisethNeural:narrator": "km-KH-PisethNeural",
+    "km-KH-PisethNeural:deep": "km-KH-PisethNeural",
+    "km-KH-PisethNeural:calm": "km-KH-PisethNeural",
+    "km-KH-PisethNeural:storyteller": "km-KH-PisethNeural",
     "km-KH-PisethNeural:newsreader": "km-KH-PisethNeural",
     "km-KH-PisethNeural:youthful": "km-KH-PisethNeural:energetic",
 }

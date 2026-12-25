@@ -595,10 +595,10 @@ def test_edge_voice_presets_resolve_base_voice_and_prosody(tmp_path: Path) -> No
             np.full(sample_rate, 300, dtype=np.int16), wav_path, sample_rate=sample_rate
         )
 
-    assert tts.resolve_edge_voice_preset("km-KH-PisethNeural:narrator") == (
+    assert tts.resolve_edge_voice_preset("km-KH-PisethNeural:energetic") == (
         "km-KH-PisethNeural",
-        -10,
-        -4,
+        10,
+        5,
     )
     assert tts.resolve_edge_voice_preset(
         "km-KH-SreymomNeural:bright", pitch_hz=3, rate_pct=-2
@@ -625,13 +625,13 @@ def test_edge_voice_presets_resolve_base_voice_and_prosody(tmp_path: Path) -> No
         output_wav_path=tmp_path / "dub_presets.wav",
         segments_dir=tmp_path / "segs_presets",
         backend="edge",
-        voice="km-KH-SreymomNeural:soft",
-        speaker_voices={"SPEAKER_01": "km-KH-PisethNeural:narrator"},
+        voice="km-KH-SreymomNeural:bright",
+        speaker_voices={"SPEAKER_01": "km-KH-PisethNeural:energetic"},
         synthesizer_fn=fake_synth,
     )
     assert seen == [
-        ("km-KH-SreymomNeural", -8, -4),
-        ("km-KH-PisethNeural", -8, -5),
+        ("km-KH-SreymomNeural", 10, 4),
+        ("km-KH-PisethNeural", 12, 4),
     ]
 
 
@@ -639,8 +639,6 @@ def test_all_edge_voice_presets_are_distinct_and_natural() -> None:
     presets = tts.EDGE_VOICE_PRESETS
     assert set(presets) == {
         "km-KH-SreymomNeural:bright",
-        "km-KH-SreymomNeural:soft",
-        "km-KH-PisethNeural:narrator",
         "km-KH-PisethNeural:energetic",
     }
     assert len(set(presets.values())) == len(presets)
@@ -661,10 +659,20 @@ def test_all_edge_voice_presets_are_distinct_and_natural() -> None:
         assert tts._format_edge_delta(rate_pct, "%") == f"{rate_pct:+d}%"
 
     # Retired preset IDs still resolve cleanly for older saved sessions.
+    assert tts.resolve_edge_voice_preset("km-KH-PisethNeural:narrator") == (
+        "km-KH-PisethNeural",
+        0,
+        0,
+    )
+    assert tts.resolve_edge_voice_preset("km-KH-SreymomNeural:soft") == (
+        "km-KH-SreymomNeural",
+        0,
+        0,
+    )
     assert tts.resolve_edge_voice_preset("km-KH-PisethNeural:deep") == (
         "km-KH-PisethNeural",
-        -10,
-        -4,
+        0,
+        0,
     )
     assert tts.resolve_edge_voice_preset("km-KH-SreymomNeural:cheerful") == (
         "km-KH-SreymomNeural",

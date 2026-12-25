@@ -31,3 +31,17 @@ cargo test
 # Run Python pipeline tests
 .venv/bin/python -m pytest -v
 ```
+
+## Packaging & Distribution
+
+### Arch Linux / Omarchy (AUR)
+Once published to AUR as `khmer-dub-studio-bin`:
+
+```bash
+yay -S khmer-dub-studio-bin
+```
+
+To enable automatic AUR publishing on every GitHub Release tag (`v*`):
+1. Register an AUR account and add an SSH key dedicated to CI.
+2. Add the private key as `AUR_SSH_PRIVATE_KEY` in GitHub Repository **Settings → Secrets and variables → Actions** (optionally also `AUR_USERNAME` and `AUR_EMAIL`).
+3. Every non-prerelease tag automatically renders `PKGBUILD` + `.SRCINFO` via `packaging/aur/render_aur.py` and pushes to `ssh://aur@aur.archlinux.org/khmer-dub-studio-bin.git`.

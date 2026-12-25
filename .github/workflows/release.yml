@@ -691,3 +691,79 @@ jobs:
             - **Fast, clean updates**: Future updates reuse your persistent Python runtime, FFmpeg, CUDA packages, and settings, and can be applied in-place via **Update Now** inside the app.
             - **Self-contained Windows installer & archive**: Both the Windows `-setup.exe` installer (no admin rights required) and portable `.zip` bundle the GStreamer 1.0 runtime DLLs & media playback plugins alongside `khmer-dub-studio.exe` — no separate GStreamer installation needed on Windows.
             - **Linux & macOS system prerequisite**: **GStreamer 1.0** runtime & plugins (`base`, `good`, `bad` / `libav`) for native video playback.
+
+  aur:
+    name: Publish AUR (khmer-dub-studio-bin)
+    needs: [prepare, release]
+    if: ${{ needs.prepare.outputs.is_prerelease != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.draft == true) }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check AUR publish configuration
+        id: config
+        shell: bash
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          if [[ -z "${AUR_SSH_PRIVATE_KEY}" ]]; then
+            echo "::notice::AUR_SSH_PRIVATE_KEY secret is not configured; skipping automatic AUR publish. Add AUR_SSH_PRIVATE_KEY (and optionally AUR_USERNAME / AUR_EMAIL) in repository secrets to enable."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.config.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+
+      - name: Download Linux release artifacts
+        if: steps.config.outputs.enabled == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-linux-*
+          merge-multiple: true
+          path: linux-assets
+
+      - name: Render and push AUR package
+        if: steps.config.outputs.enabled == 'true'
+        shell: bash
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+          AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
+        run: |
+          set -euo pipefail
+          tag="${{ needs.prepare.outputs.tag }}"
+          version="${{ needs.prepare.outputs.version }}"
+
+          x64_tar="linux-assets/${APP_NAME}-${tag}-linux-x86_64.tar.gz"
+          arm_tar="linux-assets/${APP_NAME}-${tag}-linux-arm64.tar.gz"
+          sha_x64="$(sha256sum "${x64_tar}" | awk '{print $1}')"
+          sha_arm="$(sha256sum "${arm_tar}" | awk '{print $1}')"
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${AUR_SSH_PRIVATE_KEY}" > ~/.ssh/aur_ed25519
+          chmod 600 ~/.ssh/aur_ed25519
+          ssh-keyscan -t ed25519,rsa aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
+
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur_ed25519 -o IdentitiesOnly=yes"
+          git clone ssh://aur@aur.archlinux.org/khmer-dub-studio-bin.git aur-repo
+
+          python3 packaging/aur/render_aur.py \
+            --version "${version}" \
+            --repo "${{ github.repository }}" \
+            --sha256-x86_64 "${sha_x64}" \
+            --sha256-aarch64 "${sha_arm}" \
+            --out-dir aur-repo
+
+          cd aur-repo
+          git config user.name "${AUR_USERNAME:-Khmer Dub Studio Bot}"
+          git config user.email "${AUR_EMAIL:-noreply@github.com}"
+          git add PKGBUILD .SRCINFO khmer-dub-studio.desktop khmer-dub-studio.svg
+
+          if git diff --cached --quiet; then
+            echo "AUR package is already up to date for ${tag}."
+          else
+            git commit -m "Update khmer-dub-studio-bin to ${tag}"
+            git push origin HEAD:master
+          fi

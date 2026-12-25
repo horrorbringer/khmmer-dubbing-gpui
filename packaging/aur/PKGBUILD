@@ -1,0 +1,67 @@
+# Maintainer: Khmer Dub Studio Contributors <noreply@github.com>
+pkgname=khmer-dub-studio-bin
+pkgver=0.3.2
+pkgrel=1
+pkgdesc="Lightweight native GPUI desktop studio for local Khmer video dubbing"
+arch=('x86_64' 'aarch64')
+url="https://github.com/horrorbringer/khmmer-dubbing-gpui"
+license=('MIT')
+provides=('khmer-dub-studio')
+conflicts=('khmer-dub-studio')
+depends=(
+  'gstreamer'
+  'gst-plugins-base'
+  'gst-plugins-good'
+  'gst-plugins-bad'
+  'gst-libav'
+  'vulkan-icd-loader'
+  'hicolor-icon-theme'
+)
+optdepends=(
+  'ffmpeg: system FFmpeg (optional; app auto-provisions static FFmpeg if absent)'
+  'cuda: NVIDIA GPU acceleration for local Whisper and vocal separation'
+)
+options=('!strip')
+
+source=(
+  'khmer-dub-studio.desktop'
+  'khmer-dub-studio.svg'
+)
+source_x86_64=(
+  "khmer-dub-studio-v${pkgver}-linux-x86_64.tar.gz::${url}/releases/download/v${pkgver}/khmer-dub-studio-v${pkgver}-linux-x86_64.tar.gz"
+)
+source_aarch64=(
+  "khmer-dub-studio-v${pkgver}-linux-arm64.tar.gz::${url}/releases/download/v${pkgver}/khmer-dub-studio-v${pkgver}-linux-arm64.tar.gz"
+)
+
+sha256sums=(
+  'b3e83532111076317c1b1f3af942ba183cbe9e328d1f7565a6c3517b49e6a5d5'
+  '11f130a2891bd68d01e49402f63484343be8c9e22605c8f1f011e984478fb9b2'
+)
+sha256sums_x86_64=(
+  'SKIP'
+)
+sha256sums_aarch64=(
+  'SKIP'
+)
+
+package() {
+  local _arch="x86_64"
+  if [[ "$CARCH" == "aarch64" ]]; then
+    _arch="arm64"
+  fi
+  local _src="${srcdir}/khmer-dub-studio-v${pkgver}-linux-${_arch}"
+
+  install -dm755 "${pkgdir}/opt/khmer-dub-studio" "${pkgdir}/usr/bin"
+  cp -a "${_src}/." "${pkgdir}/opt/khmer-dub-studio/"
+  chmod 755 "${pkgdir}/opt/khmer-dub-studio/khmer-dub-studio"
+  if [[ -f "${pkgdir}/opt/khmer-dub-studio/runtime/uv/uv" ]]; then
+    chmod 755 "${pkgdir}/opt/khmer-dub-studio/runtime/uv/uv"
+  fi
+
+  ln -sf /opt/khmer-dub-studio/khmer-dub-studio "${pkgdir}/usr/bin/khmer-dub-studio"
+  install -Dm644 "${srcdir}/khmer-dub-studio.desktop" \
+    "${pkgdir}/usr/share/applications/khmer-dub-studio.desktop"
+  install -Dm644 "${srcdir}/khmer-dub-studio.svg" \
+    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/khmer-dub-studio.svg"
+}

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=Khmer Dub Studio
+GenericName=Video Dubbing Studio
+Comment=Lightweight native GPUI desktop studio for local Khmer video dubbing
+Exec=/usr/bin/khmer-dub-studio %f
+Icon=khmer-dub-studio
+Terminal=false
+Type=Application
+Categories=AudioVideo;Video;AudioVideoEditing;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;
+StartupWMClass=khmer-dub-studio
+StartupNotify=true

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -13,9 +13,101 @@ use smallvec::smallvec;
 
 static GST_INIT: std::sync::Once = std::sync::Once::new();
 
+/// Configure GStreamer environment variables when the app ships with bundled
+/// GStreamer plugins alongside the executable (e.g., Windows release archives).
+fn configure_bundled_gstreamer_env() {
+    let Ok(exe_path) = std::env::current_exe() else {
+        return;
+    };
+    let Some(exe_dir) = exe_path.parent() else {
+        return;
+    };
+
+    let plugin_dir = [
+        exe_dir.join("lib").join("gstreamer-1.0"),
+        exe_dir.join("gstreamer").join("lib").join("gstreamer-1.0"),
+    ]
+    .into_iter()
+    .find(|dir| dir.is_dir());
+
+    let Some(plugin_dir) = plugin_dir else {
+        return;
+    };
+
+    let scanner_name = if cfg!(target_os = "windows") {
+        "gst-plugin-scanner.exe"
+    } else {
+        "gst-plugin-scanner"
+    };
+    let scanner_path = [
+        exe_dir
+            .join("libexec")
+            .join("gstreamer-1.0")
+            .join(scanner_name),
+        exe_dir
+            .join("gstreamer")
+            .join("libexec")
+            .join("gstreamer-1.0")
+            .join(scanner_name),
+    ]
+    .into_iter()
+    .find(|path| path.is_file());
+
+    let gio_modules_dir = [
+        exe_dir.join("lib").join("gio").join("modules"),
+        exe_dir
+            .join("gstreamer")
+            .join("lib")
+            .join("gio")
+            .join("modules"),
+    ]
+    .into_iter()
+    .find(|dir| dir.is_dir());
+
+    let registry_path: Option<PathBuf> = crate::backend::app_local_data_dir().map(|dir| {
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("gstreamer-registry-1.0.bin")
+    });
+
+    // SAFETY: Invoked once via `GST_INIT.call_once` at the very start of `main()`
+    // before GPUI or worker threads are spawned.
+    unsafe {
+        // Point GStreamer exclusively to the bundled plugins so an unrelated or
+        // mismatched system GStreamer installation cannot crash plugin loading.
+        if std::env::var_os("GST_PLUGIN_SYSTEM_PATH_1_0").is_none() {
+            std::env::set_var("GST_PLUGIN_SYSTEM_PATH_1_0", &plugin_dir);
+        }
+        if std::env::var_os("GST_PLUGIN_SYSTEM_PATH").is_none() {
+            std::env::set_var("GST_PLUGIN_SYSTEM_PATH", &plugin_dir);
+        }
+        if std::env::var_os("GST_PLUGIN_PATH_1_0").is_none() {
+            std::env::set_var("GST_PLUGIN_PATH_1_0", &plugin_dir);
+        }
+        if let Some(scanner) = scanner_path {
+            if std::env::var_os("GST_PLUGIN_SCANNER_1_0").is_none() {
+                std::env::set_var("GST_PLUGIN_SCANNER_1_0", &scanner);
+            }
+            if std::env::var_os("GST_PLUGIN_SCANNER").is_none() {
+                std::env::set_var("GST_PLUGIN_SCANNER", &scanner);
+            }
+        }
+        if let Some(gio_dir) = gio_modules_dir {
+            if std::env::var_os("GIO_EXTRA_MODULES").is_none() {
+                std::env::set_var("GIO_EXTRA_MODULES", &gio_dir);
+            }
+        }
+        if let Some(reg) = registry_path {
+            if std::env::var_os("GST_REGISTRY_1_0").is_none() {
+                std::env::set_var("GST_REGISTRY_1_0", &reg);
+            }
+        }
+    }
+}
+
 pub fn init_gstreamer() -> Result<(), String> {
     let mut err: Option<String> = None;
     GST_INIT.call_once(|| {
+        configure_bundled_gstreamer_env();
         if let Err(e) = gst::init() {
             err = Some(format!("Failed to initialize GStreamer: {e}"));
         }
@@ -25,6 +117,71 @@ pub fn init_gstreamer() -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+/// Self-check used by `--verify-gstreamer` (including CI clean-PATH smoke tests)
+/// to prove GStreamer libraries and core media playback plugins load properly.
+pub fn verify_gstreamer_runtime() -> Result<String, String> {
+    init_gstreamer()?;
+
+    let mut missing: Vec<&str> = Vec::new();
+    let mut verified: Vec<&str> = Vec::new();
+
+    let required_any_groups: &[(&str, &[&str])] = &[
+        ("playbin3/playbin", &["playbin3", "playbin"]),
+        ("videoconvert", &["videoconvert"]),
+        ("appsink", &["appsink"]),
+        ("audioconvert", &["audioconvert"]),
+        ("audioresample", &["audioresample"]),
+        ("typefind", &["typefind"]),
+        ("filesrc", &["filesrc"]),
+        ("mp4 demuxer", &["qtdemux"]),
+        (
+            "audio sink",
+            &[
+                "wasapi2sink",
+                "wasapisink",
+                "directsoundsink",
+                "osxaudiosink",
+                "pulsesink",
+                "pipewiresink",
+                "alsasink",
+                "autoaudiosink",
+            ],
+        ),
+    ];
+
+    for (label, candidates) in required_any_groups {
+        let mut matched: Option<&str> = None;
+        for name in *candidates {
+            if gst::ElementFactory::make(name).build().is_ok() {
+                matched = Some(*name);
+                break;
+            }
+        }
+        if let Some(name) = matched {
+            verified.push(name);
+        } else {
+            missing.push(*label);
+        }
+    }
+
+    if !missing.is_empty() {
+        let plugin_sys = std::env::var("GST_PLUGIN_SYSTEM_PATH_1_0")
+            .unwrap_or_else(|_| "<unset>".to_string());
+        return Err(format!(
+            "GStreamer ({}) is missing required playback elements: {} (GST_PLUGIN_SYSTEM_PATH_1_0={})",
+            gst::version_string(),
+            missing.join(", "),
+            plugin_sys
+        ));
+    }
+
+    Ok(format!(
+        "GStreamer OK: {} [{}]",
+        gst::version_string(),
+        verified.join(", ")
+    ))
 }
 
 struct SharedFrameSlot {
@@ -383,24 +540,68 @@ fn sample_to_render_image(sample: &gst::Sample) -> Option<(Arc<RenderImage>, u32
     Some((Arc::new(render_image), width, height))
 }
 
-pub fn file_path_to_uri(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let mut encoded = String::with_capacity(raw.len() + 8);
-    #[cfg(target_os = "windows")]
-    encoded.push_str("file:///");
-    #[cfg(not(target_os = "windows"))]
-    encoded.push_str("file://");
+fn encode_file_uri_from_str(raw: &str, is_windows: bool) -> String {
+    let (prefix, cleaned) = if is_windows {
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            ("file://", unc)
+        } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            ("file:///", stripped)
+        } else if let Some(unc) = raw.strip_prefix(r"\\") {
+            ("file://", unc)
+        } else {
+            ("file:///", raw)
+        }
+    } else {
+        ("file://", raw)
+    };
 
-    for b in raw.as_bytes() {
+    let mut encoded = String::with_capacity(cleaned.len() + prefix.len() + 8);
+    encoded.push_str(prefix);
+
+    for b in cleaned.as_bytes() {
         match *b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
                 encoded.push(*b as char);
             }
-            b'\\' => encoded.push('/'),
+            b'\\' if is_windows => encoded.push('/'),
             other => {
                 encoded.push_str(&format!("%{other:02X}"));
             }
         }
     }
     encoded
+}
+
+pub fn file_path_to_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    encode_file_uri_from_str(&raw, cfg!(target_os = "windows"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_file_uri_from_str;
+
+    #[test]
+    fn encodes_windows_verbatim_and_drive_paths_cleanly() {
+        assert_eq!(
+            encode_file_uri_from_str(r"\\?\C:\Users\Demo\My Video.mp4", true),
+            "file:///C:/Users/Demo/My%20Video.mp4"
+        );
+        assert_eq!(
+            encode_file_uri_from_str(r"D:\Clips\EP 01.mp4", true),
+            "file:///D:/Clips/EP%2001.mp4"
+        );
+        assert_eq!(
+            encode_file_uri_from_str(r"\\?\UNC\server\share\clip.mp4", true),
+            "file://server/share/clip.mp4"
+        );
+    }
+
+    #[test]
+    fn encodes_unix_paths_cleanly() {
+        assert_eq!(
+            encode_file_uri_from_str("/tmp/my clip.mp4", false),
+            "file:///tmp/my%20clip.mp4"
+        );
+    }
 }

@@ -370,6 +370,7 @@ jobs:
 
           $rootEnvVar = if ($gstArch -eq "arm64") { "GSTREAMER_1_0_ROOT_MSVC_ARM64" } else { "GSTREAMER_1_0_ROOT_MSVC_X86_64" }
           "${rootEnvVar}=${gstRoot}" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "GST_ROOT=${gstRoot}" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "PKG_CONFIG_PATH=${pkgConfigDir}" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "${gstBin}" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
@@ -471,6 +472,100 @@ jobs:
           if (-not $uvExe) { throw "Failed to locate uv.exe in ${uvUrl}" }
           Copy-Item -Path $uvExe.FullName -Destination (Join-Path $uvDir "uv.exe") -Force
 
+          # Bundle GStreamer 1.0 runtime DLLs, playback plugins, and scanner so Windows
+          # users never hit missing gstbase-1.0-0.dll errors or need a separate install.
+          $gstRoot = $env:GST_ROOT
+          if (-not $gstRoot -or -not (Test-Path $gstRoot)) {
+            $pcFile = Get-ChildItem -Path "C:\gstreamer" -Filter "gstreamer-1.0.pc" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($pcFile) {
+              $gstRoot = Split-Path -Parent (Split-Path -Parent $pcFile.Directory.FullName)
+            }
+          }
+          if (-not $gstRoot -or -not (Test-Path (Join-Path $gstRoot "bin"))) {
+            throw "Could not locate installed GStreamer runtime directory under C:\gstreamer"
+          }
+          Write-Host "Bundling GStreamer runtime from: ${gstRoot}"
+
+          $gstBinDir = Join-Path $gstRoot "bin"
+          $dlls = Get-ChildItem -Path $gstBinDir -Filter "*.dll" -File
+          foreach ($dll in $dlls) {
+            Copy-Item -Path $dll.FullName -Destination (Join-Path $stageDir $dll.Name) -Force
+          }
+          foreach ($requiredDll in @("gstreamer-1.0-0.dll", "gstbase-1.0-0.dll", "gstapp-1.0-0.dll", "gstvideo-1.0-0.dll", "glib-2.0-0.dll")) {
+            if (-not (Test-Path (Join-Path $stageDir $requiredDll))) {
+              throw "Required GStreamer DLL missing from staged package: ${requiredDll}"
+            }
+          }
+          Write-Host "Bundled $($dlls.Count) GStreamer runtime DLLs alongside ${{ matrix.binary }}"
+
+          $gstPluginsSrc = Join-Path $gstRoot "lib\gstreamer-1.0"
+          $gstPluginsDst = Join-Path $stageDir "lib\gstreamer-1.0"
+          if (-not (Test-Path $gstPluginsSrc)) {
+            throw "GStreamer plugins directory not found: ${gstPluginsSrc}"
+          }
+          New-Item -ItemType Directory -Force -Path $gstPluginsDst | Out-Null
+          $excludedPluginRegex = '^(gstqt5|gstqt6|gstgtk|gstopencv|gstwebrtc|gstvulkan|gstcef|gstdecklink|gstaja)'
+          $pluginDlls = Get-ChildItem -Path $gstPluginsSrc -Filter "*.dll" -File | Where-Object {
+            $_.Name -notmatch $excludedPluginRegex
+          }
+          foreach ($plugin in $pluginDlls) {
+            Copy-Item -Path $plugin.FullName -Destination (Join-Path $gstPluginsDst $plugin.Name) -Force
+          }
+          Write-Host "Bundled $($pluginDlls.Count) GStreamer playback plugins into lib\gstreamer-1.0"
+
+          $gstScannerSrc = Join-Path $gstRoot "libexec\gstreamer-1.0\gst-plugin-scanner.exe"
+          if (Test-Path $gstScannerSrc) {
+            $gstScannerDstDir = Join-Path $stageDir "libexec\gstreamer-1.0"
+            New-Item -ItemType Directory -Force -Path $gstScannerDstDir | Out-Null
+            Copy-Item -Path $gstScannerSrc -Destination (Join-Path $gstScannerDstDir "gst-plugin-scanner.exe") -Force
+          }
+
+          $gioModulesSrc = Join-Path $gstRoot "lib\gio\modules"
+          if (Test-Path $gioModulesSrc) {
+            $gioModulesDst = Join-Path $stageDir "lib\gio\modules"
+            New-Item -ItemType Directory -Force -Path $gioModulesDst | Out-Null
+            Get-ChildItem -Path $gioModulesSrc -Filter "*.dll" -File | ForEach-Object {
+              Copy-Item -Path $_.FullName -Destination (Join-Path $gioModulesDst $_.Name) -Force
+            }
+          }
+
+          Write-Host "Verifying self-contained Windows bundle with system GStreamer stripped from PATH..."
+          $savedPath = $env:PATH
+          $gstEnvNames = @(
+            'GSTREAMER_1_0_ROOT_MSVC_X86_64',
+            'GSTREAMER_1_0_ROOT_MSVC_ARM64',
+            'GST_PLUGIN_SYSTEM_PATH_1_0',
+            'GST_PLUGIN_SYSTEM_PATH',
+            'GST_PLUGIN_PATH_1_0',
+            'GST_PLUGIN_PATH',
+            'GST_PLUGIN_SCANNER_1_0',
+            'GST_PLUGIN_SCANNER',
+            'GST_REGISTRY_1_0',
+            'GIO_EXTRA_MODULES'
+          )
+          $savedVars = @{}
+          foreach ($varName in $gstEnvNames) {
+            $savedVars[$varName] = [Environment]::GetEnvironmentVariable($varName, 'Process')
+            [Environment]::SetEnvironmentVariable($varName, $null, 'Process')
+          }
+          $verifyRegistry = Join-Path $env:RUNNER_TEMP "gst-verify-registry.bin"
+          if (Test-Path $verifyRegistry) { Remove-Item -Force $verifyRegistry }
+          try {
+            $cleanPathParts = ($savedPath -split ';') | Where-Object { $_ -and ($_ -notmatch '(?i)gstreamer') }
+            $env:PATH = ($cleanPathParts -join ';')
+            $env:GST_REGISTRY_1_0 = $verifyRegistry
+            & (Join-Path $stageDir "${{ matrix.binary }}") --verify-gstreamer
+            if ($LASTEXITCODE -ne 0) {
+              throw "Self-contained GStreamer verification failed with exit code ${LASTEXITCODE}"
+            }
+          } finally {
+            $env:PATH = $savedPath
+            foreach ($entry in $savedVars.GetEnumerator()) {
+              [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process')
+            }
+            if (Test-Path $verifyRegistry) { Remove-Item -Force $verifyRegistry }
+          }
+
           $zipPath = Join-Path "dist" "${assetName}.zip"
           Compress-Archive -Path $stageDir -DestinationPath $zipPath -Force
           Get-Item $zipPath | Format-Table Name, Length
@@ -531,4 +626,5 @@ jobs:
             ### Zero-Setup Runtime & In-App Updates
             - **Zero-click first run**: Each archive bundles `uv` (`v${{ env.UV_VERSION }}`). On first launch, Khmer Dub Studio automatically provisions standalone Python 3.12, Python dependencies, and static FFmpeg/FFprobe into your persistent app data folder — no manual Python or FFmpeg install needed.
             - **Fast, clean updates**: Future updates reuse your persistent Python runtime, FFmpeg, CUDA packages, and settings, and can be applied in-place via **Update Now** inside the app.
-            - **System prerequisite**: **GStreamer 1.0** runtime & plugins (`base`, `good`, `bad` / `libav`) for native video playback.
+            - **Self-contained Windows package**: Windows `.zip` archives now bundle the GStreamer 1.0 runtime DLLs & media playback plugins alongside `khmer-dub-studio.exe` — no separate GStreamer installation needed on Windows.
+            - **Linux & macOS system prerequisite**: **GStreamer 1.0** runtime & plugins (`base`, `good`, `bad` / `libav`) for native video playback.

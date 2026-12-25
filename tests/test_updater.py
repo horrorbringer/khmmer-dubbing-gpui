@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import tarfile
+import zipfile
 from pathlib import Path
 
 import httpx
@@ -118,3 +119,45 @@ def test_apply_release_update_replaces_app_files_cleanly(
     assert (install_dir / "pipeline" / "run_all.py").read_text(encoding="utf-8") == "new_pipeline"
     assert (install_dir / "requirements.txt").read_text(encoding="utf-8") == "httpx>=0.28\n"
     assert (install_dir / bin_name).read_bytes() == b"NEW_BIN"
+
+
+def test_apply_release_update_copies_bundled_gstreamer_dlls_and_plugins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_dir = tmp_path / "installed_win"
+    (install_dir / "pipeline").mkdir(parents=True)
+    (install_dir / "pipeline" / "run_all.py").write_text("old", encoding="utf-8")
+    bin_name = "khmer-dub-studio.exe" if updater.sys.platform.startswith("win") else "khmer-dub-studio"
+    (install_dir / bin_name).write_bytes(b"OLD_BIN")
+    (install_dir / "gstbase-1.0-0.dll").write_bytes(b"OLD_DLL")
+
+    src_stage = tmp_path / "win_stage" / "khmer-dub-studio-v0.3.2-windows-x86_64"
+    (src_stage / "pipeline").mkdir(parents=True)
+    (src_stage / "pipeline" / "run_all.py").write_text("new", encoding="utf-8")
+    (src_stage / bin_name).write_bytes(b"NEW_BIN")
+    (src_stage / "gstbase-1.0-0.dll").write_bytes(b"NEW_GST_BASE_DLL")
+    (src_stage / "gstreamer-1.0-0.dll").write_bytes(b"NEW_GST_CORE_DLL")
+    (src_stage / "lib" / "gstreamer-1.0").mkdir(parents=True)
+    (src_stage / "lib" / "gstreamer-1.0" / "gstplayback.dll").write_bytes(b"PLAYBACK_PLUGIN")
+    (src_stage / "libexec" / "gstreamer-1.0").mkdir(parents=True)
+    (src_stage / "libexec" / "gstreamer-1.0" / "gst-plugin-scanner.exe").write_bytes(b"SCANNER")
+
+    archive_file = tmp_path / "update.zip"
+    with zipfile.ZipFile(archive_file, "w") as zf:
+        for file_path in src_stage.rglob("*"):
+            if file_path.is_file():
+                zf.write(file_path, arcname=file_path.relative_to(src_stage.parent))
+
+    monkeypatch.setattr(updater, "download_update_archive", lambda **_kw: archive_file)
+
+    result = updater.apply_release_update(
+        url="https://github.com/horrorbringer/khmmer-dubbing-gpui/releases/download/v0.3.2/update.zip",
+        install_dir=install_dir,
+    )
+    assert result["ok"] is True
+    assert (install_dir / "gstbase-1.0-0.dll").read_bytes() == b"NEW_GST_BASE_DLL"
+    assert (install_dir / "gstreamer-1.0-0.dll").read_bytes() == b"NEW_GST_CORE_DLL"
+    assert (install_dir / "lib" / "gstreamer-1.0" / "gstplayback.dll").read_bytes() == b"PLAYBACK_PLUGIN"
+    assert (
+        install_dir / "libexec" / "gstreamer-1.0" / "gst-plugin-scanner.exe"
+    ).read_bytes() == b"SCANNER"

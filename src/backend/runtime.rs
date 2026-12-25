@@ -40,6 +40,30 @@ pub fn cleanup_stale_update_backup() {
         if old_path.is_file() {
             let _ = std::fs::remove_file(old_path);
         }
+        if let Some(exe_dir) = exe.parent() {
+            let dirs = [
+                exe_dir.to_path_buf(),
+                exe_dir.join("lib").join("gstreamer-1.0"),
+                exe_dir.join("lib").join("gio").join("modules"),
+                exe_dir.join("libexec").join("gstreamer-1.0"),
+            ];
+            for dir in dirs {
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.is_file()
+                            && path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .map(|n| n.ends_with(".old"))
+                                .unwrap_or(false)
+                        {
+                            let _ = std::fs::remove_file(path);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

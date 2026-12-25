@@ -15,6 +15,19 @@ use crate::ui::{
 };
 
 fn main() {
+    if std::env::args().any(|arg| arg == "--verify-gstreamer") {
+        match media::verify_gstreamer_runtime() {
+            Ok(summary) => {
+                println!("{summary}");
+                std::process::exit(0);
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     backend::cleanup_stale_update_backup();
     let _ = media::init_gstreamer();
 

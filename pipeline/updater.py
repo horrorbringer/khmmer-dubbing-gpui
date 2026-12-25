@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -216,23 +217,66 @@ def _find_extracted_release_root(stage_dir: Path) -> Path:
     raise RuntimeError("Downloaded archive does not contain pipeline/run_all.py")
 
 
-def _replace_executable(src_bin: Path, dst_bin: Path) -> None:
+def _files_identical(src: Path, dst: Path) -> bool:
+    if not dst.is_file():
+        return False
+    try:
+        if src.stat().st_size != dst.stat().st_size:
+            return False
+        h_src = hashlib.sha256()
+        h_dst = hashlib.sha256()
+        with src.open("rb") as f_src, dst.open("rb") as f_dst:
+            while True:
+                c_src = f_src.read(65536)
+                c_dst = f_dst.read(65536)
+                if not c_src and not c_dst:
+                    return h_src.digest() == h_dst.digest()
+                h_src.update(c_src)
+                h_dst.update(c_dst)
+    except OSError:
+        return False
+
+
+def _replace_file_safe(src_file: Path, dst_file: Path, *, executable: bool = False) -> bool:
+    """Safely replace an executable or DLL in place (handles Windows locked files)."""
+    if _files_identical(src_file, dst_file):
+        return False
+
+    dst_file.parent.mkdir(parents=True, exist_ok=True)
     if sys.platform.startswith("win"):
-        backup = dst_bin.with_name(f"{dst_bin.name}.old")
-        if backup.exists():
-            try:
-                backup.unlink()
-            except OSError:
-                pass
-        if dst_bin.exists():
-            os.replace(dst_bin, backup)
-        shutil.copy2(src_bin, dst_bin)
+        if dst_file.exists():
+            backup = dst_file.with_name(f"{dst_file.name}.old")
+            if backup.exists():
+                try:
+                    backup.unlink()
+                except OSError:
+                    backup = dst_file.with_name(f"{dst_file.name}.{os.getpid()}.old")
+            os.replace(dst_file, backup)
+        shutil.copy2(src_file, dst_file)
     else:
-        tmp_bin = dst_bin.with_name(f".{dst_bin.name}.new")
-        shutil.copy2(src_bin, tmp_bin)
-        mode = tmp_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
-        os.chmod(tmp_bin, mode)
-        os.replace(tmp_bin, dst_bin)
+        tmp_file = dst_file.with_name(f".{dst_file.name}.new")
+        shutil.copy2(src_file, tmp_file)
+        if executable:
+            mode = tmp_file.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+            os.chmod(tmp_file, mode)
+        os.replace(tmp_file, dst_file)
+    return True
+
+
+def _replace_executable(src_bin: Path, dst_bin: Path) -> None:
+    _replace_file_safe(src_bin, dst_bin, executable=True)
+
+
+def _sync_bundled_tree(src_dir: Path, dst_dir: Path, *, executable: bool = False) -> int:
+    updated_count = 0
+    for src_path in src_dir.rglob("*"):
+        if not src_path.is_file():
+            continue
+        rel = src_path.relative_to(src_dir)
+        dst_path = dst_dir / rel
+        if _replace_file_safe(src_path, dst_path, executable=executable):
+            updated_count += 1
+    return updated_count
 
 
 def apply_release_update(
@@ -292,6 +336,25 @@ def apply_release_update(
                     dst_item = dst_uv_dir / item.name
                     _replace_executable(item, dst_item)
             updated_items.append("runtime/uv/")
+
+        # 3b. Replace bundled runtime shared libraries & GStreamer plugins (Windows self-contained zip)
+        bundled_libs_updated = 0
+        for item in release_root.iterdir():
+            if item.is_file() and item.name.lower().endswith((".dll", ".dylib")):
+                if _replace_file_safe(item, target_root / item.name):
+                    bundled_libs_updated += 1
+        if bundled_libs_updated:
+            updated_items.append(f"shared-libs ({bundled_libs_updated})")
+
+        for rel_dir, is_exec in (
+            ("lib/gstreamer-1.0", False),
+            ("lib/gio", False),
+            ("libexec/gstreamer-1.0", True),
+        ):
+            src_sub = release_root / rel_dir
+            if src_sub.is_dir():
+                _sync_bundled_tree(src_sub, target_root / rel_dir, executable=is_exec)
+                updated_items.append(f"{rel_dir}/")
 
         # 4. Replace main application binary last
         dst_bin = target_root / bin_name

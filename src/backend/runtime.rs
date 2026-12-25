@@ -11,13 +11,12 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-const ENV_PACKAGE_CHECK_CODE: &str = "import ctypes, importlib.util, json, sys\npkgs=['faster_whisper','ctranslate2','deep_translator','edge_tts','gtts','httpx','torch','transformers','sentencepiece','audioread','audio_separator']\nmissing=[p for p in pkgs if importlib.util.find_spec(p) is None]\nct2_cuda=False\ntry:\n from pipeline.device import get_ctranslate2_cuda_count\n ct2_cuda=get_ctranslate2_cuda_count()>0\nexcept Exception:\n try:\n  import ctranslate2\n  ct2_cuda=ctranslate2.get_cuda_device_count()>0\n  if ct2_cuda and sys.platform=='win32':\n   try:\n    ctypes.WinDLL('cublas64_12.dll')\n   except OSError:\n    ct2_cuda=False\n except Exception:\n  pass\ntorch_cuda=False\nif not ct2_cuda:\n try:\n  import torch\n  torch_cuda=bool(torch.cuda.is_available())\n except Exception:\n  pass\nprint(json.dumps({'missing':missing,'cuda':ct2_cuda or torch_cuda}))";
+const ENV_PACKAGE_CHECK_CODE: &str = "import ctypes, importlib.util, json, sys\npkgs=['faster_whisper','ctranslate2','deep_translator','edge_tts','httpx','torch','sentencepiece','audioread','audio_separator']\nmissing=[p for p in pkgs if importlib.util.find_spec(p) is None]\nct2_cuda=False\ntry:\n from pipeline.device import get_ctranslate2_cuda_count\n ct2_cuda=get_ctranslate2_cuda_count()>0\nexcept Exception:\n try:\n  import ctranslate2\n  ct2_cuda=ctranslate2.get_cuda_device_count()>0\n  if ct2_cuda and sys.platform=='win32':\n   try:\n    ctypes.WinDLL('cublas64_12.dll')\n   except OSError:\n    ct2_cuda=False\n except Exception:\n  pass\ntorch_cuda=False\nif not ct2_cuda:\n try:\n  import torch\n  torch_cuda=bool(torch.cuda.is_available())\n except Exception:\n  pass\nprint(json.dumps({'missing':missing,'cuda':ct2_cuda or torch_cuda}))";
 
-const CORE_REQUIRED_PACKAGES: [&str; 5] = [
+const CORE_REQUIRED_PACKAGES: [&str; 4] = [
     "faster_whisper",
     "deep_translator",
     "edge_tts",
-    "gtts",
     "httpx",
 ];
 

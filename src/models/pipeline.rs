@@ -52,6 +52,8 @@ pub struct DubbingOptions {
     pub glossary: Option<serde_json::Value>,
     pub llm_config: Option<serde_json::Value>,
     pub tts_backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_config: Option<serde_json::Value>,
     pub voice: String,
     pub speaker_voices: Option<serde_json::Value>,
     pub bg_volume: f64,
@@ -79,6 +81,8 @@ pub struct MixPreviewOptions {
     pub video_path: String,
     pub translated_json: String,
     pub tts_backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_config: Option<serde_json::Value>,
     pub voice: String,
     pub speaker_voices: Option<serde_json::Value>,
     pub bg_volume: f64,

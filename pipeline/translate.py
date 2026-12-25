@@ -570,9 +570,14 @@ def _call_single_llm_endpoint(
     _wait_for_llm_pacing(min_interval)
 
     if cfg["provider"] == "gemini":
+        gem_keys = [
+            k.strip()
+            for k in re.split(r"[\n\r,;]+", str(cfg.get("api_key") or ""))
+            if k.strip()
+        ] or [str(cfg.get("api_key") or "").strip()]
         url = f"{cfg['base_url']}/models/{cfg['model']}:generateContent"
         headers = {
-            "x-goog-api-key": cfg["api_key"],
+            "x-goog-api-key": gem_keys[0],
             "Content-Type": "application/json",
         }
         payload = {
@@ -596,6 +601,17 @@ def _call_single_llm_endpoint(
         resp = _post_llm_with_retries(
             url, headers=headers, payload=payload, timeout_seconds=timeout_seconds, retries=retries
         )
+        # Rotate across additional Gemini keys on rate-limit/quota errors.
+        for extra_key in gem_keys[1:]:
+            if resp.status_code not in {429, 503}:
+                break
+            headers = {
+                "x-goog-api-key": extra_key,
+                "Content-Type": "application/json",
+            }
+            resp = _post_llm_with_retries(
+                url, headers=headers, payload=payload, timeout_seconds=timeout_seconds, retries=min(1, retries)
+            )
         _LAST_LLM_REQUEST_AT = time.monotonic()
         if (
             resp.status_code in {429, 503}

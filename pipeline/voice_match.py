@@ -1,20 +1,20 @@
 """Match the Khmer dub voice to how each original line was actually spoken.
 
-The dubbing pipeline assigns one Khmer voice per speaker label.  That leaves
-three audible mismatches against the original actor:
+This module analyses each source dialogue line (median F0, vocal-band SNR,
+active speech density, and vocal-band loudness) and builds a per-line
+*delivery plan* tailored to the active TTS backend:
 
 1. **Gender per line** - when speaker detection is off (or clusters two people
-   together) a man and a woman can share one label, so half of the lines get
-   the wrong-gender voice.
-2. **Intonation** - a shouted, excited line and a calm aside are synthesized
-   at the exact same pitch.
-3. **Energy** - whispers and shouts come out at the same loudness.
-
-This module measures each source line (median F0 and vocal-band loudness) and
-builds a conservative per-line *delivery plan* for the TTS stage: a gender
-swap to the matching Khmer voice when the evidence is strong, a mild pitch
-offset that follows the actor's intonation relative to their own baseline,
-and a mild loudness gain that follows the actor's energy.
+   together), minority opposite-gender lines swap cleanly to the matching
+   Khmer voice (Edge or Gemini) while respecting explicit user choices and
+   requiring clean vocal evidence so BGM never triggers false voice flips.
+2. **Acting delivery (Gemini TTS)** - derives concise emotional/acting style
+   cues (e.g. hushed whisper, raised intense shout, excited, serious, brisk)
+   passed via Gemini's structured ``speechMetadata.style``.
+3. **Natural pacing (Edge TTS)** - avoids robotic per-line flat Hz pitch
+   wobbling (keeping each character's timbre steady) and instead follows
+   speaking pace gently via native Edge neural ``rate_pct`` deltas.
+4. **Energy** - follows whispers and shouts with peak-safe loudness gain.
 """
 
 from __future__ import annotations
@@ -29,8 +29,10 @@ import numpy as np
 
 SAMPLE_RATE = 16000
 
-# Pitch evidence --------------------------------------------------------------
-MIN_VOICED_FRAMES = 12          # YIN frames needed before a line's F0 is trusted
+# Pitch & vocal purity evidence -----------------------------------------------
+MIN_VOICED_FRAMES = 12          # YIN frames needed on clean vocals
+MIN_VOICED_FRAMES_MIX = 16      # stricter frame floor on raw BGM mix
+MIN_VOCAL_RATIO_MIX = 0.45      # vocal-band energy share required on raw mix
 CONFIDENT_MALE_MAX_HZ = 145.0   # median F0 below this -> confidently male
 CONFIDENT_FEMALE_MIN_HZ = 195.0 # median F0 above this -> confidently female
 
@@ -39,30 +41,77 @@ SWAP_MIN_LINES = 2              # need at least this many mismatching lines
 SWAP_MIN_RATIO = 0.10           # ...and this share of the speaker's confident lines
 SWAP_MAX_RATIO = 0.50           # above this the voice was chosen deliberately
 
-# Expressive pitch following --------------------------------------------------
-PITCH_DEADBAND_ST = 1.0         # ignore natural jitter under 1 semitone
-PITCH_CLAMP_ST = 6.0
-PITCH_FOLLOW = 0.5              # follow half of the actor's semitone movement
-PITCH_LIMIT_HZ = {"male": 8, "female": 12, None: 8}
-VOICE_CENTER_HZ = {"male": 120.0, "female": 210.0, None: 165.0}
+# Native speaking-pace following (Edge TTS) -----------------------------------
+RATE_MIN_PCT = -8
+RATE_MAX_PCT = 12
+RATE_DEADBAND_PCT = 3
 
-# Energy following -----------------------------------------------------------
-GAIN_FOLLOW = 0.4
-GAIN_MAX_DB = 3.0
-GAIN_MIN_DB = -4.0
+# Energy following ------------------------------------------------------------
+GAIN_FOLLOW = 0.45
+GAIN_MAX_DB = 3.5
+GAIN_MIN_DB = -5.0
 GAIN_DEADBAND_DB = 0.75
 
 _EDGE_VOICE_GENDER = {
     "km-KH-PisethNeural": "male",
     "km-KH-SreymomNeural": "female",
 }
-_OPPOSITE_GENDER_VOICE = {
+_EDGE_OPPOSITE_GENDER_VOICE = {
     "km-KH-SreymomNeural": "km-KH-PisethNeural",
     "km-KH-PisethNeural": "km-KH-SreymomNeural",
     "km-KH-SreymomNeural:soft": "km-KH-PisethNeural:narrator",
     "km-KH-PisethNeural:narrator": "km-KH-SreymomNeural:soft",
     "km-KH-SreymomNeural:bright": "km-KH-PisethNeural:energetic",
     "km-KH-PisethNeural:energetic": "km-KH-SreymomNeural:bright",
+}
+
+GEMINI_VOICE_GENDER: dict[str, str] = {
+    # Curated primary cast (6 female, 6 male)
+    "Kore": "female",
+    "Zephyr": "female",
+    "Sulafat": "female",
+    "Leda": "female",
+    "Aoede": "female",
+    "Achernar": "female",
+    "Puck": "male",
+    "Charon": "male",
+    "Orus": "male",
+    "Fenrir": "male",
+    "Algenib": "male",
+    "Enceladus": "male",
+    # Extended prebuilt Gemini voices
+    "Autonoe": "female",
+    "Callirrhoe": "female",
+    "Despina": "female",
+    "Erinome": "female",
+    "Gacrux": "female",
+    "Laomedeia": "female",
+    "Pulcherrima": "female",
+    "Vindemiatrix": "female",
+    "Achird": "male",
+    "Algieba": "male",
+    "Alnilam": "male",
+    "Iapetus": "male",
+    "Rasalgethi": "male",
+    "Sadachbia": "male",
+    "Sadaltager": "male",
+    "Schedar": "male",
+    "Umbriel": "male",
+    "Zubenelgenubi": "male",
+}
+_GEMINI_OPPOSITE_GENDER_VOICE: dict[str, str] = {
+    "Kore": "Orus",
+    "Orus": "Kore",
+    "Zephyr": "Puck",
+    "Puck": "Zephyr",
+    "Sulafat": "Charon",
+    "Charon": "Sulafat",
+    "Leda": "Fenrir",
+    "Fenrir": "Leda",
+    "Aoede": "Enceladus",
+    "Enceladus": "Aoede",
+    "Achernar": "Algenib",
+    "Algenib": "Achernar",
 }
 
 
@@ -86,24 +135,80 @@ def edge_voice_gender(voice: str) -> str | None:
     return _EDGE_VOICE_GENDER.get(base)
 
 
-def opposite_gender_voice(voice: str) -> str | None:
-    """Return the matching opposite-gender Khmer voice, keeping the preset style."""
-    canonical = _canonical_voice(voice)
-    if canonical in _OPPOSITE_GENDER_VOICE:
-        return _OPPOSITE_GENDER_VOICE[canonical]
+def gemini_voice_gender(voice: str) -> str | None:
+    """Return 'male'/'female' for a Gemini prebuilt voice name, else None."""
+    cleaned = str(voice or "").strip()
+    if not cleaned:
+        return None
+    if cleaned in GEMINI_VOICE_GENDER:
+        return GEMINI_VOICE_GENDER[cleaned]
+    lower = cleaned.lower()
+    for name, gender in GEMINI_VOICE_GENDER.items():
+        if name.lower() == lower:
+            return gender
+    return None
+
+
+def voice_gender(voice: str, backend: str = "edge") -> str | None:
+    """Return 'male'/'female' for a voice ID under the given TTS backend."""
+    if backend == "gemini":
+        from pipeline.tts import resolve_gemini_voice
+
+        return gemini_voice_gender(resolve_gemini_voice(voice))
+    if backend == "edge":
+        return edge_voice_gender(voice)
+    return None
+
+
+def opposite_gender_voice(voice: str, backend: str | None = None) -> str | None:
+    """Return the matching opposite-gender voice, preserving persona style."""
+    cleaned = str(voice or "").strip()
+    if not cleaned:
+        return None
+
+    if backend == "gemini" or (backend is None and gemini_voice_gender(cleaned) is not None):
+        if backend == "gemini":
+            from pipeline.tts import resolve_gemini_voice
+
+            cleaned = resolve_gemini_voice(cleaned)
+        if cleaned in _GEMINI_OPPOSITE_GENDER_VOICE:
+            return _GEMINI_OPPOSITE_GENDER_VOICE[cleaned]
+        lower = cleaned.lower()
+        for name, alt in _GEMINI_OPPOSITE_GENDER_VOICE.items():
+            if name.lower() == lower:
+                return alt
+        g = gemini_voice_gender(cleaned)
+        if g == "female":
+            return "Orus"
+        if g == "male":
+            return "Kore"
+        return None
+
+    canonical = _canonical_voice(cleaned)
+    if canonical in _EDGE_OPPOSITE_GENDER_VOICE:
+        return _EDGE_OPPOSITE_GENDER_VOICE[canonical]
     from pipeline.tts import resolve_edge_voice_preset
 
     base, _pitch, _rate = resolve_edge_voice_preset(canonical)
-    return _OPPOSITE_GENDER_VOICE.get(base)
+    return _EDGE_OPPOSITE_GENDER_VOICE.get(base)
 
 
-def confident_gender(features: dict[str, Any] | None) -> str | None:
-    """Classify a line as 'male'/'female' only when its pitch evidence is strong."""
+def confident_gender(
+    features: dict[str, Any] | None,
+    *,
+    clean_vocals: bool = True,
+) -> str | None:
+    """Classify a line as 'male'/'female' only when its vocal pitch evidence is strong."""
     if not features:
         return None
     pitch = features.get("pitch_hz")
-    if pitch is None or int(features.get("voiced_frames", 0)) < MIN_VOICED_FRAMES:
+    min_frames = MIN_VOICED_FRAMES if clean_vocals else MIN_VOICED_FRAMES_MIX
+    if pitch is None or int(features.get("voiced_frames", 0)) < min_frames:
         return None
+    if not clean_vocals:
+        ratio = features.get("vocal_energy_ratio")
+        if ratio is not None and float(ratio) < MIN_VOCAL_RATIO_MIX:
+            return None
     if pitch <= CONFIDENT_MALE_MAX_HZ:
         return "male"
     if pitch >= CONFIDENT_FEMALE_MIN_HZ:
@@ -126,21 +231,45 @@ def _vocal_band(x: np.ndarray, sample_rate: int) -> np.ndarray:
     return np.fft.irfft(spec, n=x.size).astype(np.float32, copy=False)
 
 
-def _active_loudness_db(x: np.ndarray, sample_rate: int) -> float | None:
-    """Loudness (dBFS) of the speech-active part of a line, robust to pauses."""
+def _vocal_band_energy_ratio(
+    full_signal: np.ndarray,
+    vocal_signal: np.ndarray,
+) -> float | None:
+    """Fraction of signal energy falling in the 200-3800 Hz speech band."""
+    total_e = float(np.mean(np.square(full_signal, dtype=np.float64)))
+    if total_e < 1e-8:
+        return None
+    vocal_e = float(np.mean(np.square(vocal_signal, dtype=np.float64)))
+    return float(np.clip(vocal_e / total_e, 0.0, 1.0))
+
+
+def _active_loudness_and_duty(
+    x: np.ndarray,
+    sample_rate: int,
+) -> tuple[float | None, float | None]:
+    """Return (active_loudness_dbfs, speech_duty_fraction) robust to pauses."""
     window = int(0.03 * sample_rate)
     hop = window // 2
     if x.size < window * 3:
-        return None
+        return None, None
     frames = np.lib.stride_tricks.sliding_window_view(x, window)[::hop]
     rms = np.sqrt(np.mean(np.square(frames, dtype=np.float64), axis=1))
     peak = float(np.percentile(rms, 95))
     if peak < 1e-4:
-        return None
-    active = rms[rms >= max(1e-4, 0.25 * peak)]
+        return None, None
+    active_mask = rms >= max(1e-4, 0.25 * peak)
+    active = rms[active_mask]
     if active.size < 3:
-        return None
-    return float(20.0 * np.log10(float(np.percentile(active, 75)) + 1e-9))
+        return None, None
+    loud_db = float(20.0 * np.log10(float(np.percentile(active, 75)) + 1e-9))
+    duty = float(np.mean(active_mask))
+    return loud_db, round(duty, 3)
+
+
+def _active_loudness_db(x: np.ndarray, sample_rate: int) -> float | None:
+    """Loudness (dBFS) of the speech-active part of a line, robust to pauses."""
+    loud_db, _duty = _active_loudness_and_duty(x, sample_rate)
+    return loud_db
 
 
 def analyze_line_delivery(
@@ -148,7 +277,7 @@ def analyze_line_delivery(
     segments: list[dict[str, Any]],
     sample_rate: int = SAMPLE_RATE,
 ) -> dict[int, dict[str, Any]]:
-    """Measure median F0 and vocal-band loudness of every spoken source line."""
+    """Measure pitch, vocal purity, loudness, and speech density per spoken line."""
     from pipeline.diarize import _robust_pitch_from_track, _yin_f0_track
 
     x_all = np.asarray(samples, dtype=np.float32)
@@ -173,10 +302,23 @@ def analyze_line_delivery(
             max_frames=max(40, int(seconds * 50)),
         )
         pitch = _robust_pitch_from_track(track) if track.size else None
+        pitch_range_st = 0.0
+        if track.size >= 8:
+            log_f0 = np.log2(track)
+            pitch_range_st = round(
+                float(12.0 * (np.percentile(log_f0, 90) - np.percentile(log_f0, 10))),
+                2,
+            )
+        vocal_x = _vocal_band(x, sample_rate)
+        loud_db, duty = _active_loudness_and_duty(vocal_x, sample_rate)
+        vocal_ratio = _vocal_band_energy_ratio(x, vocal_x)
         features[idx] = {
             "pitch_hz": round(pitch, 1) if pitch is not None else None,
             "voiced_frames": int(track.size),
-            "loudness_db": _active_loudness_db(_vocal_band(x, sample_rate), sample_rate),
+            "pitch_range_st": pitch_range_st,
+            "loudness_db": loud_db,
+            "speech_duty": duty,
+            "vocal_energy_ratio": round(vocal_ratio, 3) if vocal_ratio is not None else None,
         }
     return features
 
@@ -239,6 +381,75 @@ def delivery_source_kwargs(video_path: Path, match_delivery: bool = True) -> dic
 
 
 # --------------------------------------------------------------------------- #
+# Acting style & pacing inference
+# --------------------------------------------------------------------------- #
+
+
+def infer_acting_style(
+    *,
+    loud_delta_db: float | None,
+    pitch_delta_st: float | None,
+    pitch_range_st: float = 0.0,
+    duty_delta: float | None = None,
+    text: str = "",
+) -> str | None:
+    """Derive a concise Gemini TTS ``speechMetadata.style`` from acoustic + text cues."""
+    ld = loud_delta_db if loud_delta_db is not None else 0.0
+    ps = pitch_delta_st if pitch_delta_st is not None else 0.0
+    dd = duty_delta if duty_delta is not None else 0.0
+    has_exclaim = "!" in text or "！" in text
+    has_question = "?" in text or "？" in text
+
+    if ld <= -5.0:
+        return "soft, hushed whisper"
+    if ld >= 4.5 and (ps >= 1.5 or has_exclaim):
+        return "intense, loud, shouting with urgency"
+    if ld >= 3.2:
+        return "emphatic, raised voice, passionate"
+    if ld <= -3.0:
+        if ps <= -1.2:
+            return "quiet, gentle, somber tone"
+        return "soft, gentle, intimate voice"
+    if ps >= 2.0 and (has_exclaim or pitch_range_st >= 3.5 or ld >= 1.5):
+        return "excited, energetic and expressive"
+    if has_question and ps >= 1.5:
+        return "curious, surprised questioning tone"
+    if ps <= -2.0 and ld <= -0.8:
+        return "low, calm, serious tone"
+    if dd >= 0.14 or (has_exclaim and dd >= 0.08):
+        return "brisk, urgent spoken pace"
+    if has_exclaim and ld >= 1.5:
+        return "firm, lively emphasis"
+    return None
+
+
+def _infer_edge_rate_delta(
+    *,
+    loud_delta_db: float | None,
+    pitch_delta_st: float | None,
+    duty_delta: float | None,
+    text: str,
+    clean_vocals: bool,
+) -> int:
+    """Gentle Edge neural speaking-rate adjustment (no robotic pitch shifts)."""
+    scale = 1.0 if clean_vocals else 0.55
+    score = 0.0
+    if duty_delta is not None and abs(duty_delta) >= 0.08:
+        score += duty_delta * 38.0
+    if loud_delta_db is not None:
+        if loud_delta_db >= 2.5:
+            score += min(6.0, (loud_delta_db - 2.0) * 1.4)
+        elif loud_delta_db <= -3.0:
+            score += max(-6.0, (loud_delta_db + 2.5) * 1.2)
+    if pitch_delta_st is not None and pitch_delta_st >= 2.0 and ("!" in text or "！" in text):
+        score += 3.0
+    delta = int(round(float(np.clip(score * scale, RATE_MIN_PCT, RATE_MAX_PCT))))
+    if abs(delta) < RATE_DEADBAND_PCT:
+        return 0
+    return delta
+
+
+# --------------------------------------------------------------------------- #
 # Planning
 # --------------------------------------------------------------------------- #
 
@@ -251,14 +462,18 @@ def build_delivery_plan(
     backend: str = "edge",
     clean_vocals: bool = True,
 ) -> dict[int, dict[str, Any]]:
-    """Build per-line voice/pitch/gain adjustments that follow the original actor.
+    """Build per-line voice/style/rate/gain adjustments that follow the original actor.
 
-    Returns ``{segment_index: {"voice"?: str, "pitch_hz": int, "gain_db": float,
-    "source_pitch_hz": float | None, "swapped": bool}}`` for lines that need
-    any adjustment.  User choices always win: lines with an explicit ``voice``
-    are never swapped and lines with an explicit ``pitch`` keep their pitch.
+    Returns ``{segment_index: {"voice"?: str, "pitch_hz": 0, "rate_pct": int,
+    "gain_db": float, "style"?: str, "source_pitch_hz": float | None,
+    "swapped": bool}}`` for lines that need any adjustment. User choices always
+    win: explicit per-line ``voice``, ``rate``, ``pitch``, and ``style`` are
+    never overridden.
     """
     is_edge = backend == "edge"
+    is_gemini = backend == "gemini"
+    supports_gender_swap = is_edge or is_gemini
+
     lines: dict[int, dict[str, Any]] = {}
     for idx, feat in features.items():
         if idx < 0 or idx >= len(segments):
@@ -271,14 +486,14 @@ def build_delivery_plan(
             "speaker": spk,
             "voice": voice,
             "explicit_voice": bool(explicit_voice),
-            "voice_gender": edge_voice_gender(voice) if is_edge else None,
-            "line_gender": confident_gender(feat),
+            "voice_gender": voice_gender(voice, backend=backend) if supports_gender_swap else None,
+            "line_gender": confident_gender(feat, clean_vocals=clean_vocals),
             "feat": feat,
         }
 
     # 1. Per-line gender swap where a speaker label clearly holds two genders.
     swapped: set[int] = set()
-    if is_edge:
+    if supports_gender_swap:
         by_speaker: dict[str, list[int]] = {}
         for idx, info in lines.items():
             by_speaker.setdefault(info["speaker"], []).append(idx)
@@ -297,21 +512,23 @@ def build_delivery_plan(
             if not (SWAP_MIN_RATIO <= ratio <= SWAP_MAX_RATIO):
                 continue
             for i in mismatched:
-                alt = opposite_gender_voice(lines[i]["voice"])
+                alt = opposite_gender_voice(lines[i]["voice"], backend=backend)
                 if alt:
                     lines[i]["voice"] = alt
                     lines[i]["voice_gender"] = lines[i]["line_gender"]
                     swapped.add(i)
 
-    # 2. Baselines per (speaker, effective voice gender) and per speaker loudness.
+    # 2. Baselines per (speaker, effective voice gender) and per speaker loudness/density.
     pitch_pool: dict[tuple[str, str | None], list[float]] = {}
     loud_pool: dict[str, list[float]] = {}
+    duty_pool: dict[str, list[float]] = {}
+    min_frames = MIN_VOICED_FRAMES if clean_vocals else MIN_VOICED_FRAMES_MIX
     for info in lines.values():
         feat = info["feat"]
         pitch = feat.get("pitch_hz")
         if (
             pitch is not None
-            and int(feat.get("voiced_frames", 0)) >= MIN_VOICED_FRAMES
+            and int(feat.get("voiced_frames", 0)) >= min_frames
             and not (
                 info["line_gender"] is not None
                 and info["voice_gender"] is not None
@@ -323,55 +540,82 @@ def build_delivery_plan(
             )
         if feat.get("loudness_db") is not None:
             loud_pool.setdefault(info["speaker"], []).append(float(feat["loudness_db"]))
+        if feat.get("speech_duty") is not None:
+            duty_pool.setdefault(info["speaker"], []).append(float(feat["speech_duty"]))
+
     pitch_base = {k: float(np.median(v)) for k, v in pitch_pool.items() if len(v) >= 3}
     loud_base = {k: float(np.median(v)) for k, v in loud_pool.items() if len(v) >= 3}
+    duty_base = {k: float(np.median(v)) for k, v in duty_pool.items() if len(v) >= 3}
 
-    gain_scale = 1.0 if clean_vocals else 0.5
+    # Gemini acting already modulates loudness naturally, so keep gain gentler there.
+    gain_scale = (1.0 if clean_vocals else 0.5) * (0.6 if is_gemini else 1.0)
     plan: dict[int, dict[str, Any]] = {}
     for idx, info in lines.items():
         seg = segments[idx]
         feat = info["feat"]
         gender = info["voice_gender"]
+        text_for_cues = f"{seg.get('source_text', '')} {seg.get('km_text', '')}".strip()
 
-        # 3. Intonation: follow the actor's pitch relative to their own baseline.
-        pitch_delta = 0
-        base = pitch_base.get((info["speaker"], gender))
+        base_pitch = pitch_base.get((info["speaker"], gender))
         pitch = feat.get("pitch_hz")
+        pitch_delta_st: float | None = None
         if (
-            is_edge
-            and seg.get("pitch") is None
-            and base
+            base_pitch
             and pitch is not None
-            and int(feat.get("voiced_frames", 0)) >= MIN_VOICED_FRAMES
+            and int(feat.get("voiced_frames", 0)) >= min_frames
             and (idx in swapped or info["line_gender"] in (None, gender))
         ):
-            semitones = 12.0 * float(np.log2(float(pitch) / base))
-            if abs(semitones) >= PITCH_DEADBAND_ST:
-                semitones = float(np.clip(semitones, -PITCH_CLAMP_ST, PITCH_CLAMP_ST))
-                follow = semitones * PITCH_FOLLOW
-                hz = VOICE_CENTER_HZ[gender] * (2.0 ** (follow / 12.0) - 1.0)
-                limit = PITCH_LIMIT_HZ[gender]
-                pitch_delta = int(round(float(np.clip(hz, -limit, limit))))
-                if abs(pitch_delta) < 2:
-                    pitch_delta = 0
+            pitch_delta_st = 12.0 * float(np.log2(float(pitch) / base_pitch))
+
+        loud = feat.get("loudness_db")
+        spk_loud = loud_base.get(info["speaker"])
+        loud_delta_db = (float(loud) - spk_loud) if (loud is not None and spk_loud is not None) else None
+
+        duty = feat.get("speech_duty")
+        spk_duty = duty_base.get(info["speaker"])
+        duty_delta = (float(duty) - spk_duty) if (duty is not None and spk_duty is not None) else None
+
+        # 3. Acting style (Gemini) or gentle neural speaking pace (Edge).
+        # Never apply flat per-line Hz pitch shifts on Edge TTS (causes voice wobble).
+        style: str | None = None
+        rate_pct = 0
+        if is_gemini and not str(seg.get("style") or "").strip():
+            style = infer_acting_style(
+                loud_delta_db=loud_delta_db if clean_vocals else (
+                    loud_delta_db * 0.7 if loud_delta_db is not None else None
+                ),
+                pitch_delta_st=pitch_delta_st,
+                pitch_range_st=float(feat.get("pitch_range_st") or 0.0),
+                duty_delta=duty_delta,
+                text=text_for_cues,
+            )
+        elif is_edge and seg.get("rate") is None:
+            rate_pct = _infer_edge_rate_delta(
+                loud_delta_db=loud_delta_db,
+                pitch_delta_st=pitch_delta_st,
+                duty_delta=duty_delta,
+                text=text_for_cues,
+                clean_vocals=clean_vocals,
+            )
 
         # 4. Energy: follow shouts/whispers relative to the speaker's median.
         gain_db = 0.0
-        loud = feat.get("loudness_db")
-        spk_loud = loud_base.get(info["speaker"])
-        if loud is not None and spk_loud is not None:
-            raw = (float(loud) - spk_loud) * GAIN_FOLLOW * gain_scale
+        if loud_delta_db is not None:
+            raw = loud_delta_db * GAIN_FOLLOW * gain_scale
             gain_db = float(np.clip(raw, GAIN_MIN_DB, GAIN_MAX_DB))
             if abs(gain_db) < GAIN_DEADBAND_DB:
                 gain_db = 0.0
 
-        if idx in swapped or pitch_delta or gain_db:
+        if idx in swapped or rate_pct or gain_db or style:
             entry: dict[str, Any] = {
-                "pitch_hz": pitch_delta,
+                "pitch_hz": 0,
+                "rate_pct": rate_pct,
                 "gain_db": round(gain_db, 2),
                 "source_pitch_hz": pitch,
                 "swapped": idx in swapped,
             }
+            if style:
+                entry["style"] = style
             if idx in swapped:
                 entry["voice"] = info["voice"]
             plan[idx] = entry
@@ -381,13 +625,16 @@ def build_delivery_plan(
 def summarize_delivery_plan(plan: dict[int, dict[str, Any]], total_lines: int) -> str:
     """Human readable one-line summary for pipeline logs."""
     swaps = sum(1 for p in plan.values() if p.get("swapped"))
-    pitched = sum(1 for p in plan.values() if p.get("pitch_hz"))
+    styled = sum(1 for p in plan.values() if p.get("style"))
+    paced = sum(1 for p in plan.values() if p.get("rate_pct"))
     gained = sum(1 for p in plan.values() if p.get("gain_db"))
-    return (
-        f"[tts] Voice match: analysed {total_lines} line(s) - "
-        f"{swaps} gender-matched voice swap(s), {pitched} intonation tweak(s), "
-        f"{gained} energy tweak(s)."
-    )
+    details = [f"{swaps} gender swap(s)"]
+    if styled:
+        details.append(f"{styled} acting style(s)")
+    if paced:
+        details.append(f"{paced} pace tweak(s)")
+    details.append(f"{gained} energy tweak(s)")
+    return f"[tts] Voice match: analysed {total_lines} line(s) - {', '.join(details)}."
 
 
 def compute_delivery_plan_for_source(

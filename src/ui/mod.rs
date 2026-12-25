@@ -539,7 +539,7 @@ impl StudioApp {
             diarize: defaults.diarize,
             num_speakers: defaults.num_speakers,
             translate_backend: defaults.translate_backend,
-            tts_backend: defaults.tts_backend,
+            tts_backend: normalize_tts_backend(&defaults.tts_backend),
             tts_voice: defaults.tts_voice,
             bg_volume: defaults.bg_volume,
             duck: defaults.duck,
@@ -1577,7 +1577,8 @@ impl StudioApp {
             candidate = format!("SPEAKER_{n:02}");
         }
         self.custom_speakers.push(candidate.clone());
-        let voice_id = EDGE_VOICES[n % EDGE_VOICES.len()].id.to_string();
+        let catalog = voices_for_backend(&self.tts_backend);
+        let voice_id = catalog[n % catalog.len()].id.to_string();
         self.speaker_voices.insert(candidate.clone(), voice_id);
         self.speaker_voices_edited = true;
         self.show_speaker_bar = true;
@@ -1774,7 +1775,7 @@ impl StudioApp {
         self.diarize = session.diarize;
         self.num_speakers = session.num_speakers;
         self.translate_backend = session.translate_backend;
-        self.tts_backend = session.tts_backend;
+        self.tts_backend = normalize_tts_backend(&session.tts_backend);
         self.tts_voice = session.tts_voice;
         if !session.speaker_voices.is_empty() {
             self.speaker_voices = session.speaker_voices;
@@ -2064,6 +2065,66 @@ impl StudioApp {
         }
     }
 
+    pub fn has_gemini_key(&self) -> bool {
+        let gem_llm = self.llm_config.provider_entry(LlmProvider::Gemini);
+        if !gem_llm.api_key.trim().is_empty() {
+            return true;
+        }
+        let llm_url = gem_llm.base_url.trim();
+        if !llm_url.is_empty() && !llm_url.starts_with("https://generativelanguage.googleapis.com") {
+            return true;
+        }
+        if !self.asr_cloud_configs.gemini.api_key.trim().is_empty() {
+            return true;
+        }
+        std::env::var("GEMINI_API_KEY")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    pub fn effective_tts_config(&self) -> Option<serde_json::Value> {
+        if self.tts_backend != "gemini" {
+            return None;
+        }
+        let gem_llm = self.llm_config.provider_entry(LlmProvider::Gemini);
+        let gem_asr = &self.asr_cloud_configs.gemini;
+        let api_key = if !gem_llm.api_key.trim().is_empty() {
+            gem_llm.api_key.trim().to_string()
+        } else {
+            gem_asr.api_key.trim().to_string()
+        };
+        let base_url = if !gem_llm.base_url.trim().is_empty() {
+            gem_llm.base_url.trim().to_string()
+        } else if !gem_asr.base_url.trim().is_empty() {
+            gem_asr.base_url.trim().to_string()
+        } else {
+            LlmProvider::Gemini.default_base_url().to_string()
+        };
+        Some(serde_json::json!({
+            "provider": "gemini",
+            "base_url": base_url,
+            "api_key": api_key,
+        }))
+    }
+
+    pub fn switch_tts_backend(&mut self, next_backend: String) {
+        if self.tts_backend == next_backend {
+            return;
+        }
+        self.tts_backend = next_backend.clone();
+        if supports_voice_picker(&next_backend) {
+            self.tts_voice = map_voice_to_backend(&self.tts_voice, &next_backend);
+            for voice in self.speaker_voices.values_mut() {
+                *voice = map_voice_to_backend(voice, &next_backend);
+            }
+            if !self.speaker_voices.contains_key("SPEAKER_00") {
+                self.speaker_voices
+                    .insert("SPEAKER_00".to_string(), self.tts_voice.clone());
+            }
+        }
+        self.preview_meta.clear();
+    }
+
     fn llm_json_value(&self) -> Option<serde_json::Value> {
         if self.translate_backend == "llm" {
             Some(self.llm_config.to_python_json())
@@ -2144,6 +2205,7 @@ impl StudioApp {
             glossary: self.glossary_json_value(),
             llm_config: self.llm_json_value(),
             tts_backend: self.tts_backend.clone(),
+            tts_config: self.effective_tts_config(),
             voice: self.tts_voice.clone(),
             speaker_voices,
             bg_volume: self.bg_volume,
@@ -2302,9 +2364,10 @@ impl StudioApp {
                                         app.mark_script_dirty();
                                     }
                                     if !app.speaker_voices_edited {
-                                        let auto_voices = resolve_speaker_voices_from_genders(
+                                        let auto_voices = resolve_speaker_voices_for_backend(
                                             result.speaker_genders.as_ref(),
                                             result.speaker_pitches.as_ref(),
+                                            &app.tts_backend,
                                         );
                                         for (k, v) in auto_voices {
                                             app.speaker_voices.insert(k, v);
@@ -2369,6 +2432,7 @@ impl StudioApp {
             .cloned()
             .unwrap_or_else(|| self.tts_voice.clone());
         let backend_name = self.tts_backend.clone();
+        let tts_config = self.effective_tts_config();
         let slot_dur = (seg.end - seg.start).max(0.1);
         self.previewing_idx = Some(idx);
         cx.notify();
@@ -2384,6 +2448,7 @@ impl StudioApp {
                         &voice,
                         seg.rate,
                         seg.pitch,
+                        tts_config.as_ref(),
                     )
                 })
                 .await;
@@ -2419,6 +2484,7 @@ impl StudioApp {
             .cloned()
             .unwrap_or_else(|| self.tts_voice.clone());
         let backend_name = self.tts_backend.clone();
+        let tts_config = self.effective_tts_config();
         self.previewing_speaker = Some(speaker);
         cx.notify();
 
@@ -2426,7 +2492,15 @@ impl StudioApp {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    backend::preview_segment_tts(&sample, 0.0, &backend_name, &voice, None, None)
+                    backend::preview_segment_tts(
+                        &sample,
+                        0.0,
+                        &backend_name,
+                        &voice,
+                        None,
+                        None,
+                        tts_config.as_ref(),
+                    )
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
@@ -2477,6 +2551,7 @@ impl StudioApp {
             .collect();
         let backend_name = self.tts_backend.clone();
         let default_voice = self.tts_voice.clone();
+        let tts_config = self.effective_tts_config();
         let stop_flag = Arc::clone(&self.preview_all_stop);
 
         cx.spawn(async move |this, cx| {
@@ -2487,9 +2562,10 @@ impl StudioApp {
                 let batch = chunk.to_vec();
                 let b = backend_name.clone();
                 let v = default_voice.clone();
+                let tc = tts_config.clone();
                 let res = cx
                     .background_executor()
-                    .spawn(async move { backend::preview_segments_batch(&batch, &b, &v) })
+                    .spawn(async move { backend::preview_segments_batch(&batch, &b, &v, tc.as_ref()) })
                     .await;
                 let ok = this
                     .update(cx, |app, cx| match res {
@@ -2546,6 +2622,7 @@ impl StudioApp {
             video_path: self.video_path.clone(),
             translated_json: self.translated_json_path.clone(),
             tts_backend: self.tts_backend.clone(),
+            tts_config: self.effective_tts_config(),
             voice: self.tts_voice.clone(),
             speaker_voices: serde_json::to_value(&self.speaker_voices).ok(),
             bg_volume: self.bg_volume,
@@ -3052,7 +3129,7 @@ impl StudioApp {
                     self.speaker_voices_edited = true;
                 }
                 if let Some(b) = proj.tts_backend {
-                    self.tts_backend = b;
+                    self.tts_backend = normalize_tts_backend(&b);
                 }
                 if let Some(v) = proj.tts_voice {
                     self.tts_voice = v;

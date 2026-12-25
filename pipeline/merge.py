@@ -57,7 +57,7 @@ STUDIO_VOCAL_POLISH_FILTERS: tuple[str, ...] = (
     "highpass=f=80",
     "equalizer=f=180:t=q:w=1.2:g=1.5",
     "equalizer=f=3200:t=q:w=1.4:g=2.0",
-    "acompressor=threshold=-20dB:ratio=2.5:attack=12:release=140:makeup=2.5dB",
+    "acompressor=threshold=-14dB:ratio=1.6:attack=15:release=180:makeup=1.0dB",
     "alimiter=limit=0.95:attack=5:release=50",
 )
 

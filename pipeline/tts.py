@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
+import itertools
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import uuid
 import wave
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +34,55 @@ from pipeline.audio import (
 from pipeline.khmer_text import has_speakable_text, normalize_khmer_tts_text
 
 DEFAULT_EDGE_VOICE = "km-KH-SreymomNeural"
+DEFAULT_GEMINI_VOICE = "Kore"
+DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-tts"
+DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+_GEMINI_TTS_FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-3.8-flash-tts",
+    "gemini-3.8-flash-lite-tts",
+    "gemini-2.5-flash-preview-tts",
+)
+_DEFAULT_GEMINI_STYLE = "natural, expressive conversational Khmer"
+_EDGE_TO_GEMINI_VOICE_MAP: dict[str, str] = {
+    "km-KH-SreymomNeural": "Kore",
+    "km-KH-SreymomNeural:soft": "Sulafat",
+    "km-KH-SreymomNeural:bright": "Zephyr",
+    "km-KH-PisethNeural": "Orus",
+    "km-KH-PisethNeural:narrator": "Charon",
+    "km-KH-PisethNeural:energetic": "Fenrir",
+}
+_GEMINI_GENDER_ROUTING_PROFILES: dict[str, dict[str, Any]] = {
+    "male": {
+        "base": "Orus",
+        "center_hz": 120.0,
+        "deep_hz": 112.0,
+        "high_hz": 135.0,
+        "deep_preset": "Charon",
+        "high_preset": "Puck",
+        "palette": ["Algenib", "Charon", "Enceladus", "Orus", "Puck", "Fenrir"],
+        "ranks": {
+            3: [1, 3, 4],
+            4: [0, 1, 3, 5],
+            5: [0, 1, 2, 3, 5],
+            6: [0, 1, 2, 3, 4, 5],
+        },
+    },
+    "female": {
+        "base": "Kore",
+        "center_hz": 210.0,
+        "deep_hz": 198.0,
+        "high_hz": 225.0,
+        "deep_preset": "Sulafat",
+        "high_preset": "Zephyr",
+        "palette": ["Achernar", "Sulafat", "Kore", "Aoede", "Zephyr", "Leda"],
+        "ranks": {
+            3: [1, 2, 4],
+            4: [0, 1, 2, 5],
+            5: [0, 1, 2, 4, 5],
+            6: [0, 1, 2, 3, 4, 5],
+        },
+    },
+}
 EDGE_VOICE_BY_GENDER: dict[str, str] = {
     "male": "km-KH-PisethNeural",
     "female": "km-KH-SreymomNeural",
@@ -115,9 +167,11 @@ def resolve_edge_voice_preset(
 def _select_pitch_ranked_presets(
     gender: str,
     ranked_speakers: list[tuple[str, float | None]],
+    *,
+    profiles: dict[str, dict[str, Any]] | None = None,
 ) -> list[str]:
-    """Choose distinct Edge presets ordered from lowest to highest speaker pitch."""
-    profile = _GENDER_ROUTING_PROFILES[gender]
+    """Choose distinct voice presets ordered from lowest to highest speaker pitch."""
+    profile = (profiles or _GENDER_ROUTING_PROFILES)[gender]
     base: str = profile["base"]
     count = len(ranked_speakers)
     if count <= 0:
@@ -149,14 +203,20 @@ def resolve_speaker_voices_from_genders(
     speaker_genders: dict[str, Any] | None,
     explicit_voices: dict[str, str] | None = None,
     speaker_pitches: dict[str, Any] | None = None,
+    backend: str = "edge",
 ) -> dict[str, str] | None:
     """Build speaker->voice mapping using detected genders and pitch-ranked presets."""
+    profiles = (
+        _GEMINI_GENDER_ROUTING_PROFILES
+        if backend == "gemini"
+        else _GENDER_ROUTING_PROFILES
+    )
     resolved: dict[str, str] = {}
     if isinstance(speaker_genders, dict):
         grouped: dict[str, list[tuple[str, float | None]]] = {}
         for speaker, raw_gender in speaker_genders.items():
             gender = str(raw_gender or "").strip().lower()
-            if gender not in _GENDER_ROUTING_PROFILES:
+            if gender not in profiles:
                 continue
             spk = str(speaker)
             raw_pitch = (
@@ -171,7 +231,7 @@ def resolve_speaker_voices_from_genders(
             grouped.setdefault(gender, []).append((spk, pitch_val))
 
         for gender, entries in grouped.items():
-            center_hz = _GENDER_ROUTING_PROFILES[gender]["center_hz"]
+            center_hz = profiles[gender]["center_hz"]
             ranked = sorted(
                 entries,
                 key=lambda item: (
@@ -179,7 +239,7 @@ def resolve_speaker_voices_from_genders(
                     item[0],
                 ),
             )
-            presets = _select_pitch_ranked_presets(gender, ranked)
+            presets = _select_pitch_ranked_presets(gender, ranked, profiles=profiles)
             for (spk, _pitch), preset_id in zip(ranked, presets):
                 resolved[spk] = preset_id
 
@@ -188,7 +248,6 @@ def resolve_speaker_voices_from_genders(
             if str(voice_id or "").strip():
                 resolved[str(speaker)] = str(voice_id).strip()
     return resolved or None
-DEFAULT_MMS_MODEL = "facebook/mms-tts-khm"
 DEFAULT_SAMPLE_RATE = 24000
 _EDGE_MIN_INTERVAL_SEC = 0.25
 _LAST_EDGE_CALL_AT = 0.0
@@ -260,7 +319,7 @@ def _synthesize_edge(
     voice: str = DEFAULT_EDGE_VOICE,
     rate_pct: int = 0,
     pitch_hz: int = 0,
-    mms_model: str = DEFAULT_MMS_MODEL,
+    style: str = "",
     **_kwargs: Any,
 ) -> Path:
     global _LAST_EDGE_CALL_AT
@@ -296,97 +355,349 @@ def _synthesize_edge(
             if attempt < 2:
                 time.sleep(0.8 * (attempt + 1))
 
-    # Edge TTS service rate-limit / 1006 / voice outage fallback -> try gTTS then offline MMS.
+    # If Edge TTS is temporarily unreachable and Gemini is configured, fall back cleanly.
+    try:
+        _resolve_gemini_tts_config()
+    except Exception:
+        assert last_exc is not None
+        raise last_exc
+
     print(
-        f"[tts] Edge TTS unavailable ({last_exc}); falling back to gTTS/MMS for this segment.",
+        f"[tts] Edge TTS unavailable ({last_exc}); falling back to Gemini Neural TTS for this segment.",
         file=sys.stderr,
         flush=True,
     )
-    for fallback_name, fallback_fn in (
-        ("gtts", _synthesize_gtts),
-        ("mms", _synthesize_mms),
-    ):
-        try:
-            return fallback_fn(
-                text,
-                out_wav,
-                sample_rate=sample_rate,
-                mms_model=mms_model,
-            )
-        except Exception as fb_exc:
-            print(
-                f"[tts] Fallback '{fallback_name}' failed: {fb_exc}",
-                file=sys.stderr,
-                flush=True,
-            )
+    try:
+        return _synthesize_gemini(
+            text,
+            out_wav,
+            sample_rate=sample_rate,
+            voice=voice,
+            style=style,
+        )
+    except Exception as fb_exc:
+        print(
+            f"[tts] Fallback 'gemini' failed: {fb_exc}",
+            file=sys.stderr,
+            flush=True,
+        )
 
     assert last_exc is not None
     raise last_exc
 
 
-def _synthesize_gtts(
-    text: str,
-    out_wav: Path,
-    sample_rate: int = DEFAULT_SAMPLE_RATE,
-    **_kwargs: Any,
-) -> Path:
-    from gtts import gTTS
-
-    with tempfile.TemporaryDirectory(prefix="khmer_gtts_") as tmp_dir:
-        mp3_path = Path(tmp_dir) / "seg.mp3"
-        tts = gTTS(text=text, lang="km", slow=False)
-        tts.save(str(mp3_path))
-        return convert_to_wav(mp3_path, out_wav, sample_rate=sample_rate)
+_GEMINI_KEY_LOCK = threading.Lock()
+_GEMINI_KEY_COUNTER = itertools.count()
+_GEMINI_RATE_RE = re.compile(r"rate=(\d+)", re.IGNORECASE)
+_GEMINI_CHANNELS_RE = re.compile(r"channels=(\d+)", re.IGNORECASE)
+_GEMINI_RETRY_IN_RE = re.compile(r"retry\s+in\s+([0-9]+(?:\.[0-9]+)?)\s*(ms|s)\b", re.IGNORECASE)
 
 
-@lru_cache(maxsize=2)
-def _load_mms_model(repo_id: str) -> tuple[Any, Any]:
-    """Load and cache a Hugging Face VITS Khmer TTS model and tokenizer."""
-    from transformers import AutoTokenizer, VitsModel
-    from pipeline.device import resolve_torch_device
+def _parse_api_keys(raw: str | None) -> list[str]:
+    """Split comma/semicolon/newline-separated Gemini API keys for rotation."""
+    if not raw:
+        return []
+    seen: set[str] = set()
+    keys: list[str] = []
+    for part in re.split(r"[\n\r,;]+", str(raw)):
+        cleaned = part.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            keys.append(cleaned)
+    return keys
 
-    tokenizer = AutoTokenizer.from_pretrained(repo_id)
-    model = VitsModel.from_pretrained(repo_id)
-    model.eval()
-    device = resolve_torch_device()
-    if device == "cuda":
+
+def resolve_gemini_voice(voice: str | None) -> str:
+    """Resolve a voice ID (Gemini name, Voice Replication ID, or Edge fallback) to Gemini."""
+    from pipeline.voice_match import GEMINI_VOICE_GENDER
+
+    cleaned = str(voice or "").strip()
+    if not cleaned:
+        return DEFAULT_GEMINI_VOICE
+    if cleaned.startswith(("voice_", "voicekey_")):
+        return cleaned
+    if cleaned in GEMINI_VOICE_GENDER:
+        return cleaned
+    lower = cleaned.lower()
+    for name in GEMINI_VOICE_GENDER:
+        if name.lower() == lower:
+            return name
+    canonical = _LEGACY_EDGE_VOICE_ALIASES.get(cleaned, cleaned)
+    if canonical in _EDGE_TO_GEMINI_VOICE_MAP:
+        return _EDGE_TO_GEMINI_VOICE_MAP[canonical]
+    base, _p, _r = resolve_edge_voice_preset(canonical)
+    if base in _EDGE_TO_GEMINI_VOICE_MAP:
+        return _EDGE_TO_GEMINI_VOICE_MAP[base]
+    return DEFAULT_GEMINI_VOICE
+
+
+def _resolve_gemini_tts_config(tts_config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Resolve Gemini TTS endpoint, model, and API key pool from config + env."""
+    keys: list[str] = []
+    base_url = ""
+    model = ""
+
+    def _absorb(obj: Any, *, accept_model: bool = False) -> None:
+        nonlocal base_url, model
+        if not isinstance(obj, dict):
+            return
+        prov = str(obj.get("provider") or obj.get("backend") or "").strip().lower()
+        if prov and prov != "gemini":
+            for fb in obj.get("fallbacks") or []:
+                _absorb(fb, accept_model=False)
+            for entry in obj.get("providers") or []:
+                _absorb(entry, accept_model=False)
+            return
+        raw_key = obj.get("api_key") or obj.get("apiKey") or ""
+        for k in _parse_api_keys(str(raw_key)):
+            if k not in keys:
+                keys.append(k)
+        if not base_url:
+            candidate_url = str(obj.get("base_url") or obj.get("baseUrl") or "").strip().rstrip("/")
+            if candidate_url:
+                base_url = candidate_url
+        if accept_model and not model:
+            candidate_model = str(obj.get("model") or "").strip()
+            if candidate_model:
+                model = candidate_model
+
+    if tts_config:
+        _absorb(tts_config, accept_model=True)
+
+    for env_name, accept_model in (
+        ("KHMER_DUB_TTS_CONFIG", True),
+        ("KHMER_DUB_LLM_CONFIG", False),
+        ("KHMER_DUB_ASR_CONFIG", False),
+    ):
+        raw_env = os.environ.get(env_name, "").strip()
+        if not raw_env:
+            continue
         try:
-            model = model.to("cuda")
+            _absorb(json.loads(raw_env), accept_model=accept_model)
         except Exception:
-            model = model.to("cpu")
-    return tokenizer, model
+            pass
+
+    for k in _parse_api_keys(os.environ.get("GEMINI_API_KEY", "")):
+        if k not in keys:
+            keys.append(k)
+
+    env_model = os.environ.get("KHMER_DUB_GEMINI_TTS_MODEL", "").strip()
+    if env_model:
+        model = env_model
+    resolved_model = model or DEFAULT_GEMINI_TTS_MODEL
+    resolved_base_url = (base_url or DEFAULT_GEMINI_BASE_URL).rstrip("/")
+
+    if not keys and resolved_base_url.startswith("https://generativelanguage.googleapis.com"):
+        raise ValueError(
+            "Gemini Neural TTS requires a Gemini API key "
+            "(configure Gemini in Settings -> AI LLM Translation, or set GEMINI_API_KEY)."
+        )
+
+    return {
+        "keys": keys or [""],
+        "base_url": resolved_base_url,
+        "model": resolved_model,
+    }
 
 
-def _synthesize_mms(
-    text: str,
-    out_wav: Path,
-    sample_rate: int = DEFAULT_SAMPLE_RATE,
-    mms_model: str = DEFAULT_MMS_MODEL,
-    **_kwargs: Any,
-) -> Path:
-    import torch
-
-    tokenizer, model = _load_mms_model(mms_model)
-    inputs = tokenizer(text, return_tensors="pt")
+def _extract_gemini_error(resp: Any) -> str:
     try:
-        model_device = next(model.parameters()).device
-        inputs = {k: v.to(model_device) for k, v in inputs.items()}
+        data = resp.json()
+        err = data.get("error")
+        if isinstance(err, dict) and err.get("message"):
+            return str(err["message"])
+        if err:
+            return str(err)
     except Exception:
         pass
-    with torch.no_grad():
-        waveform = model(**inputs).waveform.squeeze().cpu().numpy()
+    return (getattr(resp, "text", "") or f"HTTP {getattr(resp, 'status_code', '?')}").strip()[:280]
 
-    native_rate = int(getattr(model.config, "sampling_rate", 16000))
-    with tempfile.TemporaryDirectory(prefix="khmer_mms_") as tmp_dir:
+
+def _gemini_retry_delay(attempt: int, resp: Any | None = None) -> float:
+    if resp is not None:
+        headers = getattr(resp, "headers", None) or {}
+        raw_after = headers.get("retry-after") or headers.get("Retry-After")
+        if raw_after is not None:
+            try:
+                return max(0.5, min(20.0, float(str(raw_after).strip())))
+            except ValueError:
+                pass
+        msg = _extract_gemini_error(resp)
+        m = _GEMINI_RETRY_IN_RE.search(msg)
+        if m:
+            val = float(m.group(1))
+            if m.group(2).lower() == "ms":
+                val /= 1000.0
+            return max(0.5, min(20.0, val + 0.3))
+    return min(10.0, 1.2 * (2**attempt))
+
+
+def _decode_gemini_audio_to_wav(
+    raw_bytes: bytes,
+    mime_type: str,
+    out_wav: Path,
+    sample_rate: int,
+) -> Path:
+    """Decode Gemini TTS inlineData (PCM16 L16 or WAV/MP3) into mono PCM16 WAV."""
+    if not raw_bytes:
+        raise RuntimeError("Gemini TTS returned empty audio bytes.")
+
+    mime_low = str(mime_type or "").strip().lower()
+    is_container = raw_bytes[:4] == b"RIFF" or any(
+        tok in mime_low for tok in ("wav", "mpeg", "mp3", "ogg", "flac", "mp4", "webm")
+    )
+    if is_container:
+        ext = ".wav" if (raw_bytes[:4] == b"RIFF" or "wav" in mime_low) else ".mp3"
+        with tempfile.TemporaryDirectory(prefix="khmer_gemini_dec_") as tmp_dir:
+            src = Path(tmp_dir) / f"seg{ext}"
+            src.write_bytes(raw_bytes)
+            return _decode_audio_to_wav_fast(src, out_wav, sample_rate=sample_rate)
+
+    rate_m = _GEMINI_RATE_RE.search(mime_low)
+    ch_m = _GEMINI_CHANNELS_RE.search(mime_low)
+    src_rate = int(rate_m.group(1)) if rate_m else 24000
+    channels = max(1, int(ch_m.group(1)) if ch_m else 1)
+
+    usable = len(raw_bytes) - (len(raw_bytes) % (2 * channels))
+    if usable <= 0:
+        raise RuntimeError("Gemini TTS returned truncated PCM audio.")
+    pcm = np.frombuffer(raw_bytes[:usable], dtype="<i2")
+    if channels > 1:
+        pcm = np.rint(pcm.reshape(-1, channels).astype(np.float32).mean(axis=1)).astype(np.int16)
+
+    if src_rate == sample_rate:
+        return write_pcm16_mono_wav(pcm, out_wav, sample_rate=sample_rate)
+
+    with tempfile.TemporaryDirectory(prefix="khmer_gemini_pcm_") as tmp_dir:
         raw_wav = Path(tmp_dir) / "raw.wav"
-        write_pcm16_mono_wav(waveform, raw_wav, sample_rate=native_rate)
-        return convert_to_wav(raw_wav, out_wav, sample_rate=sample_rate)
+        write_pcm16_mono_wav(pcm, raw_wav, sample_rate=src_rate)
+        return _decode_audio_to_wav_fast(raw_wav, out_wav, sample_rate=sample_rate)
+
+
+def _synthesize_gemini(
+    text: str,
+    out_wav: Path,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    voice: str = DEFAULT_GEMINI_VOICE,
+    style: str = "",
+    tts_config: dict[str, Any] | None = None,
+    **_kwargs: Any,
+) -> Path:
+    """Synthesize expressive Khmer speech using Gemini Native TTS (with multi-key rotation)."""
+    import httpx
+
+    cfg = _resolve_gemini_tts_config(tts_config)
+    keys: list[str] = cfg["keys"]
+    base_url: str = cfg["base_url"]
+    resolved_voice = resolve_gemini_voice(voice)
+    effective_style = str(style or "").strip() or _DEFAULT_GEMINI_STYLE
+
+    model_chain: list[str] = [cfg["model"]]
+    for fb in _GEMINI_TTS_FALLBACK_MODELS:
+        if fb not in model_chain:
+            model_chain.append(fb)
+
+    with _GEMINI_KEY_LOCK:
+        start_key_idx = next(_GEMINI_KEY_COUNTER) % len(keys)
+
+    last_error = "Gemini TTS request failed."
+    timeout = httpx.Timeout(45.0, connect=15.0)
+
+    for model_name in model_chain:
+        url = f"{base_url}/models/{model_name}:generateContent"
+        use_metadata = bool(effective_style) and not model_name.startswith("gemini-2.5-")
+        max_attempts = max(3, min(6, len(keys) * 2))
+
+        for attempt in range(max_attempts):
+            api_key = keys[(start_key_idx + attempt) % len(keys)]
+            headers = {"Content-Type": "application/json"}
+            if api_key:
+                headers["x-goog-api-key"] = api_key
+
+            part: dict[str, Any] = {"text": text}
+            if use_metadata and effective_style:
+                part["speechMetadata"] = {"style": effective_style}
+
+            payload = {
+                "contents": [{"role": "user", "parts": [part]}],
+                "generationConfig": {
+                    "responseModalities": ["AUDIO"],
+                    "speechConfig": {
+                        "voiceConfig": {
+                            "prebuiltVoiceConfig": {
+                                "voiceName": resolved_voice,
+                            }
+                        }
+                    },
+                },
+            }
+
+            try:
+                resp = httpx.post(url, headers=headers, json=payload, timeout=timeout)
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_error = f"Gemini TTS network error: {exc}"
+                if attempt + 1 < max_attempts:
+                    time.sleep(min(4.0, 0.8 * (attempt + 1)))
+                    continue
+                break
+
+            if resp.status_code == 200:
+                data = resp.json()
+                candidates = data.get("candidates") or []
+                parts = (
+                    ((candidates[0].get("content") or {}).get("parts") or [])
+                    if candidates
+                    else []
+                )
+                for resp_part in parts:
+                    inline = resp_part.get("inlineData") or resp_part.get("inline_data")
+                    if isinstance(inline, dict) and inline.get("data"):
+                        raw_bytes = base64.b64decode(inline["data"])
+                        mime = str(inline.get("mimeType") or inline.get("mime_type") or "")
+                        return _decode_gemini_audio_to_wav(
+                            raw_bytes, mime, out_wav, sample_rate=sample_rate
+                        )
+                last_error = f"Gemini TTS ({model_name}) returned no audio payload."
+                if attempt + 1 < max_attempts:
+                    time.sleep(0.5)
+                    continue
+                break
+
+            err_msg = _extract_gemini_error(resp)
+            last_error = f"Gemini TTS ({model_name}, HTTP {resp.status_code}): {err_msg}"
+
+            # Older Gemini TTS models/proxies reject speechMetadata -> retry cleanly without it.
+            if (
+                resp.status_code == 400
+                and use_metadata
+                and any(tok in err_msg.lower() for tok in ("speechmetadata", "speech_metadata", "unknown name"))
+            ):
+                use_metadata = False
+                continue
+
+            # Model unavailable on this key/proxy -> try next fallback model immediately.
+            if resp.status_code == 404 or "not found" in err_msg.lower() or "not supported" in err_msg.lower():
+                break
+
+            # Rate-limit / transient overload -> rotate key immediately if pool has >1 key, else backoff.
+            if resp.status_code in {429, 500, 502, 503, 504}:
+                if attempt + 1 < max_attempts:
+                    if resp.status_code == 429 and len(keys) > 1 and (attempt + 1) < len(keys):
+                        time.sleep(0.15)
+                    else:
+                        time.sleep(_gemini_retry_delay(attempt, resp=resp))
+                    continue
+                break
+
+            # Non-retryable 4xx (invalid key, bad request) -> stop immediately.
+            raise RuntimeError(last_error)
+
+    raise RuntimeError(last_error)
 
 
 TTS_BACKENDS: dict[str, Callable[..., Path]] = {
     "edge": _synthesize_edge,
-    "gtts": _synthesize_gtts,
-    "mms": _synthesize_mms,
+    "gemini": _synthesize_gemini,
 }
 
 
@@ -670,12 +981,100 @@ def _prefetch_edge_raw_wavs(
     return raw_wavs
 
 
+def _prefetch_gemini_raw_wavs(
+    jobs: list[tuple[int, str, str, str, Path | None]],
+    tmp_dir: Path,
+    sample_rate: int,
+) -> dict[int, Path]:
+    """Synthesize uncached Gemini TTS clips with bounded concurrency and atomic caching."""
+    if len(jobs) <= 1:
+        return {}
+
+    try:
+        cfg = _resolve_gemini_tts_config()
+    except Exception:
+        return {}
+
+    raw_wavs: dict[int, Path] = {}
+    unique_by_key: dict[tuple[str, str, str], Path] = {}
+    job_keys: list[tuple[int, tuple[str, str, str]]] = []
+    requests: list[tuple[tuple[str, str, str], Path]] = []
+
+    for job_idx, text, voice, style, raw_cache_path in jobs:
+        resolved_voice = resolve_gemini_voice(voice)
+        req_key = (text, resolved_voice, style)
+        job_keys.append((job_idx, req_key))
+        if req_key in unique_by_key:
+            continue
+        dst_wav = raw_cache_path if raw_cache_path is not None else (tmp_dir / f"gemini_prefetch_{job_idx}.wav")
+        unique_by_key[req_key] = dst_wav
+        if _is_usable_cached_wav(dst_wav, sample_rate):
+            continue
+        requests.append((req_key, dst_wav))
+
+    succeeded: set[tuple[str, str, str]] = {
+        req_key
+        for req_key, dst_wav in unique_by_key.items()
+        if _is_usable_cached_wav(dst_wav, sample_rate)
+    }
+
+    if requests:
+        workers = min(4, max(2, len(cfg["keys"]) * 2), len(requests))
+        print(
+            f"[tts] Synthesizing {len(requests)} uncached Gemini clip(s) "
+            f"({len(cfg['keys'])} key(s), {workers} worker(s))...",
+            file=sys.stderr,
+            flush=True,
+        )
+        completed = 0
+        total = len(requests)
+        lock = threading.Lock()
+
+        def _run_one(item: tuple[tuple[str, str, str], Path]) -> None:
+            nonlocal completed
+            req_key, dst_wav = item
+            text, voice_name, style_hint = req_key
+            part_wav = tmp_dir / f"gemini_raw_{uuid.uuid4().hex[:8]}.wav"
+            try:
+                _synthesize_gemini(
+                    text,
+                    part_wav,
+                    sample_rate=sample_rate,
+                    voice=voice_name,
+                    style=style_hint,
+                )
+                if _is_usable_cached_wav(part_wav, sample_rate):
+                    _atomic_save_wav(part_wav, dst_wav, sample_rate, copy_only=True)
+                    with lock:
+                        succeeded.add(req_key)
+            except Exception:
+                pass
+            finally:
+                part_wav.unlink(missing_ok=True)
+                with lock:
+                    completed += 1
+                    if total >= 4 and (completed == 1 or completed % 5 == 0 or completed == total):
+                        print(
+                            f"[tts] Gemini audio {completed}/{total} ({len(succeeded)} ready)...",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(_run_one, requests))
+
+    for job_idx, req_key in job_keys:
+        dst_wav = unique_by_key[req_key]
+        if req_key in succeeded and _is_usable_cached_wav(dst_wav, sample_rate):
+            raw_wavs[job_idx] = dst_wav
+    return raw_wavs
+
+
 def _build_cache_paths(
     cache_dir: Path | None,
     spoken_text: str,
     backend: str,
     voice: str,
-    mms_model: str,
     slot_duration: float,
     max_slot_duration: float | None,
     hard_slot_limit: float | None,
@@ -684,27 +1083,28 @@ def _build_cache_paths(
     rate_pct: int,
     pitch_hz: int,
     sample_rate: int,
+    style: str = "",
 ) -> tuple[Path, Path] | None:
     if cache_dir is None:
         return None
     cache_dir.mkdir(parents=True, exist_ok=True)
-    digest = _compute_segment_cache_key(
-        {
-            "v": 4,
-            "text": spoken_text,
-            "backend": backend,
-            "voice": voice,
-            "mms_model": mms_model if backend == "mms" else "",
-            "slot": round(slot_duration, 3),
-            "max_slot": round(max_slot_duration or slot_duration, 3),
-            "hard_limit": round(hard_slot_limit, 3) if hard_slot_limit else None,
-            "max_speed": round(max_speed, 3),
-            "effective_cap": round(effective_cap, 3),
-            "rate": rate_pct,
-            "pitch": pitch_hz,
-            "sr": sample_rate,
-        }
-    )
+    payload: dict[str, Any] = {
+        "v": 4,
+        "text": spoken_text,
+        "backend": backend,
+        "voice": voice,
+        "slot": round(slot_duration, 3),
+        "max_slot": round(max_slot_duration or slot_duration, 3),
+        "hard_limit": round(hard_slot_limit, 3) if hard_slot_limit else None,
+        "max_speed": round(max_speed, 3),
+        "effective_cap": round(effective_cap, 3),
+        "rate": rate_pct,
+        "pitch": pitch_hz,
+        "sr": sample_rate,
+    }
+    if style:
+        payload["style"] = style
+    digest = _compute_segment_cache_key(payload)
     return cache_dir / f"{digest}.wav", cache_dir / f"{digest}.json"
 
 
@@ -713,28 +1113,28 @@ def _build_raw_cache_path(
     spoken_text: str,
     backend: str,
     voice: str,
-    mms_model: str,
     rate_pct: int,
     pitch_hz: int,
     sample_rate: int,
+    style: str = "",
 ) -> Path | None:
     """Return persistent cache path for raw unfitted TTS audio before silence trim/atempo."""
     if cache_dir is None:
         return None
     raw_dir = cache_dir / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
-    digest = _compute_segment_cache_key(
-        {
-            "v": 2,
-            "text": spoken_text,
-            "backend": backend,
-            "voice": voice,
-            "mms_model": mms_model if backend == "mms" else "",
-            "rate": rate_pct,
-            "pitch": pitch_hz,
-            "sr": sample_rate,
-        }
-    )
+    payload: dict[str, Any] = {
+        "v": 2,
+        "text": spoken_text,
+        "backend": backend,
+        "voice": voice,
+        "rate": rate_pct,
+        "pitch": pitch_hz,
+        "sr": sample_rate,
+    }
+    if style:
+        payload["style"] = style
+    digest = _compute_segment_cache_key(payload)
     return raw_dir / f"{digest}.wav"
 
 
@@ -755,13 +1155,13 @@ def _synthesize_fitted_segment(
     slot_duration: float,
     synth: Callable[..., Path],
     voice: str,
-    mms_model: str,
     max_speed: float,
     sample_rate: int,
     max_slot_duration: float | None = None,
     backend: str = "edge",
     rate_pct: int = 0,
     pitch_hz: int = 0,
+    style: str = "",
     hard_slot_limit: float | None = None,
     prevent_drift: bool = True,
     cache_dir: Path | None = None,
@@ -788,7 +1188,6 @@ def _synthesize_fitted_segment(
         spoken_text=spoken_text,
         backend=backend,
         voice=voice,
-        mms_model=mms_model,
         slot_duration=slot_duration,
         max_slot_duration=max_slot_duration,
         hard_slot_limit=hard_slot_limit,
@@ -797,6 +1196,7 @@ def _synthesize_fitted_segment(
         rate_pct=rate_pct,
         pitch_hz=pitch_hz,
         sample_rate=sample_rate,
+        style=style,
     )
     cache_file: Path | None = None
     if cache_paths is not None:
@@ -821,10 +1221,10 @@ def _synthesize_fitted_segment(
         spoken_text=spoken_text,
         backend=backend,
         voice=voice,
-        mms_model=mms_model,
         rate_pct=rate_pct,
         pitch_hz=pitch_hz,
         sample_rate=sample_rate,
+        style=style,
     )
 
     with tempfile.TemporaryDirectory(prefix="khmer_seg_") as tmp_dir:
@@ -845,9 +1245,9 @@ def _synthesize_fitted_segment(
                 raw_seg_wav,
                 sample_rate=sample_rate,
                 voice=synth_voice,
-                mms_model=mms_model,
                 rate_pct=synth_rate,
                 pitch_hz=synth_pitch,
+                style=style,
             )
             if raw_cache_path is not None and _is_usable_cached_wav(
                 raw_seg_wav, sample_rate
@@ -910,7 +1310,6 @@ def _synthesize_fitted_segment(
                         spoken_text=spoken_text,
                         backend=backend,
                         voice=voice,
-                        mms_model=mms_model,
                         rate_pct=adaptive_rate,
                         pitch_hz=pitch_hz,
                         sample_rate=sample_rate,
@@ -928,7 +1327,6 @@ def _synthesize_fitted_segment(
                                 fast_raw_wav,
                                 sample_rate=sample_rate,
                                 voice=fv,
-                                mms_model=mms_model,
                                 rate_pct=fr,
                                 pitch_hz=fp,
                             )
@@ -1054,10 +1452,10 @@ def synthesize_preview(
     slot_duration: float = 0.0,
     backend: str = "edge",
     voice: str = DEFAULT_EDGE_VOICE,
-    mms_model: str = DEFAULT_MMS_MODEL,
     max_speed: float = 1.35,
     rate_pct: int = 0,
     pitch_hz: int = 0,
+    style: str = "",
     sample_rate: int = DEFAULT_SAMPLE_RATE,
     cache_dir: Path | None = None,
     synthesizer_fn: Callable[..., Path] | None = None,
@@ -1078,12 +1476,12 @@ def synthesize_preview(
         slot_duration=max(0.0, float(slot_duration)),
         synth=synth,
         voice=voice,
-        mms_model=mms_model,
         max_speed=max_speed,
         sample_rate=sample_rate,
         backend=backend,
         rate_pct=int(round(rate_pct)),
         pitch_hz=int(round(pitch_hz)),
+        style=str(style or "").strip(),
         cache_dir=resolved_cache,
     )
     return {
@@ -1100,7 +1498,6 @@ def preview_segments_batch(
     items: list[dict[str, Any]],
     backend: str = "edge",
     default_voice: str = DEFAULT_EDGE_VOICE,
-    mms_model: str = DEFAULT_MMS_MODEL,
     max_speed: float = 1.35,
     sample_rate: int = DEFAULT_SAMPLE_RATE,
     cache_dir: Path | None = None,
@@ -1113,7 +1510,7 @@ def preview_segments_batch(
     results: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="khmer_preview_batch_") as tmp_dir:
         tmp = Path(tmp_dir)
-        prefetch_jobs: list[tuple[int, str, str, int, int]] = []
+        prefetch_jobs: list[tuple[int, str, str, int, int, Path | None]] = []
         prepared: list[tuple[int, str, float, str, int, int]] = []
 
         for item in items:
@@ -1134,7 +1531,6 @@ def preview_segments_batch(
                     spoken_text=spoken,
                     backend=backend,
                     voice=voice,
-                    mms_model=mms_model,
                     slot_duration=slot,
                     max_slot_duration=None,
                     hard_slot_limit=None,
@@ -1161,7 +1557,6 @@ def preview_segments_batch(
                 slot_duration=slot,
                 synth=synth,
                 voice=voice,
-                mms_model=mms_model,
                 max_speed=max_speed,
                 sample_rate=sample_rate,
                 backend=backend,
@@ -1230,7 +1625,6 @@ def synthesize_segments(
     backend: str = "edge",
     voice: str = DEFAULT_EDGE_VOICE,
     speaker_voices: dict[str, str] | None = None,
-    mms_model: str = DEFAULT_MMS_MODEL,
     max_speed: float = 1.35,
     fit_gaps: bool = False,
     prevent_drift: bool = True,
@@ -1262,6 +1656,7 @@ def synthesize_segments(
     )
     prepared_jobs: list[dict[str, Any]] = []
     prefetch_jobs: list[tuple[int, str, str, int, int, Path | None]] = []
+    gemini_prefetch_jobs: list[tuple[int, str, str, str, Path | None]] = []
     pre_raw_cached: dict[int, Path] = {}
     pre_cached_count = 0
     pre_raw_count = 0
@@ -1299,11 +1694,14 @@ def synthesize_segments(
         seg_rate = int(
             round(float(seg["rate"] if seg.get("rate") is not None else auto_rate))
         )
+        if seg.get("rate") is None and line_plan.get("rate_pct"):
+            seg_rate += int(line_plan["rate_pct"])
         seg_pitch = int(
             round(float(seg["pitch"] if seg.get("pitch") is not None else auto_pitch))
         )
         if seg.get("pitch") is None and line_plan.get("pitch_hz"):
             seg_pitch += int(line_plan["pitch_hz"])
+        seg_style = str(seg.get("style") or line_plan.get("style") or "").strip()
         spoken_text = normalize_khmer_tts_text(km_text) or km_text
 
         effective_cap = _compute_effective_speed_cap(
@@ -1317,7 +1715,6 @@ def synthesize_segments(
                 spoken_text=spoken_text,
                 backend=backend,
                 voice=seg_voice,
-                mms_model=mms_model,
                 slot_duration=slot_duration,
                 max_slot_duration=max_slot,
                 hard_slot_limit=hard_slot_limit,
@@ -1326,6 +1723,7 @@ def synthesize_segments(
                 rate_pct=seg_rate,
                 pitch_hz=seg_pitch,
                 sample_rate=sample_rate,
+                style=seg_style,
             )
             if paths is not None and paths[0].is_file() and paths[1].is_file():
                 is_cached = True
@@ -1337,10 +1735,10 @@ def synthesize_segments(
                 spoken_text=spoken_text,
                 backend=backend,
                 voice=seg_voice,
-                mms_model=mms_model,
                 rate_pct=seg_rate,
                 pitch_hz=seg_pitch,
                 sample_rate=sample_rate,
+                style=seg_style,
             )
             if _is_usable_cached_wav(raw_cache_path, sample_rate):
                 assert raw_cache_path is not None
@@ -1349,6 +1747,10 @@ def synthesize_segments(
             elif backend == "edge" and synth is _synthesize_edge:
                 prefetch_jobs.append(
                     (idx, spoken_text, seg_voice, seg_rate, seg_pitch, raw_cache_path)
+                )
+            elif backend == "gemini" and synth is _synthesize_gemini:
+                gemini_prefetch_jobs.append(
+                    (idx, spoken_text, seg_voice, seg_style, raw_cache_path)
                 )
 
         prepared_jobs.append(
@@ -1364,6 +1766,7 @@ def synthesize_segments(
                 "voice": seg_voice,
                 "rate": seg_rate,
                 "pitch": seg_pitch,
+                "style": seg_style,
                 "gain_db": float(line_plan.get("gain_db") or 0.0),
                 "voice_swapped": bool(line_plan.get("swapped")),
             }
@@ -1395,6 +1798,11 @@ def synthesize_segments(
                 if prefetch_jobs
                 else {}
             ),
+            **(
+                _prefetch_gemini_raw_wavs(gemini_prefetch_jobs, Path(prefetch_dir), sample_rate)
+                if gemini_prefetch_jobs
+                else {}
+            ),
         }
 
         def _fit_one_job(
@@ -1409,13 +1817,13 @@ def synthesize_segments(
                     slot_duration=job["slot_duration"],
                     synth=synth,
                     voice=job["voice"],
-                    mms_model=mms_model,
                     max_speed=max_speed,
                     sample_rate=sample_rate,
                     max_slot_duration=job["max_slot"],
                     backend=backend,
                     rate_pct=job["rate"],
                     pitch_hz=job["pitch"],
+                    style=job["style"],
                     hard_slot_limit=job["hard_slot_limit"],
                     prevent_drift=prevent_drift,
                     cache_dir=cache_dir,
@@ -1435,8 +1843,10 @@ def synthesize_segments(
         # Parallelize local silence-trim + FFmpeg atempo fitting when raw WAVs are ready.
         can_parallel_fit = (
             total_jobs >= 4
-            and (backend == "edge" or pre_cached_count + pre_raw_count >= total_jobs // 2)
-            and synth is _synthesize_edge
+            and (
+                (backend == "edge" and synth is _synthesize_edge)
+                or (backend == "gemini" and synth is _synthesize_gemini and len(prefetched_raw) >= total_jobs // 2)
+            )
         )
         if can_parallel_fit:
             fit_workers = min(4, max(2, os.cpu_count() or 2), total_jobs)
@@ -1550,7 +1960,9 @@ def synthesize_segments(
                     "end": job["end_sec"],
                     "speaker": job["speaker"],
                     "voice": job["voice"],
+                    "rate": job["rate"],
                     "pitch": job["pitch"],
+                    "style": job["style"],
                     "gain_db": applied_gain_db,
                     "voice_swapped": job["voice_swapped"],
                     "effective_slot": round(effective_slot, 3),

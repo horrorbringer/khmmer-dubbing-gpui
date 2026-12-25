@@ -531,8 +531,14 @@ def _transcribe_gemini(
     import httpx
 
     fallback_duration = _probe_audio_duration(audio_path)
+    raw_keys = [
+        k.strip()
+        for k in re.split(r"[\n\r,;]+", str(cfg.get("api_key") or ""))
+        if k.strip()
+    ]
+    active_key = raw_keys[0] if raw_keys else str(cfg.get("api_key") or "").strip()
     headers = {
-        "x-goog-api-key": cfg["api_key"],
+        "x-goog-api-key": active_key,
         "Content-Type": "application/json",
     }
 

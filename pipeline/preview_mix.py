@@ -13,7 +13,7 @@ from pipeline.audio import get_wav_duration
 from pipeline.m3_tts import run_m3
 from pipeline.voice_match import delivery_source_kwargs
 from pipeline.merge import has_audio_stream, mix_dub_audio_preview
-from pipeline.tts import DEFAULT_EDGE_VOICE, DEFAULT_MMS_MODEL, TTS_BACKENDS
+from pipeline.tts import DEFAULT_EDGE_VOICE, TTS_BACKENDS
 from pipeline.vocals import (
     extract_instrumental_from_video,
     get_cached_instrumental_path,
@@ -27,7 +27,6 @@ def render_mix_preview(
     tts_backend: str = "edge",
     voice: str = DEFAULT_EDGE_VOICE,
     speaker_voices: dict[str, str] | None = None,
-    mms_model: str = DEFAULT_MMS_MODEL,
     bg_volume: float = 0.0,
     duck: bool = False,
     remove_vocals: bool = False,
@@ -62,7 +61,6 @@ def render_mix_preview(
             backend=tts_backend,
             voice=voice,
             speaker_voices=speaker_voices,
-            mms_model=mms_model,
             max_speed=max_speed,
             fit_gaps=fit_gaps,
             cache_dir=tts_cache_dir,
@@ -116,7 +114,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tts-backend", default="edge", choices=sorted(TTS_BACKENDS))
     parser.add_argument("--voice", default=DEFAULT_EDGE_VOICE)
     parser.add_argument("--speaker-voices", default=None)
-    parser.add_argument("--mms-model", default=DEFAULT_MMS_MODEL)
     parser.add_argument("--bg-volume", type=float, default=0.0)
     parser.add_argument("--duck", action="store_true")
     parser.add_argument("--remove-vocals", action="store_true")
@@ -151,7 +148,6 @@ def main(argv: list[str] | None = None) -> int:
         tts_backend=args.tts_backend,
         voice=args.voice,
         speaker_voices=speaker_voices,
-        mms_model=args.mms_model,
         bg_volume=args.bg_volume,
         duck=args.duck,
         remove_vocals=args.remove_vocals,

@@ -10,7 +10,6 @@ from typing import Any
 
 from pipeline.tts import (
     DEFAULT_EDGE_VOICE,
-    DEFAULT_MMS_MODEL,
     TTS_BACKENDS,
     resolve_speaker_voices_from_genders,
     synthesize_segments,
@@ -24,7 +23,6 @@ def run_m3(
     backend: str = "edge",
     voice: str = DEFAULT_EDGE_VOICE,
     speaker_voices: dict[str, str] | None = None,
-    mms_model: str = DEFAULT_MMS_MODEL,
     max_speed: float = 1.35,
     fit_gaps: bool = False,
     cache_dir: Path | None = None,
@@ -54,15 +52,15 @@ def run_m3(
         else resolved_input.parent
     )
 
-    resolved_speaker_voices = (
-        resolve_speaker_voices_from_genders(
-            payload.get("speaker_genders"),
-            speaker_voices,
-            speaker_pitches=payload.get("speaker_pitches"),
-        )
-        if backend in {"edge", "all"}
-        else speaker_voices
-    )
+    def _speaker_voices_for(name: str) -> dict[str, str] | None:
+        if name in {"edge", "gemini"}:
+            return resolve_speaker_voices_from_genders(
+                payload.get("speaker_genders"),
+                speaker_voices,
+                speaker_pitches=payload.get("speaker_pitches"),
+                backend=name,
+            )
+        return speaker_voices
 
     def _delivery_plan_for(name: str) -> dict[int, dict[str, Any]] | None:
         if not match_delivery or source_audio is None or not Path(source_audio).is_file():
@@ -73,7 +71,7 @@ def run_m3(
             return compute_delivery_plan_for_source(
                 segments,
                 Path(source_audio),
-                resolved_speaker_voices if name == "edge" else speaker_voices,
+                _speaker_voices_for(name),
                 voice,
                 backend=name,
                 clean_vocals=source_is_vocals,
@@ -104,8 +102,7 @@ def run_m3(
                     total_duration=total_duration,
                     backend=name,
                     voice=voice,
-                    speaker_voices=resolved_speaker_voices if name == "edge" else speaker_voices,
-                    mms_model=mms_model,
+                    speaker_voices=_speaker_voices_for(name),
                     max_speed=max_speed,
                     fit_gaps=fit_gaps,
                     cache_dir=cache_dir,
@@ -132,12 +129,13 @@ def run_m3(
         if segments_dir is not None
         else resolved_output.parent / f"tts_segments_{backend}"
     )
-    if resolved_speaker_voices and backend == "edge":
+    resolved_speaker_voices = _speaker_voices_for(backend)
+    if resolved_speaker_voices and backend in {"edge", "gemini"}:
         mapped = ", ".join(
             f"{spk}->{vid}" for spk, vid in sorted(resolved_speaker_voices.items())
         )
         print(
-            f"[tts] Speaker voice mapping: {mapped}",
+            f"[tts] Speaker voice mapping ({backend}): {mapped}",
             file=sys.stderr,
             flush=True,
         )
@@ -154,7 +152,6 @@ def run_m3(
         backend=backend,
         voice=voice,
         speaker_voices=resolved_speaker_voices,
-        mms_model=mms_model,
         max_speed=max_speed,
         fit_gaps=fit_gaps,
         cache_dir=cache_dir,
@@ -191,22 +188,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--backend",
         default="edge",
         choices=[*sorted(TTS_BACKENDS), "all"],
-        help="TTS backend to run (edge, gtts, mms, or all to benchmark all 3). Default: edge.",
+        help="TTS backend to run (edge, gemini, or all). Default: edge.",
     )
     parser.add_argument(
         "--voice",
         default=DEFAULT_EDGE_VOICE,
-        help=f"Voice for edge backend (e.g. km-KH-SreymomNeural, km-KH-PisethNeural). Default: {DEFAULT_EDGE_VOICE}.",
+        help=f"Voice for edge/gemini backend (e.g. km-KH-SreymomNeural, Kore, Orus). Default: {DEFAULT_EDGE_VOICE}.",
     )
     parser.add_argument(
         "--speaker-voices",
         default=None,
         help='Optional JSON mapping speaker IDs to voices (e.g. \'{"SPEAKER_00":"km-KH-SreymomNeural","SPEAKER_01":"km-KH-PisethNeural"}\').',
-    )
-    parser.add_argument(
-        "--mms-model",
-        default=DEFAULT_MMS_MODEL,
-        help=f"Hugging Face repo for mms backend. Default: {DEFAULT_MMS_MODEL}.",
     )
     parser.add_argument(
         "--max-speed",
@@ -239,7 +231,6 @@ def main(argv: list[str] | None = None) -> int:
             backend=args.backend,
             voice=args.voice,
             speaker_voices=speaker_voices,
-            mms_model=args.mms_model,
             max_speed=args.max_speed,
             fit_gaps=args.fit_gaps,
         )

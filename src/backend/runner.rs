@@ -237,6 +237,11 @@ where
             .map_err(|e| format!("Failed to serialize ASR config: {e}"))?;
         cmd.env("KHMER_DUB_ASR_CONFIG", serialized);
     }
+    if let Some(tts_cfg) = &options.tts_config {
+        let serialized = serde_json::to_string(tts_cfg)
+            .map_err(|e| format!("Failed to serialize TTS config: {e}"))?;
+        cmd.env("KHMER_DUB_TTS_CONFIG", serialized);
+    }
 
     let mut child = cmd
         .spawn()
@@ -658,6 +663,7 @@ pub fn preview_segment_tts(
     voice: &str,
     rate: Option<i32>,
     pitch: Option<i32>,
+    tts_config: Option<&serde_json::Value>,
 ) -> Result<PreviewResult, String> {
     let root = find_project_root()?;
     let python = find_python_executable(&root);
@@ -713,6 +719,11 @@ pub fn preview_segment_tts(
         .env("PYTHONUTF8", "1")
         .env("PYTHONPATH", &root)
         .env("PATH", &augmented_path);
+    if let Some(tts_cfg) = tts_config {
+        let serialized = serde_json::to_string(tts_cfg)
+            .map_err(|e| format!("Failed to serialize TTS config: {e}"))?;
+        cmd.env("KHMER_DUB_TTS_CONFIG", serialized);
+    }
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -750,6 +761,7 @@ pub fn preview_segments_batch(
     items: &[serde_json::Value],
     backend: &str,
     voice: &str,
+    tts_config: Option<&serde_json::Value>,
 ) -> Result<Vec<BatchPreviewItemResult>, String> {
     if items.is_empty() {
         return Ok(Vec::new());
@@ -789,6 +801,11 @@ pub fn preview_segments_batch(
         .env("PYTHONUTF8", "1")
         .env("PYTHONPATH", &root)
         .env("PATH", &augmented_path);
+    if let Some(tts_cfg) = tts_config {
+        let serialized = serde_json::to_string(tts_cfg)
+            .map_err(|e| format!("Failed to serialize TTS config: {e}"))?;
+        cmd.env("KHMER_DUB_TTS_CONFIG", serialized);
+    }
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -900,6 +917,11 @@ pub fn preview_dub_mix(options: &MixPreviewOptions) -> Result<MixPreviewResult, 
         .env("PYTHONUTF8", "1")
         .env("PYTHONPATH", &root)
         .env("PATH", &augmented_path);
+    if let Some(tts_cfg) = &options.tts_config {
+        let serialized = serde_json::to_string(tts_cfg)
+            .map_err(|e| format!("Failed to serialize TTS config: {e}"))?;
+        cmd.env("KHMER_DUB_TTS_CONFIG", serialized);
+    }
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -1685,6 +1707,7 @@ mod tests {
             glossary: None,
             llm_config: None,
             tts_backend: "edge".into(),
+            tts_config: None,
             voice: "km-KH-SreymomNeural".into(),
             speaker_voices: None,
             bg_volume: 0.15,

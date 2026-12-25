@@ -751,14 +751,30 @@ pub const TRANSLATE_BACKENDS: &[(&str, &str)] = &[
 ];
 
 pub const TTS_BACKENDS: &[(&str, &str)] = &[
-    ("edge", "Edge Neural TTS"),
-    ("gtts", "gTTS (Online)"),
-    ("mms", "MMS-TTS (Offline)"),
+    ("edge", "Edge Neural TTS (Free)"),
+    ("gemini", "Gemini Neural TTS (AI · 12 Voices)"),
 ];
+
+/// Normalize legacy saved TTS backend IDs (e.g. retired `gtts`/`mms`) to a supported neural engine.
+pub fn normalize_tts_backend(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "gemini" => "gemini".to_string(),
+        _ => "edge".to_string(),
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalizes_retired_tts_backends_to_edge() {
+        assert_eq!(normalize_tts_backend("edge"), "edge");
+        assert_eq!(normalize_tts_backend("gemini"), "gemini");
+        assert_eq!(normalize_tts_backend("gtts"), "edge");
+        assert_eq!(normalize_tts_backend("mms"), "edge");
+        assert_eq!(normalize_tts_backend(""), "edge");
+    }
 
     #[test]
     fn merges_overlapping_cut_ranges() {

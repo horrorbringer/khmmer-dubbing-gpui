@@ -154,7 +154,7 @@ impl StudioApp {
                 c
             }
             ActiveMenu::TtsBackend => {
-                let mut c = popup_card(216.0, p);
+                let mut c = popup_card(244.0, p);
                 for (id, lbl) in TTS_BACKENDS {
                     let active = self.tts_backend == *id;
                     let id_s = (*id).to_string();
@@ -169,7 +169,7 @@ impl StudioApp {
                             p,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.tts_backend = id_s.clone();
+                            this.switch_tts_backend(id_s.clone());
                             this.close_menu();
                             cx.notify();
                         })),
@@ -305,8 +305,13 @@ impl StudioApp {
                     .get(&spk)
                     .map(|s| s.as_str())
                     .unwrap_or(&self.tts_voice);
-                let mut c = popup_card(244.0, p).child(menu_header(&format!("VOICE FOR {spk}"), p));
-                for v in EDGE_VOICES {
+                let header = if self.tts_backend == "gemini" {
+                    format!("GEMINI VOICE FOR {spk}")
+                } else {
+                    format!("VOICE FOR {spk}")
+                };
+                let mut c = popup_card(252.0, p).child(menu_header(&header, p));
+                for v in voices_for_backend(&self.tts_backend) {
                     let active = current == v.id;
                     let vid = v.id.to_string();
                     let s_name = spk.clone();
@@ -406,7 +411,7 @@ impl StudioApp {
                     .child(div().h(px(1.0)).my(px(4.0)).bg(p.border))
                     .child(menu_header("BUILT-IN KHMER CASTS", p));
 
-                for prof in builtin_voice_casts() {
+                for prof in builtin_voice_casts_for_backend(&self.tts_backend) {
                     let p_clone = prof.clone();
                     c = c.child(
                         menu_row_icon(
@@ -518,8 +523,8 @@ impl StudioApp {
                         .get(spk)
                         .map(|s| s.as_str())
                         .unwrap_or(&self.tts_voice);
-                    let label = if self.tts_backend == "edge" {
-                        format!("{spk} · {}", edge_voice_label(voice_id))
+                    let label = if supports_voice_picker(&self.tts_backend) {
+                        format!("{spk} · {}", voice_label(voice_id))
                     } else {
                         spk.clone()
                     };
@@ -603,7 +608,7 @@ impl StudioApp {
                         cx.notify();
                     })),
                 );
-                if self.tts_backend == "edge" {
+                if supports_voice_picker(&self.tts_backend) {
                     let cur_for_voice = current.clone();
                     c = c.child(
                         menu_row_icon(
@@ -2376,7 +2381,7 @@ impl StudioApp {
                                     self.source_lang,
                                     self.translate_backend,
                                     self.tts_backend,
-                                    edge_voice_label(&self.tts_voice)
+                                    voice_label(&self.tts_voice)
                                 )),
                         ),
                 )
@@ -2838,10 +2843,12 @@ impl StudioApp {
                     LlmProvider::Openai => "Base URL (OpenAI, OpenRouter, Groq, DeepSeek, LiteLLM)",
                     LlmProvider::Ollama => "Base URL (Local Ollama server)",
                 };
-                let key_hint = if active_prov.needs_key() {
-                    "API Key (stored locally)"
-                } else {
-                    "API Key (optional for local Ollama)"
+                let key_hint = match active_prov {
+                    LlmProvider::Gemini => {
+                        "API Key (comma-separated for multi-key rotation · also powers Gemini TTS)"
+                    }
+                    LlmProvider::Openai => "API Key (stored locally)",
+                    LlmProvider::Ollama => "API Key (optional for local Ollama)",
                 };
 
                 div()

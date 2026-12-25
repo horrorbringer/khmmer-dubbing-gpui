@@ -222,7 +222,7 @@ def resolve_ctranslate2_device(
 
 
 def resolve_torch_device(preferred_device: str = "auto") -> str:
-    """Resolve 'cuda' or 'cpu' for PyTorch inference (e.g., MMS TTS)."""
+    """Resolve 'cuda' or 'cpu' for PyTorch inference (e.g., vocal separation)."""
     env_override = os.environ.get("KHMER_DUBBING_DEVICE", "").strip().lower()
     choice = (env_override or preferred_device or "auto").strip().lower()
 

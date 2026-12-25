@@ -917,7 +917,11 @@ impl StudioApp {
                     ))
                     .child(inspector_toggle_row(
                         "Match Actor Delivery",
-                        "Follow original gender, intonation & energy per line",
+                        if self.tts_backend == "gemini" {
+                            "Follow original gender, acting emotion & energy per line"
+                        } else {
+                            "Follow original gender, speaking pace & energy per line"
+                        },
                         studio_toggle("tog-delivery", self.match_delivery, self.running, p)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if !this.running {
@@ -940,7 +944,7 @@ impl StudioApp {
                     .get(&primary_spk)
                     .map(|s| s.as_str())
                     .unwrap_or(&self.tts_voice);
-                let primary_voice_label = edge_voice_label(primary_voice);
+                let primary_voice_label = voice_label(primary_voice);
                 let is_previewing_primary =
                     self.previewing_speaker.as_deref() == Some(primary_spk.as_str());
                 let spk_for_menu = primary_spk.clone();
@@ -999,7 +1003,7 @@ impl StudioApp {
                         }
                         d.child(seg)
                     })
-                    .when(self.tts_backend == "edge", |d| {
+                    .when(supports_voice_picker(&self.tts_backend), |d| {
                         d.child(
                             div()
                                 .flex()

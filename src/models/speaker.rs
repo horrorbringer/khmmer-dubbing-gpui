@@ -36,15 +36,120 @@ pub const EDGE_VOICES: &[EdgeVoice] = &[
     },
 ];
 
+pub const GEMINI_VOICES: &[EdgeVoice] = &[
+    EdgeVoice {
+        id: "Kore",
+        label: "Kore (Firm Female)",
+    },
+    EdgeVoice {
+        id: "Orus",
+        label: "Orus (Firm Male)",
+    },
+    EdgeVoice {
+        id: "Sulafat",
+        label: "Sulafat (Warm Female)",
+    },
+    EdgeVoice {
+        id: "Charon",
+        label: "Charon (Deep Male)",
+    },
+    EdgeVoice {
+        id: "Zephyr",
+        label: "Zephyr (Bright Female)",
+    },
+    EdgeVoice {
+        id: "Puck",
+        label: "Puck (Upbeat Male)",
+    },
+    EdgeVoice {
+        id: "Leda",
+        label: "Leda (Youthful Female)",
+    },
+    EdgeVoice {
+        id: "Fenrir",
+        label: "Fenrir (Energetic Male)",
+    },
+    EdgeVoice {
+        id: "Aoede",
+        label: "Aoede (Breezy Female)",
+    },
+    EdgeVoice {
+        id: "Enceladus",
+        label: "Enceladus (Calm Male)",
+    },
+    EdgeVoice {
+        id: "Achernar",
+        label: "Achernar (Soft Female)",
+    },
+    EdgeVoice {
+        id: "Algenib",
+        label: "Algenib (Gravelly Male)",
+    },
+];
+
 pub const DEFAULT_KHMER_VOICE_PREVIEW_TEXT: &str =
     "សួស្តី! នេះជាសំឡេងខ្មែរសម្រាប់ការបញ្ចូលសំឡេង។";
 
-pub fn edge_voice_label(id: &str) -> &str {
+pub fn supports_voice_picker(backend: &str) -> bool {
+    matches!(backend, "edge" | "gemini")
+}
+
+pub fn voices_for_backend(backend: &str) -> &'static [EdgeVoice] {
+    match backend {
+        "gemini" => GEMINI_VOICES,
+        _ => EDGE_VOICES,
+    }
+}
+
+pub fn voice_label(id: &str) -> &str {
     EDGE_VOICES
         .iter()
+        .chain(GEMINI_VOICES.iter())
         .find(|v| v.id == id)
         .map(|v| v.label)
         .unwrap_or(id)
+}
+
+pub fn map_voice_to_backend(voice: &str, target_backend: &str) -> String {
+    let v = voice.trim();
+    match target_backend {
+        "gemini" => {
+            if GEMINI_VOICES.iter().any(|g| g.id.eq_ignore_ascii_case(v))
+                || v.starts_with("voice_")
+                || v.starts_with("voicekey_")
+            {
+                return GEMINI_VOICES
+                    .iter()
+                    .find(|g| g.id.eq_ignore_ascii_case(v))
+                    .map(|g| g.id.to_string())
+                    .unwrap_or_else(|| v.to_string());
+            }
+            match v {
+                "km-KH-SreymomNeural:soft" => "Sulafat",
+                "km-KH-SreymomNeural:bright" => "Zephyr",
+                "km-KH-PisethNeural:narrator" => "Charon",
+                "km-KH-PisethNeural:energetic" => "Fenrir",
+                s if s.starts_with("km-KH-PisethNeural") => "Orus",
+                _ => "Kore",
+            }
+            .to_string()
+        }
+        "edge" => {
+            if EDGE_VOICES.iter().any(|e| e.id == v) {
+                return v.to_string();
+            }
+            match v {
+                "Sulafat" | "Achernar" | "Aoede" => "km-KH-SreymomNeural:soft",
+                "Zephyr" | "Leda" => "km-KH-SreymomNeural:bright",
+                "Charon" | "Algenib" | "Enceladus" => "km-KH-PisethNeural:narrator",
+                "Fenrir" | "Puck" => "km-KH-PisethNeural:energetic",
+                "Orus" => "km-KH-PisethNeural",
+                _ => "km-KH-SreymomNeural",
+            }
+            .to_string()
+        }
+        _ => v.to_string(),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -138,6 +243,60 @@ pub struct VoiceCastProfile {
     pub updated_at: i64,
 }
 
+pub fn builtin_voice_casts_for_backend(backend: &str) -> Vec<VoiceCastProfile> {
+    if backend == "gemini" {
+        return vec![
+            VoiceCastProfile {
+                id: "builtin-gemini-cdrama".into(),
+                name: "C-Drama / Donghua (6 Speakers)".into(),
+                default_voice: "Orus".into(),
+                speaker_voices: HashMap::from([
+                    ("SPEAKER_00".into(), "Orus".into()),
+                    ("SPEAKER_01".into(), "Sulafat".into()),
+                    ("SPEAKER_02".into(), "Charon".into()),
+                    ("SPEAKER_03".into(), "Zephyr".into()),
+                    ("SPEAKER_04".into(), "Algenib".into()),
+                    ("SPEAKER_05".into(), "Leda".into()),
+                ]),
+                updated_at: 0,
+            },
+            VoiceCastProfile {
+                id: "builtin-gemini-anime".into(),
+                name: "Action / Anime (4 Speakers)".into(),
+                default_voice: "Fenrir".into(),
+                speaker_voices: HashMap::from([
+                    ("SPEAKER_00".into(), "Fenrir".into()),
+                    ("SPEAKER_01".into(), "Leda".into()),
+                    ("SPEAKER_02".into(), "Puck".into()),
+                    ("SPEAKER_03".into(), "Kore".into()),
+                ]),
+                updated_at: 0,
+            },
+            VoiceCastProfile {
+                id: "builtin-gemini-doc".into(),
+                name: "Documentary / Narrator".into(),
+                default_voice: "Charon".into(),
+                speaker_voices: HashMap::from([
+                    ("SPEAKER_00".into(), "Charon".into()),
+                    ("SPEAKER_01".into(), "Sulafat".into()),
+                ]),
+                updated_at: 0,
+            },
+            VoiceCastProfile {
+                id: "builtin-gemini-podcast".into(),
+                name: "Podcast / Dialogue (2 Hosts)".into(),
+                default_voice: "Kore".into(),
+                speaker_voices: HashMap::from([
+                    ("SPEAKER_00".into(), "Kore".into()),
+                    ("SPEAKER_01".into(), "Puck".into()),
+                ]),
+                updated_at: 0,
+            },
+        ];
+    }
+    builtin_voice_casts()
+}
+
 pub fn builtin_voice_casts() -> Vec<VoiceCastProfile> {
     vec![
         VoiceCastProfile {
@@ -194,7 +353,7 @@ struct GenderRoutingProfile {
     high_hz: f64,
     deep_preset: &'static str,
     high_preset: &'static str,
-    palette: [&'static str; 3],
+    palette: &'static [&'static str],
 }
 
 const MALE_PROFILE: GenderRoutingProfile = GenderRoutingProfile {
@@ -204,7 +363,7 @@ const MALE_PROFILE: GenderRoutingProfile = GenderRoutingProfile {
     high_hz: 135.0,
     deep_preset: "km-KH-PisethNeural:narrator",
     high_preset: "km-KH-PisethNeural:energetic",
-    palette: [
+    palette: &[
         "km-KH-PisethNeural:narrator",
         "km-KH-PisethNeural",
         "km-KH-PisethNeural:energetic",
@@ -218,11 +377,31 @@ const FEMALE_PROFILE: GenderRoutingProfile = GenderRoutingProfile {
     high_hz: 225.0,
     deep_preset: "km-KH-SreymomNeural:soft",
     high_preset: "km-KH-SreymomNeural:bright",
-    palette: [
+    palette: &[
         "km-KH-SreymomNeural:soft",
         "km-KH-SreymomNeural",
         "km-KH-SreymomNeural:bright",
     ],
+};
+
+const GEMINI_MALE_PROFILE: GenderRoutingProfile = GenderRoutingProfile {
+    base: "Orus",
+    center_hz: 120.0,
+    deep_hz: 112.0,
+    high_hz: 135.0,
+    deep_preset: "Charon",
+    high_preset: "Puck",
+    palette: &["Algenib", "Charon", "Enceladus", "Orus", "Puck", "Fenrir"],
+};
+
+const GEMINI_FEMALE_PROFILE: GenderRoutingProfile = GenderRoutingProfile {
+    base: "Kore",
+    center_hz: 210.0,
+    deep_hz: 198.0,
+    high_hz: 225.0,
+    deep_preset: "Sulafat",
+    high_preset: "Zephyr",
+    palette: &["Achernar", "Sulafat", "Kore", "Aoede", "Zephyr", "Leda"],
 };
 
 fn select_pitch_ranked_presets(
@@ -252,9 +431,10 @@ fn select_pitch_ranked_presets(
     }
 }
 
-pub fn resolve_speaker_voices_from_genders(
+pub fn resolve_speaker_voices_for_backend(
     speaker_genders: Option<&HashMap<String, String>>,
     speaker_pitches: Option<&HashMap<String, f64>>,
+    backend: &str,
 ) -> HashMap<String, String> {
     let mut resolved = HashMap::new();
     let Some(genders) = speaker_genders else {
@@ -276,7 +456,13 @@ pub fn resolve_speaker_voices_from_genders(
         }
     }
 
-    for (profile, mut entries) in [(&MALE_PROFILE, males), (&FEMALE_PROFILE, females)] {
+    let (male_prof, female_prof) = if backend == "gemini" {
+        (&GEMINI_MALE_PROFILE, &GEMINI_FEMALE_PROFILE)
+    } else {
+        (&MALE_PROFILE, &FEMALE_PROFILE)
+    };
+
+    for (profile, mut entries) in [(male_prof, males), (female_prof, females)] {
         if entries.is_empty() {
             continue;
         }
@@ -292,6 +478,14 @@ pub fn resolve_speaker_voices_from_genders(
     }
 
     resolved
+}
+
+#[allow(dead_code)]
+pub fn resolve_speaker_voices_from_genders(
+    speaker_genders: Option<&HashMap<String, String>>,
+    speaker_pitches: Option<&HashMap<String, f64>>,
+) -> HashMap<String, String> {
+    resolve_speaker_voices_for_backend(speaker_genders, speaker_pitches, "edge")
 }
 
 pub fn merge_speaker_in_segments(
@@ -389,5 +583,21 @@ mod tests {
         assert_eq!(voices["SPEAKER_01"], "km-KH-PisethNeural:narrator");
         assert_eq!(voices["SPEAKER_00"], "km-KH-PisethNeural:energetic");
         assert_eq!(voices["SPEAKER_02"], "km-KH-SreymomNeural");
+
+        let gem_voices =
+            resolve_speaker_voices_for_backend(Some(&genders), Some(&pitches), "gemini");
+        assert_eq!(gem_voices["SPEAKER_01"], "Charon");
+        assert_eq!(gem_voices["SPEAKER_00"], "Puck");
+        assert_eq!(gem_voices["SPEAKER_02"], "Kore");
+    }
+
+    #[test]
+    fn maps_voices_between_edge_and_gemini_preserving_gender() {
+        assert_eq!(map_voice_to_backend("km-KH-SreymomNeural", "gemini"), "Kore");
+        assert_eq!(map_voice_to_backend("km-KH-PisethNeural:narrator", "gemini"), "Charon");
+        assert_eq!(map_voice_to_backend("voice_abc123", "gemini"), "voice_abc123");
+        assert_eq!(map_voice_to_backend("Charon", "edge"), "km-KH-PisethNeural:narrator");
+        assert_eq!(map_voice_to_backend("Zephyr", "edge"), "km-KH-SreymomNeural:bright");
+        assert_eq!(voice_label("Sulafat"), "Sulafat (Warm Female)");
     }
 }

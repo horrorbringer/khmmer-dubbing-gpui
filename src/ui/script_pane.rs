@@ -49,11 +49,10 @@ impl StudioApp {
             other => other,
         };
         let tts_short_label = match self.tts_backend.as_str() {
-            "edge" => "Edge TTS",
-            "gtts" => "gTTS",
-            "mms" => "MMS",
-            other => other,
+            "gemini" => "Gemini TTS",
+            _ => "Edge TTS",
         };
+        let tts_needs_key = self.tts_backend == "gemini" && !self.has_gemini_key();
 
         let asr_needs_key = self.asr_backend != AsrBackend::Local
             && self
@@ -207,7 +206,25 @@ impl StudioApp {
                                     this.toggle_menu_at(ActiveMenu::TtsBackend, ev.position(), cx);
                                 })),
                                 "Khmer Text-to-Speech (TTS) engine",
-                            )),
+                            ))
+                            .when(tts_needs_key, |d| {
+                                d.child(
+                                    studio_btn(
+                                        "tb-tts-key",
+                                        "Set Key",
+                                        PillVariant::WarningGhost,
+                                        false,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.settings_tab = SettingsTab::Llm;
+                                        this.llm_config.select_provider(LlmProvider::Gemini);
+                                        this.sync_llm_inputs(window, cx);
+                                        this.show_settings_modal = true;
+                                        cx.notify();
+                                    })),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -808,7 +825,7 @@ impl StudioApp {
                 .get(spk)
                 .map(|s| s.as_str())
                 .unwrap_or(&self.tts_voice);
-            let v_label = edge_voice_label(voice);
+            let v_label = voice_label(voice);
             let cnt = counts.get(spk).copied().unwrap_or(0);
             let is_filtered = self.speaker_filter.as_deref() == Some(spk.as_str());
             let is_renaming = self.renaming_speaker.as_deref() == Some(spk.as_str());
@@ -925,7 +942,7 @@ impl StudioApp {
                             }))
                             .child(format!("{spk} ({cnt})")),
                     )
-                    .when(self.tts_backend == "edge", |d| {
+                    .when(supports_voice_picker(&self.tts_backend), |d| {
                         d.child(
                             studio_btn(
                                 SharedString::from(format!("spk-voice-{spk}")),
@@ -1311,13 +1328,7 @@ impl StudioApp {
             .get(speaker_key)
             .map(|s| s.as_str())
             .unwrap_or(&self.tts_voice);
-        let voice_caption = if self.tts_backend == "edge" {
-            edge_voice_label(spk_voice).to_string()
-        } else if self.tts_backend == "gtts" {
-            "gTTS Khmer".to_string()
-        } else {
-            "MMS Offline".to_string()
-        };
+        let voice_caption = voice_label(spk_voice).to_string();
         let rate = seg.rate.unwrap_or(0);
         let pitch = seg.pitch.unwrap_or(0);
         let has_tuning = rate != 0 || pitch != 0;
@@ -1501,7 +1512,8 @@ impl StudioApp {
                     )
                     .child({
                         let spk_for_voice_click = speaker_key.to_string();
-                        let can_pick_voice = self.tts_backend == "edge" && !self.running;
+                        let can_pick_voice =
+                            supports_voice_picker(&self.tts_backend) && !self.running;
                         div()
                             .id(SharedString::from(format!("row-voice-{idx}")))
                             .pl(px(6.0))

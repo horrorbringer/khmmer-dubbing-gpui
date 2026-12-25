@@ -146,7 +146,7 @@ def test_m3_cli_all_handles_partial_backend_failure(
         backend: str,
         **_kwargs: object,
     ) -> dict[str, object]:
-        if backend == "gtts":
+        if backend == "gemini":
             raise RuntimeError("HTTP 429 rate limited")
         output_wav_path.parent.mkdir(parents=True, exist_ok=True)
         audio.write_pcm16_mono_wav(
@@ -169,8 +169,7 @@ def test_m3_cli_all_handles_partial_backend_failure(
 
     captured = capsys.readouterr()
     assert "[edge] OK:" in captured.out
-    assert "[mms] OK:" in captured.out
-    assert "[gtts] FAILED: HTTP 429 rate limited" in captured.err
+    assert "[gemini] FAILED: HTTP 429 rate limited" in captured.err
 
 
 def test_synthesize_preview_and_cli(
@@ -386,16 +385,16 @@ def test_synthesize_edge_retries_and_falls_back_and_skips_punctuation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     edge_attempts = 0
-    gtts_calls = 0
+    gemini_calls = 0
 
     async def failing_edge(*_args: object, **_kwargs: object) -> None:
         nonlocal edge_attempts
         edge_attempts += 1
         raise RuntimeError("close code 1006")
 
-    def fake_gtts(text: str, out_wav: Path, sample_rate: int = 24000, **_kwargs: object) -> Path:
-        nonlocal gtts_calls
-        gtts_calls += 1
+    def fake_gemini(text: str, out_wav: Path, sample_rate: int = 24000, **_kwargs: object) -> Path:
+        nonlocal gemini_calls
+        gemini_calls += 1
         return audio.write_pcm16_mono_wav(
             np.full(sample_rate // 2, 400, dtype=np.int16),
             out_wav,
@@ -403,13 +402,14 @@ def test_synthesize_edge_retries_and_falls_back_and_skips_punctuation(
         )
 
     monkeypatch.setattr(tts, "_edge_save_async", failing_edge)
-    monkeypatch.setattr(tts, "_synthesize_gtts", fake_gtts)
+    monkeypatch.setattr(tts, "_synthesize_gemini", fake_gemini)
+    monkeypatch.setattr(tts, "_resolve_gemini_tts_config", lambda *_a, **_kw: {"keys": ["k"], "base_url": "", "model": ""})
     monkeypatch.setattr(tts.time, "sleep", lambda _s: None)
 
     out_wav = tmp_path / "fallback.wav"
     tts._synthesize_edge("សួស្តី", out_wav)
     assert edge_attempts == 3
-    assert gtts_calls == 1
+    assert gemini_calls == 1
     assert out_wav.is_file()
 
     # Punctuation / emoji-only segment should produce brief silence without calling synth
@@ -737,7 +737,6 @@ def test_edge_raw_cache_persists_partial_batch_and_skips_refetch_on_resume_or_re
                 seg["km_text"],
                 "edge",
                 tts.DEFAULT_EDGE_VOICE,
-                tts.DEFAULT_MMS_MODEL,
                 0,
                 0,
                 24000,

@@ -22,7 +22,6 @@ from pipeline.transcribe import ASR_BACKENDS, resolve_asr_model
 from pipeline.translate import BACKENDS as TRANSLATE_BACKENDS
 from pipeline.tts import (
     DEFAULT_EDGE_VOICE,
-    DEFAULT_MMS_MODEL,
     TTS_BACKENDS,
 )
 from pipeline.voice_match import delivery_source_kwargs
@@ -221,7 +220,6 @@ def _run_render(
     tts_backend: str,
     voice: str,
     speaker_voices: dict[str, str] | None,
-    mms_model: str,
     bg_volume: float,
     duck: bool,
     max_speed: float,
@@ -261,7 +259,6 @@ def _run_render(
         backend=tts_backend,
         voice=voice,
         speaker_voices=speaker_voices,
-        mms_model=mms_model,
         max_speed=max_speed,
         fit_gaps=fit_gaps,
         cache_dir=tts_cache_dir,
@@ -420,7 +417,6 @@ def run_pipeline(
     tts_backend: str = "edge",
     voice: str = DEFAULT_EDGE_VOICE,
     speaker_voices: dict[str, str] | None = None,
-    mms_model: str = DEFAULT_MMS_MODEL,
     bg_volume: float = 0.0,
     duck: bool = False,
     max_speed: float = 1.35,
@@ -586,7 +582,6 @@ def run_pipeline(
                 tts_backend=tts_backend,
                 voice=voice,
                 speaker_voices=speaker_voices,
-                mms_model=mms_model,
                 bg_volume=bg_volume,
                 duck=duck,
                 max_speed=max_speed,
@@ -657,7 +652,6 @@ def run_pipeline(
             tts_backend=tts_backend,
             voice=voice,
             speaker_voices=speaker_voices,
-            mms_model=mms_model,
             bg_volume=bg_volume,
             duck=duck,
             max_speed=max_speed,
@@ -767,7 +761,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional JSON mapping speaker IDs to TTS voices.",
     )
-    parser.add_argument("--mms-model", default=DEFAULT_MMS_MODEL, help="MMS TTS Hugging Face repo.")
     parser.add_argument("--bg-volume", type=float, default=0.0, help="Original audio volume (0.0-2.0).")
     parser.add_argument("--duck", action="store_true", help="Duck background audio during speech.")
     parser.add_argument(
@@ -907,7 +900,6 @@ def main(argv: list[str] | None = None) -> int:
             tts_backend=args.tts_backend,
             voice=args.voice,
             speaker_voices=speaker_voices,
-            mms_model=args.mms_model,
             bg_volume=args.bg_volume,
             duck=args.duck,
             max_speed=args.max_speed,

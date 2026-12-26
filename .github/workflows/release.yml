@@ -532,6 +532,65 @@ jobs:
             }
           }
 
+          # Bundle Microsoft Visual C++ Redistributable runtime DLLs (app-local deployment)
+          # so clean Windows 10/11 machines without VC++ Redistributable installed never hit
+          # "VCRUNTIME140.dll / MSVCP140.dll was not found" on launch.
+          $vcArch = if ("${{ matrix.gst_arch }}" -eq "arm64") { "arm64" } else { "x64" }
+          $vcRedistDirs = @()
+          foreach ($vsBase in @("C:\Program Files\Microsoft Visual Studio", "C:\Program Files (x86)\Microsoft Visual Studio")) {
+            if (Test-Path $vsBase) {
+              $found = Get-ChildItem -Path $vsBase -Directory -Recurse -Filter "Microsoft.VC*.CRT" -ErrorAction SilentlyContinue |
+                Where-Object {
+                  $_.FullName -match "(?i)\\VC\\Redist\\MSVC\\[^\\]+\\${vcArch}\\Microsoft\.VC\d+\.CRT$" -and
+                  (Test-Path (Join-Path $_.FullName "vcruntime140.dll"))
+                } |
+                Sort-Object FullName -Descending
+              if ($found) { $vcRedistDirs += $found }
+            }
+          }
+          $bundledVcCount = 0
+          if ($vcRedistDirs.Count -gt 0) {
+            $vcCrtDir = $vcRedistDirs[0].FullName
+            Write-Host "Bundling MSVC CRT redistributable DLLs from: ${vcCrtDir}"
+            foreach ($dll in (Get-ChildItem -Path $vcCrtDir -Filter "*.dll" -File)) {
+              Copy-Item -Path $dll.FullName -Destination (Join-Path $stageDir $dll.Name) -Force
+              $bundledVcCount++
+            }
+          }
+          # Fallback / fill any remaining core VC++ runtime DLLs from System32 (native runner arch)
+          $coreVcDlls = @(
+            "vcruntime140.dll",
+            "vcruntime140_1.dll",
+            "msvcp140.dll",
+            "msvcp140_1.dll",
+            "msvcp140_2.dll",
+            "msvcp140_atomic_wait.dll",
+            "msvcp140_codecvt_ids.dll",
+            "concrt140.dll"
+          )
+          $sys32 = Join-Path $env:WINDIR "System32"
+          foreach ($vcName in $coreVcDlls) {
+            $dstDll = Join-Path $stageDir $vcName
+            if (-not (Test-Path $dstDll)) {
+              $srcDll = Join-Path $sys32 $vcName
+              if (Test-Path $srcDll) {
+                Copy-Item -Path $srcDll -Destination $dstDll -Force
+                $bundledVcCount++
+              }
+            }
+          }
+          $requiredVcDlls = if ($vcArch -eq "x64") {
+            @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")
+          } else {
+            @("vcruntime140.dll", "msvcp140.dll")
+          }
+          foreach ($reqVc in $requiredVcDlls) {
+            if (-not (Test-Path (Join-Path $stageDir $reqVc))) {
+              throw "Required MSVC runtime DLL missing from staged package (${vcArch}): ${reqVc}"
+            }
+          }
+          Write-Host "Bundled ${bundledVcCount} MSVC runtime DLLs (${vcArch}) alongside ${{ matrix.binary }}"
+
           Write-Host "Verifying self-contained Windows bundle with system GStreamer stripped from PATH..."
           $savedPath = $env:PATH
           $gstEnvNames = @(
@@ -552,32 +611,47 @@ jobs:
             [Environment]::SetEnvironmentVariable($varName, $null, 'Process')
           }
           $verifyRegistry = Join-Path $env:RUNNER_TEMP "gst-verify-registry.bin"
-          if (Test-Path $verifyRegistry) { Remove-Item -Force $verifyRegistry }
+          $verifyStdout = Join-Path $env:RUNNER_TEMP "gst-verify-stdout.txt"
+          $verifyStderr = Join-Path $env:RUNNER_TEMP "gst-verify-stderr.txt"
+          foreach ($tmpFile in @($verifyRegistry, $verifyStdout, $verifyStderr)) {
+            if (Test-Path $tmpFile) { Remove-Item -Force $tmpFile }
+          }
           try {
             $cleanPathParts = ($savedPath -split ';') | Where-Object { $_ -and ($_ -notmatch '(?i)gstreamer') }
             $env:PATH = ($cleanPathParts -join ';')
             $env:GST_REGISTRY_1_0 = $verifyRegistry
-            & (Join-Path $stageDir "${{ matrix.binary }}") --verify-gstreamer
-            if ($LASTEXITCODE -ne 0) {
-              throw "Self-contained GStreamer verification failed with exit code ${LASTEXITCODE}"
+            $proc = Start-Process `
+              -FilePath (Join-Path $stageDir "${{ matrix.binary }}") `
+              -ArgumentList "--verify-gstreamer" `
+              -NoNewWindow -Wait -PassThru `
+              -RedirectStandardOutput $verifyStdout `
+              -RedirectStandardError $verifyStderr
+            if (Test-Path $verifyStdout) { Get-Content $verifyStdout | ForEach-Object { Write-Host $_ } }
+            if (Test-Path $verifyStderr) { Get-Content $verifyStderr | ForEach-Object { Write-Host $_ } }
+            if ($proc.ExitCode -ne 0) {
+              throw "Self-contained GStreamer verification failed with exit code $($proc.ExitCode)"
             }
           } finally {
             $env:PATH = $savedPath
             foreach ($entry in $savedVars.GetEnumerator()) {
               [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process')
             }
-            if (Test-Path $verifyRegistry) { Remove-Item -Force $verifyRegistry }
+            foreach ($tmpFile in @($verifyRegistry, $verifyStdout, $verifyStderr)) {
+              if (Test-Path $tmpFile) { Remove-Item -Force $tmpFile }
+            }
           }
 
           $zipPath = Join-Path "dist" "${assetName}.zip"
           Compress-Archive -Path $stageDir -DestinationPath $zipPath -Force
           Get-Item $zipPath | Format-Table Name, Length
 
-          # Build self-contained Windows Inno Setup installer (.exe) alongside the portable .zip
+          # Build self-contained Windows Inno Setup installer (.exe) alongside the portable .zip.
+          # Check the real Program Files install paths BEFORE `Get-Command iscc` because
+          # Chocolatey's shim (C:\ProgramData\Chocolatey\bin\ISCC.exe) reports FileVersion 0.0.0.0.
           $isccCandidates = @(
-            (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
             "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
-            "C:\Program Files\Inno Setup 6\ISCC.exe"
+            "C:\Program Files\Inno Setup 6\ISCC.exe",
+            (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue)
           ) | Where-Object { $_ -and (Test-Path $_) }
           $iscc = $isccCandidates | Select-Object -First 1
 
@@ -589,9 +663,9 @@ jobs:
               winget install --id JRSoftware.InnoSetup --exact --silent --accept-package-agreements --accept-source-agreements
             }
             $isccCandidates = @(
-              (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
               "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
-              "C:\Program Files\Inno Setup 6\ISCC.exe"
+              "C:\Program Files\Inno Setup 6\ISCC.exe",
+              (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue)
             ) | Where-Object { $_ -and (Test-Path $_) }
             $iscc = $isccCandidates | Select-Object -First 1
           }
@@ -603,7 +677,15 @@ jobs:
           $numMatch = [regex]::Match($appVersion, '^\d+\.\d+\.\d+')
           $numericVersion = if ($numMatch.Success) { "$($numMatch.Value).0" } else { "0.0.0.0" }
           $isccVer = (Get-Item $iscc).VersionInfo.FileVersionRaw
-          $x64ArchToken = if ($isccVer -and ($isccVer -ge [version]"6.3.0.0")) { "x64compatible" } else { "x64" }
+          if (-not $isccVer -or $isccVer -eq [version]"0.0.0.0") {
+            # Fallback for Chocolatey shims: parse compiler banner version.
+            $banner = (& $iscc /? 2>&1 | Out-String)
+            $verMatch = [regex]::Match($banner, 'Inno Setup\s+(\d+\.\d+(?:\.\d+)?)')
+            if ($verMatch.Success) {
+              $isccVer = [version]$verMatch.Groups[1].Value
+            }
+          }
+          $x64ArchToken = if ($isccVer -and ($isccVer -ge [version]"6.3")) { "x64compatible" } else { "x64" }
           $innoArch = if ("${{ matrix.gst_arch }}" -eq "arm64") { "arm64" } else { $x64ArchToken }
           $stageAbs = (Resolve-Path $stageDir).Path
           $distAbs = (Resolve-Path "dist").Path
@@ -675,14 +757,14 @@ jobs:
             ### Downloads
             | Platform | Architecture | Download |
             | --- | --- | --- |
-            | Windows (Installer — Recommended) | x86_64 | `khmer-dub-studio-${{ needs.prepare.outputs.tag }}-windows-x86_64-setup.exe` |
-            | Windows (Installer — Recommended) | ARM64 | `khmer-dub-studio-${{ needs.prepare.outputs.tag }}-windows-arm64-setup.exe` |
-            | Windows (Portable Archive) | x86_64 | `khmer-dub-studio-${{ needs.prepare.outputs.tag }}-windows-x86_64.zip` |
-            | Windows (Portable Archive) | ARM64 | `khmer-dub-studio-${{ needs.prepare.outputs.tag }}-windows-arm64.zip` |
-            | Linux | x86_64 | `khmer-dub-studio-${{ needs.prepare.outputs.tag }}-linux-x86_64.tar.gz` |
-            | Linux | ARM64 | `khmer-dub-studio-${{ needs.prepare.outputs.tag }}-linux-arm64.tar.gz` |
-            | macOS | Apple Silicon (ARM64) | `khmer-dub-studio-${{ needs.prepare.outputs.tag }}-macos-arm64.tar.gz` |
-            | macOS | Intel (x86_64) | `khmer-dub-studio-${{ needs.prepare.outputs.tag }}-macos-x86_64.tar.gz` |
+            | **Windows Installer (Most PCs — Recommended)** | Intel / AMD 64-bit (`x86_64`) | [khmer-dub-studio-${{ needs.prepare.outputs.tag }}-windows-x86_64-setup.exe](https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.tag }}/khmer-dub-studio-${{ needs.prepare.outputs.tag }}-windows-x86_64-setup.exe) |
+            | Windows Installer (ARM64 only) | Snapdragon / ARM64 | [khmer-dub-studio-${{ needs.prepare.outputs.tag }}-windows-arm64-setup.exe](https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.tag }}/khmer-dub-studio-${{ needs.prepare.outputs.tag }}-windows-arm64-setup.exe) |
+            | Windows Portable Archive | Intel / AMD 64-bit (`x86_64`) | [khmer-dub-studio-${{ needs.prepare.outputs.tag }}-windows-x86_64.zip](https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.tag }}/khmer-dub-studio-${{ needs.prepare.outputs.tag }}-windows-x86_64.zip) |
+            | Windows Portable Archive | Snapdragon / ARM64 | [khmer-dub-studio-${{ needs.prepare.outputs.tag }}-windows-arm64.zip](https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.tag }}/khmer-dub-studio-${{ needs.prepare.outputs.tag }}-windows-arm64.zip) |
+            | Linux | x86_64 | [khmer-dub-studio-${{ needs.prepare.outputs.tag }}-linux-x86_64.tar.gz](https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.tag }}/khmer-dub-studio-${{ needs.prepare.outputs.tag }}-linux-x86_64.tar.gz) |
+            | Linux | ARM64 | [khmer-dub-studio-${{ needs.prepare.outputs.tag }}-linux-arm64.tar.gz](https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.tag }}/khmer-dub-studio-${{ needs.prepare.outputs.tag }}-linux-arm64.tar.gz) |
+            | macOS | Apple Silicon (ARM64) | [khmer-dub-studio-${{ needs.prepare.outputs.tag }}-macos-arm64.tar.gz](https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.tag }}/khmer-dub-studio-${{ needs.prepare.outputs.tag }}-macos-arm64.tar.gz) |
+            | macOS | Intel (x86_64) | [khmer-dub-studio-${{ needs.prepare.outputs.tag }}-macos-x86_64.tar.gz](https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.tag }}/khmer-dub-studio-${{ needs.prepare.outputs.tag }}-macos-x86_64.tar.gz) |
 
             Checksums are provided in `SHA256SUMS.txt`.
 

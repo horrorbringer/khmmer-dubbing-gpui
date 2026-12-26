@@ -71,6 +71,13 @@ RestartApplications=no
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[Messages]
+#if MyAppArch == "arm64"
+WindowsVersionNotSupported=This installer is for Windows ARM64 (Snapdragon) PCs only.%n%nFor standard Intel/AMD 64-bit Windows PCs, please download the windows-x86_64-setup.exe installer instead.
+#else
+WindowsVersionNotSupported=This installer requires 64-bit Windows (x64 or Windows 11 ARM64).
+#endif
+
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 

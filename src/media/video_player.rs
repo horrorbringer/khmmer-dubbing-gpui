@@ -72,6 +72,25 @@ fn configure_bundled_gstreamer_env() {
     // SAFETY: Invoked once via `GST_INIT.call_once` at the very start of `main()`
     // before GPUI or worker threads are spawned.
     unsafe {
+        // On Windows, prepend the executable directory to PATH so child helpers
+        // such as `libexec\gstreamer-1.0\gst-plugin-scanner.exe` and dynamically
+        // loaded plugins always find our bundled GStreamer and MSVC CRT DLLs
+        // regardless of the current working directory.
+        #[cfg(target_os = "windows")]
+        {
+            let current_path = std::env::var_os("PATH").unwrap_or_default();
+            let already_first = std::env::split_paths(&current_path)
+                .next()
+                .is_some_and(|p| p == exe_dir);
+            if !already_first {
+                let mut paths = vec![exe_dir.to_path_buf()];
+                paths.extend(std::env::split_paths(&current_path));
+                if let Ok(joined) = std::env::join_paths(paths) {
+                    std::env::set_var("PATH", joined);
+                }
+            }
+        }
+
         // Point GStreamer exclusively to the bundled plugins so an unrelated or
         // mismatched system GStreamer installation cannot crash plugin loading.
         if std::env::var_os("GST_PLUGIN_SYSTEM_PATH_1_0").is_none() {

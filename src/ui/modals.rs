@@ -1342,7 +1342,13 @@ impl StudioApp {
     }
 
     fn render_batch_drawer(&self, p: &StudioPalette, cx: &mut Context<Self>) -> AnyElement {
-        let pending = self
+        let total = self.batch_queue.len();
+        let pending_enabled = self
+            .batch_queue
+            .iter()
+            .filter(|i| i.enabled && i.status == BatchItemStatus::Pending)
+            .count();
+        let pending_all = self
             .batch_queue
             .iter()
             .filter(|i| i.status == BatchItemStatus::Pending)
@@ -1352,16 +1358,101 @@ impl StudioApp {
             .iter()
             .filter(|i| i.status == BatchItemStatus::Done)
             .count();
+        let skipped = self
+            .batch_queue
+            .iter()
+            .filter(|i| i.status == BatchItemStatus::Skipped)
+            .count();
         let errors = self
             .batch_queue
             .iter()
             .filter(|i| i.status == BatchItemStatus::Error)
             .count();
-        let pct = if self.batch_queue.is_empty() {
+        let finished_total = done + skipped;
+
+        let active_item_frac = self
+            .batch_queue
+            .iter()
+            .find(|i| i.status == BatchItemStatus::Running)
+            .map(|item| {
+                let sub = item.sub_fraction.unwrap_or(0.15).clamp(0.0, 1.0) as f32;
+                match self.batch_mode.as_str() {
+                    "prepare" => ((item.current_step.saturating_sub(1) as f32 + sub) / 2.0)
+                        .clamp(0.05, 0.99),
+                    "render" => ((item.current_step.saturating_sub(3) as f32 + sub) / 2.0)
+                        .clamp(0.05, 0.99),
+                    _ => ((item.current_step.saturating_sub(1) as f32 + sub) / 4.0)
+                        .clamp(0.05, 0.99),
+                }
+            })
+            .unwrap_or(0.0);
+
+        let pct = if total == 0 {
             0.0
         } else {
-            done as f32 / self.batch_queue.len() as f32
+            ((finished_total as f32 + active_item_frac) / total as f32).clamp(0.0, 1.0)
         };
+
+        let eta_text = if self.batch_running {
+            estimate_batch_eta_secs(&self.batch_queue, self.batch_item_elapsed_sec)
+                .map(|secs| format!("ETA ~{}", format_elapsed_sec(secs)))
+        } else {
+            None
+        };
+
+        let option_chip = |id: &'static str, label: &'static str, active: bool, disabled: bool| {
+            let (bg, border, fg, dot) = if active {
+                (p.primary_bg, p.primary_border, p.primary, p.primary)
+            } else {
+                (p.bg_panel, p.border, p.text_dim, p.text_dim)
+            };
+            let mut chip = div()
+                .id(id)
+                .h(px(22.0))
+                .px(px(7.0))
+                .rounded(px(StudioTokens::RADIUS_SM))
+                .border_1()
+                .border_color(border)
+                .bg(bg)
+                .text_color(fg)
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .whitespace_nowrap()
+                .child(
+                    div()
+                        .size(px(6.0))
+                        .rounded(px(999.0))
+                        .bg(dot)
+                        .opacity(if active { 1.0 } else { 0.45 }),
+                )
+                .child(label);
+            if disabled {
+                chip = chip.opacity(0.5);
+            } else {
+                chip = chip.cursor_pointer().hover(|s| s.bg(p.bg_hover));
+            }
+            chip
+        };
+
+        let filtered_indices: Vec<usize> = self
+            .batch_queue
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| match self.batch_filter {
+                BatchFilter::All => true,
+                BatchFilter::Pending => {
+                    matches!(item.status, BatchItemStatus::Pending | BatchItemStatus::Running)
+                }
+                BatchFilter::Done => {
+                    matches!(item.status, BatchItemStatus::Done | BatchItemStatus::Skipped)
+                }
+                BatchFilter::Failed => item.status == BatchItemStatus::Error,
+            })
+            .map(|(i, _)| i)
+            .collect();
 
         let mut list = div()
             .id("batch-list-scroll")
@@ -1392,7 +1483,8 @@ impl StudioApp {
                             .text_size(px(12.0))
                             .text_color(p.text_dim)
                             .text_center()
-                            .child("Click Import Folder to queue all videos in a folder, or Add Videos to pick clips."),
+                            .max_w(px(360.0))
+                            .child("Click Import Folder, add individual clips, or drag & drop a folder of videos anywhere onto the window."),
                     )
                     .child(
                         studio_btn("batch-empty-imp", "Import Folder", PillVariant::Primary, false, p)
@@ -1401,12 +1493,56 @@ impl StudioApp {
                             })),
                     ),
             );
+        } else if filtered_indices.is_empty() {
+            list = list.child(
+                div()
+                    .py(px(32.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(p.text_dim)
+                            .child("No episodes match this filter"),
+                    )
+                    .child(
+                        studio_btn("batch-flt-reset", "Show All", PillVariant::Default, false, p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.batch_filter = BatchFilter::All;
+                                cx.notify();
+                            })),
+                    ),
+            );
         } else {
-            for (idx, item) in self.batch_queue.iter().enumerate() {
+            let allow_reorder = !self.batch_running && self.batch_filter == BatchFilter::All;
+            let last_idx = total.saturating_sub(1);
+
+            for idx in filtered_indices {
+                let item = &self.batch_queue[idx];
                 let is_loaded = self.video_path == item.video_path;
+                let is_running_item = item.status == BatchItemStatus::Running;
                 let item_clone = item.clone();
+                let id_toggle = item.id.clone();
+                let id_up = item.id.clone();
+                let id_down = item.id.clone();
                 let id_retry = item.id.clone();
                 let id_rm = item.id.clone();
+
+                let has_prepared = find_prepared_translated_json(
+                    &item.video_path,
+                    item.translated_json.as_deref(),
+                )
+                .is_some();
+
+                let sidecar_ext = item
+                    .sidecar_subtitle
+                    .as_deref()
+                    .and_then(|s| std::path::Path::new(s).extension())
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_uppercase());
+
                 let reveal_target = if self.batch_mode == "prepare" {
                     item.translated_json
                         .clone()
@@ -1415,160 +1551,484 @@ impl StudioApp {
                     item.output_path.clone()
                 };
 
+                let target_preview = if self.batch_mode == "prepare" {
+                    item.translated_json
+                        .as_deref()
+                        .map(get_base_name)
+                        .unwrap_or_else(|| {
+                            let stem = std::path::Path::new(&item.video_path)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("script");
+                            format!("{stem}_translated_km.json")
+                        })
+                } else {
+                    get_base_name(&item.output_path)
+                };
+
                 let status_tag = match item.status {
-                    BatchItemStatus::Pending => studio_tag("Pending", p.text_dim, p.bg_panel, p.border),
-                    BatchItemStatus::Running => studio_tag("Dubbing…", p.primary, p.primary_bg, p.primary_border),
-                    BatchItemStatus::Done => studio_tag("Done ✓", p.success, p.success_bg, p.success_border),
-                    BatchItemStatus::Error => studio_tag("Failed", p.error, p.error_bg, p.error_border),
+                    BatchItemStatus::Pending if !item.enabled => {
+                        studio_tag("Off", p.text_dim, p.bg_panel, p.border)
+                    }
+                    BatchItemStatus::Pending => {
+                        studio_tag("Pending", p.text_dim, p.bg_panel, p.border)
+                    }
+                    BatchItemStatus::Running => {
+                        let step_lbl = if item.current_step > 0 {
+                            format!(
+                                "M{} · {}",
+                                item.current_step,
+                                format_elapsed_sec(self.batch_item_elapsed_sec)
+                            )
+                        } else {
+                            format!("Running · {}", format_elapsed_sec(self.batch_item_elapsed_sec))
+                        };
+                        studio_tag(step_lbl, p.primary, p.primary_bg, p.primary_border)
+                    }
+                    BatchItemStatus::Done => {
+                        studio_tag("Done ✓", p.success, p.success_bg, p.success_border)
+                    }
+                    BatchItemStatus::Skipped => {
+                        studio_tag("Skipped", p.info, p.info_bg, p.info_border)
+                    }
+                    BatchItemStatus::Error => {
+                        studio_tag("Failed", p.error, p.error_bg, p.error_border)
+                    }
+                };
+
+                let meta_str = match (format_file_size(item.size_bytes), item.elapsed_secs) {
+                    (sz, Some(secs)) if !sz.is_empty() && secs > 0 => {
+                        format!("{sz} · {}", format_elapsed_sec(secs))
+                    }
+                    (sz, _) if !sz.is_empty() => sz,
+                    (_, Some(secs)) if secs > 0 => format_elapsed_sec(secs),
+                    _ => String::new(),
+                };
+
+                let item_progress_frac = if is_running_item {
+                    let sub = item.sub_fraction.unwrap_or(0.15).clamp(0.0, 1.0) as f32;
+                    let f = match self.batch_mode.as_str() {
+                        "prepare" => (item.current_step.saturating_sub(1) as f32 + sub) / 2.0,
+                        "render" => (item.current_step.saturating_sub(3) as f32 + sub) / 2.0,
+                        _ => (item.current_step.saturating_sub(1) as f32 + sub) / 4.0,
+                    };
+                    Some(f.clamp(0.05, 0.99))
+                } else {
+                    None
+                };
+
+                let live_line = if is_running_item {
+                    let stage = item
+                        .stage_label
+                        .as_deref()
+                        .unwrap_or("Processing episode…");
+                    if let Some(ref detail) = item.stage_detail {
+                        Some(format!("{stage} — {detail}"))
+                    } else {
+                        Some(stage.to_string())
+                    }
+                } else {
+                    None
+                };
+
+                let err_summary: Option<String> = if item.status == BatchItemStatus::Error {
+                    item.error.as_deref().map(|raw| {
+                        let picked = raw
+                            .lines()
+                            .rev()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or(raw)
+                            .trim();
+                        if picked.chars().count() > 140 {
+                            let trunc: String = picked.chars().take(139).collect();
+                            format!("{trunc}…")
+                        } else {
+                            picked.to_string()
+                        }
+                    })
+                } else {
+                    None
                 };
 
                 list = list.child(
                     studio_card(p)
-                        .when(item.status == BatchItemStatus::Running || is_loaded, |d| {
+                        .when(is_running_item || is_loaded, |d| {
                             d.border_color(p.primary_border)
                         })
+                        .when(item.status == BatchItemStatus::Error, |d| {
+                            d.border_color(p.error_border)
+                        })
+                        .when(!item.enabled && !is_running_item, |d| d.opacity(0.55))
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(studio_tag(
-                                            format!("Ep {}", idx + 1),
-                                            if is_loaded { p.info } else { p.text_muted },
-                                            p.bg_panel,
-                                            p.border,
-                                        ))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .whitespace_nowrap()
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .child(item.name.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(10.5))
-                                                .text_color(p.text_dim)
-                                                .child(format_file_size(item.size_bytes)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .whitespace_nowrap()
-                                                .text_size(px(11.0))
-                                                .text_color(p.text_dim)
-                                                .child(format!("→ {}", get_base_name(&item.output_path))),
-                                        )
-                                        .child(status_tag),
-                                ),
-                        )
+                        .flex_col()
+                        .gap(px(6.0))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(4.0))
-                                .child(
-                                    studio_icon_btn(
-                                        SharedString::from(format!("bi-open-{idx}")),
-                                        "▶",
-                                        if is_loaded { PillVariant::PrimaryGhost } else { PillVariant::Default },
-                                        self.running && item.status == BatchItemStatus::Running,
-                                        p,
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_video_file(item_clone.video_path.clone(), cx);
-                                        if let Some(tj) = &item_clone.translated_json {
-                                            this.load_translated_json_from_path(tj.clone(), cx);
-                                        }
-                                        if item_clone.status == BatchItemStatus::Done
-                                            && std::path::Path::new(&item_clone.output_path).is_file()
-                                        {
-                                            this.finished_video = item_clone.output_path.clone();
-                                        }
-                                        this.show_batch_drawer = false;
-                                        cx.notify();
-                                    })),
-                                )
-                                .when(item.status == BatchItemStatus::Done, |d| {
-                                    d.child(
-                                        studio_icon_btn(
-                                            SharedString::from(format!("bi-rev-{idx}")),
-                                            "↗",
-                                            PillVariant::Default,
-                                            false,
-                                            p,
-                                        )
+                                .justify_between()
+                                .gap(px(8.0))
+                                // Left: enable checkbox
+                                .child(with_tooltip(
+                                    div()
+                                        .id(SharedString::from(format!("bi-chk-{idx}")))
+                                        .size(px(16.0))
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .border_color(if item.enabled {
+                                            p.primary_border
+                                        } else {
+                                            p.border_bright
+                                        })
+                                        .bg(if item.enabled {
+                                            p.primary_bg
+                                        } else {
+                                            p.bg_panel
+                                        })
+                                        .text_color(p.primary)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(!is_running_item, |d| {
+                                            d.cursor_pointer().hover(|s| s.bg(p.bg_hover))
+                                        })
+                                        .child(if item.enabled { "✓" } else { "" })
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Err(e) = backend::reveal_in_file_manager(&reveal_target) {
-                                                this.error_msg = e;
-                                                cx.notify();
-                                            }
+                                            this.toggle_batch_item_enabled(&id_toggle, cx);
                                         })),
-                                    )
-                                })
-                                .when(
-                                    matches!(item.status, BatchItemStatus::Done | BatchItemStatus::Error)
-                                        && !self.batch_running,
-                                    |d| {
-                                        d.child(
+                                    "Include or exclude this episode from batch run",
+                                ))
+                                // Center: title, badges, output preview
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .child(studio_tag(
+                                                    format!("Ep {}", idx + 1),
+                                                    if is_loaded { p.info } else { p.text_muted },
+                                                    p.bg_panel,
+                                                    p.border,
+                                                ))
+                                                .when_some(item.relative_dir.clone(), |d, rel| {
+                                                    d.child(studio_tag(
+                                                        rel,
+                                                        p.text_dim,
+                                                        p.bg_panel,
+                                                        p.border,
+                                                    ))
+                                                })
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .overflow_hidden()
+                                                        .text_ellipsis()
+                                                        .whitespace_nowrap()
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .child(item.name.clone()),
+                                                )
+                                                .when(
+                                                    self.batch_use_sidecars
+                                                        && self.batch_mode != "render"
+                                                        && sidecar_ext.is_some(),
+                                                    |d| {
+                                                        d.child(studio_tag(
+                                                            sidecar_ext.clone().unwrap_or_default(),
+                                                            p.cyan,
+                                                            p.cyan_bg,
+                                                            p.info_border,
+                                                        ))
+                                                    },
+                                                )
+                                                .when(self.batch_mode == "render", |d| {
+                                                    if has_prepared {
+                                                        d.child(studio_tag(
+                                                            "Script ✓",
+                                                            p.success,
+                                                            p.success_bg,
+                                                            p.success_border,
+                                                        ))
+                                                    } else {
+                                                        d.child(studio_tag(
+                                                            "No Script",
+                                                            p.warning,
+                                                            p.warning_bg,
+                                                            p.warning_border,
+                                                        ))
+                                                    }
+                                                })
+                                                .when(!meta_str.is_empty(), |d| {
+                                                    d.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .font_family(MONO_FONT_FAMILY)
+                                                            .text_size(px(10.0))
+                                                            .text_color(p.text_dim)
+                                                            .child(meta_str.clone()),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .overflow_hidden()
+                                                        .text_ellipsis()
+                                                        .whitespace_nowrap()
+                                                        .text_size(px(11.0))
+                                                        .text_color(p.text_dim)
+                                                        .child(format!("→ {target_preview}")),
+                                                )
+                                                .child(status_tag),
+                                        ),
+                                )
+                                // Right: reorder & item actions
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .flex_shrink_0()
+                                        .when(allow_reorder && total > 1, |d| {
+                                            d.child(
+                                                studio_icon_btn(
+                                                    SharedString::from(format!("bi-up-{idx}")),
+                                                    "↑",
+                                                    PillVariant::Subtle,
+                                                    idx == 0,
+                                                    p,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.move_batch_item(&id_up, -1, cx);
+                                                })),
+                                            )
+                                            .child(
+                                                studio_icon_btn(
+                                                    SharedString::from(format!("bi-dn-{idx}")),
+                                                    "↓",
+                                                    PillVariant::Subtle,
+                                                    idx == last_idx,
+                                                    p,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.move_batch_item(&id_down, 1, cx);
+                                                })),
+                                            )
+                                        })
+                                        .child(with_tooltip(
                                             studio_icon_btn(
-                                                SharedString::from(format!("bi-ret-{idx}")),
-                                                "↺",
-                                                PillVariant::Default,
-                                                false,
+                                                SharedString::from(format!("bi-open-{idx}")),
+                                                "▶",
+                                                if is_loaded {
+                                                    PillVariant::PrimaryGhost
+                                                } else {
+                                                    PillVariant::Default
+                                                },
+                                                self.running && is_running_item,
                                                 p,
                                             )
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(it) = this.batch_queue.iter_mut().find(|x| x.id == id_retry) {
-                                                    it.status = BatchItemStatus::Pending;
-                                                    it.error = None;
+                                                this.open_video_file(
+                                                    item_clone.video_path.clone(),
+                                                    cx,
+                                                );
+                                                if let Some(tj) = find_prepared_translated_json(
+                                                    &item_clone.video_path,
+                                                    item_clone.translated_json.as_deref(),
+                                                ) {
+                                                    this.load_translated_json_from_path(tj, cx);
+                                                }
+                                                if matches!(
+                                                    item_clone.status,
+                                                    BatchItemStatus::Done
+                                                        | BatchItemStatus::Skipped
+                                                ) && std::path::Path::new(&item_clone.output_path)
+                                                    .is_file()
+                                                {
+                                                    this.finished_video =
+                                                        item_clone.output_path.clone();
+                                                }
+                                                this.show_batch_drawer = false;
+                                                cx.notify();
+                                            })),
+                                            "Open episode in editor",
+                                        ))
+                                        .when(
+                                            matches!(
+                                                item.status,
+                                                BatchItemStatus::Done | BatchItemStatus::Skipped
+                                            ),
+                                            |d| {
+                                                d.child(with_tooltip(
+                                                    studio_icon_btn(
+                                                        SharedString::from(format!("bi-rev-{idx}")),
+                                                        "↗",
+                                                        PillVariant::Default,
+                                                        false,
+                                                        p,
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Err(e) =
+                                                            backend::reveal_in_file_manager(
+                                                                &reveal_target,
+                                                            )
+                                                        {
+                                                            this.error_msg = e;
+                                                            cx.notify();
+                                                        }
+                                                    })),
+                                                    "Reveal output in file manager",
+                                                ))
+                                            },
+                                        )
+                                        .when(
+                                            matches!(
+                                                item.status,
+                                                BatchItemStatus::Done
+                                                    | BatchItemStatus::Skipped
+                                                    | BatchItemStatus::Error
+                                            ) && !self.batch_running,
+                                            |d| {
+                                                d.child(with_tooltip(
+                                                    studio_icon_btn(
+                                                        SharedString::from(format!("bi-ret-{idx}")),
+                                                        "↺",
+                                                        PillVariant::Default,
+                                                        false,
+                                                        p,
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(it) = this
+                                                            .batch_queue
+                                                            .iter_mut()
+                                                            .find(|x| x.id == id_retry)
+                                                        {
+                                                            it.status = BatchItemStatus::Pending;
+                                                            it.enabled = true;
+                                                            it.error = None;
+                                                            this.save_batch_queue_state();
+                                                            cx.notify();
+                                                        }
+                                                    })),
+                                                    "Queue again (re-run episode)",
+                                                ))
+                                            },
+                                        )
+                                        .child(
+                                            studio_icon_btn(
+                                                SharedString::from(format!("bi-rm-{idx}")),
+                                                "✕",
+                                                PillVariant::DangerGhost,
+                                                is_running_item,
+                                                p,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if !is_running_item {
+                                                    this.batch_queue.retain(|x| x.id != id_rm);
+                                                    this.save_batch_queue_state();
                                                     cx.notify();
                                                 }
                                             })),
-                                        )
-                                    },
-                                )
-                                .child(
-                                    studio_icon_btn(
-                                        SharedString::from(format!("bi-rm-{idx}")),
-                                        "✕",
-                                        PillVariant::DangerGhost,
-                                        item.status == BatchItemStatus::Running,
-                                        p,
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.batch_queue.retain(|x| x.id != id_rm);
-                                        cx.notify();
-                                    })),
+                                        ),
                                 ),
-                        ),
+                        )
+                        // Active episode live progress & stage strip
+                        .when_some(item_progress_frac, |d, frac| {
+                            d.child(
+                                div()
+                                    .pt(px(2.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(11.0))
+                                                    .text_color(p.primary)
+                                                    .child(live_line.clone().unwrap_or_default()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(MONO_FONT_FAMILY)
+                                                    .text_size(px(10.5))
+                                                    .text_color(p.text_muted)
+                                                    .child(format!("{}%", (frac * 100.0).round() as u32)),
+                                            ),
+                                    )
+                                    .child(studio_bar(frac, p.primary, p.border_bright, 4.0)),
+                            )
+                        })
+                        // Visible per-episode error banner with quick Logs shortcut
+                        .when_some(err_summary, |d, err_text| {
+                            d.child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(StudioTokens::RADIUS_SM))
+                                    .bg(p.error_bg)
+                                    .border_1()
+                                    .border_color(p.error_border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(11.0))
+                                            .text_color(p.error)
+                                            .child(err_text),
+                                    )
+                                    .child(
+                                        studio_btn(
+                                            SharedString::from(format!("bi-err-log-{idx}")),
+                                            "Logs",
+                                            PillVariant::DangerGhost,
+                                            false,
+                                            p,
+                                        )
+                                        .h(px(20.0))
+                                        .px(px(6.0))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_logs_drawer = true;
+                                            cx.notify();
+                                        })),
+                                    ),
+                            )
+                        }),
                 );
             }
         }
+
+        let stopping = self.batch_stop.load(Ordering::Acquire);
 
         div()
             .id("batch-drawer-bg")
@@ -1586,7 +2046,7 @@ impl StudioApp {
             )
             .child(
                 div()
-                    .w(px(520.0))
+                    .w(px(600.0))
                     .h_full()
                     .bg(p.bg_panel)
                     .border_l_1()
@@ -1615,9 +2075,9 @@ impl StudioApp {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child("Batch Folder Queue"),
                                     )
-                                    .when(!self.batch_queue.is_empty(), |d| {
+                                    .when(total > 0, |d| {
                                         d.child(studio_tag(
-                                            format!("{} ep", self.batch_queue.len()),
+                                            format!("{total} ep"),
                                             p.info,
                                             p.info_bg,
                                             p.info_border,
@@ -1630,16 +2090,33 @@ impl StudioApp {
                                     .items_center()
                                     .gap(px(5.0))
                                     .child(
-                                        studio_btn("batch-imp-dir", "Import Folder", PillVariant::Default, self.batch_running, p)
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                        studio_btn_icon(
+                                            "batch-imp-dir",
+                                            IconName::FolderOpen,
+                                            "Import Folder",
+                                            PillVariant::Default,
+                                            self.batch_running,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.batch_running {
                                                 this.import_batch_folder(cx);
-                                            })),
+                                            }
+                                        })),
                                     )
                                     .child(
-                                        studio_btn("batch-add-vids", "+ Videos", PillVariant::Default, self.batch_running, p)
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                        studio_btn(
+                                            "batch-add-vids",
+                                            "+ Videos",
+                                            PillVariant::Default,
+                                            self.batch_running,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.batch_running {
                                                 this.add_batch_videos(cx);
-                                            })),
+                                            }
+                                        })),
                                     )
                                     .child(
                                         studio_icon_btn("batch-close", "✕", PillVariant::Subtle, false, p)
@@ -1660,12 +2137,19 @@ impl StudioApp {
                             .flex()
                             .flex_col()
                             .gap(px(8.0))
+                            // Mode row (3-way segmented control)
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .child(div().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).child("Pipeline Mode"))
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child("Pipeline Mode"),
+                                    )
                                     .child(
                                         div()
                                             .p(px(2.0))
@@ -1674,34 +2158,67 @@ impl StudioApp {
                                             .flex()
                                             .gap(px(2.0))
                                             .child(
-                                                studio_segment_item("bm-full", "Full Dub (M1–M4)", self.batch_mode == "full", self.batch_running, p)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.batch_mode = "full".into();
-                                                        cx.notify();
-                                                    })),
+                                                studio_segment_item(
+                                                    "bm-full",
+                                                    "Full Dub (M1–M4)",
+                                                    self.batch_mode == "full",
+                                                    self.batch_running,
+                                                    p,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.set_batch_mode("full", cx);
+                                                })),
                                             )
                                             .child(
-                                                studio_segment_item("bm-prep", "Prepare (M1–M2)", self.batch_mode == "prepare", self.batch_running, p)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.batch_mode = "prepare".into();
-                                                        cx.notify();
-                                                    })),
+                                                studio_segment_item(
+                                                    "bm-prep",
+                                                    "Prepare (M1–M2)",
+                                                    self.batch_mode == "prepare",
+                                                    self.batch_running,
+                                                    p,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.set_batch_mode("prepare", cx);
+                                                })),
+                                            )
+                                            .child(
+                                                studio_segment_item(
+                                                    "bm-rend",
+                                                    "Render Prepared (M3–M4)",
+                                                    self.batch_mode == "render",
+                                                    self.batch_running,
+                                                    p,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.set_batch_mode("render", cx);
+                                                })),
                                             ),
                                     ),
                             )
+                            // Output Folder row
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .child(div().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).child("Output Folder"))
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child("Output Folder"),
+                                    )
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.0))
+                                            .gap(px(5.0))
                                             .child(
                                                 div()
+                                                    .max_w(px(210.0))
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .whitespace_nowrap()
                                                     .text_size(px(11.5))
                                                     .text_color(p.text_dim)
                                                     .child(if self.batch_output_dir.is_empty() {
@@ -1711,41 +2228,281 @@ impl StudioApp {
                                                     }),
                                             )
                                             .child(
-                                                studio_btn("bm-out-dir", "Choose", PillVariant::Default, self.batch_running, p)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                studio_btn(
+                                                    "bm-out-dir",
+                                                    "Choose",
+                                                    PillVariant::Default,
+                                                    self.batch_running,
+                                                    p,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if !this.batch_running {
                                                         this.pick_batch_output_dir(cx);
-                                                    })),
+                                                    }
+                                                })),
                                             )
+                                            .when(!self.batch_output_dir.is_empty() || total > 0, |d| {
+                                                d.child(with_tooltip(
+                                                    studio_btn(
+                                                        "bm-out-open",
+                                                        "Open ↗",
+                                                        PillVariant::Default,
+                                                        false,
+                                                        p,
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.open_batch_output_folder(cx);
+                                                    })),
+                                                    "Open output folder in file manager",
+                                                ))
+                                            })
                                             .when(!self.batch_output_dir.is_empty(), |d| {
                                                 d.child(
-                                                    studio_btn("bm-out-clr", "Reset", PillVariant::Subtle, self.batch_running, p)
-                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                    studio_btn(
+                                                        "bm-out-clr",
+                                                        "Reset",
+                                                        PillVariant::Subtle,
+                                                        self.batch_running,
+                                                        p,
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if !this.batch_running {
                                                             this.batch_output_dir.clear();
-                                                            for it in &mut this.batch_queue {
-                                                                it.output_path = build_dub_output_path(&it.video_path, None);
-                                                            }
+                                                            this.rebuild_batch_output_paths();
+                                                            this.sync_batch_existing_statuses();
+                                                            this.save_batch_queue_state();
                                                             cx.notify();
-                                                        })),
+                                                        }
+                                                    })),
                                                 )
                                             }),
                                     ),
                             )
-                            .when(!self.batch_queue.is_empty(), |d| {
+                            // Smart batch option chips
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(with_tooltip(
+                                        option_chip(
+                                            "bm-opt-sub",
+                                            "Subfolders",
+                                            self.batch_include_subfolders,
+                                            self.batch_running,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.batch_running {
+                                                this.batch_include_subfolders =
+                                                    !this.batch_include_subfolders;
+                                                this.save_batch_queue_state();
+                                                cx.notify();
+                                            }
+                                        })),
+                                        "Include nested subfolders when importing a folder & mirror folder layout in output dir",
+                                    ))
+                                    .child(with_tooltip(
+                                        option_chip(
+                                            "bm-opt-skip",
+                                            "Skip Existing",
+                                            self.batch_skip_existing,
+                                            self.batch_running,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.batch_running {
+                                                this.batch_skip_existing =
+                                                    !this.batch_skip_existing;
+                                                this.sync_batch_existing_statuses();
+                                                this.save_batch_queue_state();
+                                                cx.notify();
+                                            }
+                                        })),
+                                        "Automatically skip episodes whose dubbed video or prepared script already exists",
+                                    ))
+                                    .child(with_tooltip(
+                                        option_chip(
+                                            "bm-opt-sidecar",
+                                            "Sidecar Subs",
+                                            self.batch_use_sidecars,
+                                            self.batch_running,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.batch_running {
+                                                this.batch_use_sidecars =
+                                                    !this.batch_use_sidecars;
+                                                this.save_batch_queue_state();
+                                                cx.notify();
+                                            }
+                                        })),
+                                        "Auto-use matching .srt / .ass / .vtt next to each video to skip Whisper ASR",
+                                    ))
+                                    .child(with_tooltip(
+                                        option_chip(
+                                            "bm-opt-retry",
+                                            "Auto-Retry 1×",
+                                            self.batch_auto_retry,
+                                            self.batch_running,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.batch_running {
+                                                this.batch_auto_retry = !this.batch_auto_retry;
+                                                this.save_batch_queue_state();
+                                                cx.notify();
+                                            }
+                                        })),
+                                        "Retry once automatically after 4s on transient network or rate-limit errors",
+                                    ))
+                                    .child(with_tooltip(
+                                        option_chip(
+                                            "bm-opt-voices",
+                                            "Auto Voices",
+                                            self.batch_per_episode_auto_voices,
+                                            self.batch_running,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.batch_running {
+                                                this.batch_per_episode_auto_voices =
+                                                    !this.batch_per_episode_auto_voices;
+                                                this.save_batch_queue_state();
+                                                cx.notify();
+                                            }
+                                        })),
+                                        "Match speaker voices cleanly per episode instead of inheriting the open video's SPEAKER_00 override",
+                                    )),
+                            )
+                            // Progress + ETA + filter row
+                            .when(total > 0, |d| {
+                                let status_summary = if skipped > 0 {
+                                    format!(
+                                        "{pending_enabled} queued · {done} done · {skipped} skipped · {errors} failed"
+                                    )
+                                } else {
+                                    format!(
+                                        "{pending_enabled} queued · {done} done · {errors} failed"
+                                    )
+                                };
+                                let right_summary = match (self.batch_running, eta_text.as_deref()) {
+                                    (true, Some(eta)) => format!(
+                                        "{} · {eta} · {finished_total}/{total}",
+                                        format_elapsed_sec(self.run_elapsed_sec)
+                                    ),
+                                    (true, None) => format!(
+                                        "{} · {finished_total}/{total}",
+                                        format_elapsed_sec(self.run_elapsed_sec)
+                                    ),
+                                    _ => format!("{finished_total}/{total}"),
+                                };
                                 d.child(
                                     div()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(4.0))
+                                        .gap(px(5.0))
                                         .child(
                                             div()
                                                 .flex()
                                                 .justify_between()
+                                                .items_center()
                                                 .text_size(px(11.0))
                                                 .text_color(p.text_muted)
-                                                .child(format!("{pending} pending · {done} done · {errors} failed"))
-                                                .child(format!("{done}/{}", self.batch_queue.len())),
+                                                .child(status_summary)
+                                                .child(
+                                                    div()
+                                                        .font_family(MONO_FONT_FAMILY)
+                                                        .text_size(px(10.5))
+                                                        .child(right_summary),
+                                                ),
                                         )
-                                        .child(studio_bar(pct, p.primary, p.border_bright, 5.0)),
+                                        .child(studio_bar(pct, p.primary, p.border_bright, 5.0))
+                                        .child(
+                                            div()
+                                                .pt(px(2.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(4.0))
+                                                        .child(
+                                                            studio_segment_item(
+                                                                "bf-all",
+                                                                format!("All ({total})"),
+                                                                self.batch_filter == BatchFilter::All,
+                                                                false,
+                                                                p,
+                                                            )
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.batch_filter = BatchFilter::All;
+                                                                cx.notify();
+                                                            })),
+                                                        )
+                                                        .child(
+                                                            studio_segment_item(
+                                                                "bf-pend",
+                                                                format!("Pending ({pending_all})"),
+                                                                self.batch_filter
+                                                                    == BatchFilter::Pending,
+                                                                false,
+                                                                p,
+                                                            )
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.batch_filter =
+                                                                    BatchFilter::Pending;
+                                                                cx.notify();
+                                                            })),
+                                                        )
+                                                        .child(
+                                                            studio_segment_item(
+                                                                "bf-done",
+                                                                format!("Done ({finished_total})"),
+                                                                self.batch_filter == BatchFilter::Done,
+                                                                false,
+                                                                p,
+                                                            )
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.batch_filter = BatchFilter::Done;
+                                                                cx.notify();
+                                                            })),
+                                                        )
+                                                        .when(errors > 0 || self.batch_filter == BatchFilter::Failed, |dd| {
+                                                            dd.child(
+                                                                studio_segment_item(
+                                                                    "bf-fail",
+                                                                    format!("Failed ({errors})"),
+                                                                    self.batch_filter
+                                                                        == BatchFilter::Failed,
+                                                                    false,
+                                                                    p,
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.batch_filter =
+                                                                            BatchFilter::Failed;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                            )
+                                                        }),
+                                                )
+                                                .when(self.batch_running || errors > 0, |dd| {
+                                                    dd.child(
+                                                        studio_btn_icon(
+                                                            "bm-view-logs",
+                                                            IconName::Terminal,
+                                                            "Live Logs",
+                                                            PillVariant::Subtle,
+                                                            false,
+                                                            p,
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.show_logs_drawer = true;
+                                                            cx.notify();
+                                                        })),
+                                                    )
+                                                }),
+                                        ),
                                 )
                             }),
                     )
@@ -1753,7 +2510,7 @@ impl StudioApp {
                     // Footer
                     .child(
                         div()
-                            .h(px(48.0))
+                            .h(px(50.0))
                             .px(px(14.0))
                             .border_t_1()
                             .border_color(p.border)
@@ -1764,59 +2521,115 @@ impl StudioApp {
                                 div()
                                     .flex()
                                     .gap(px(6.0))
-                                    .child(if self.batch_running {
-                                        studio_btn("bm-stop", "Stop After Current", PillVariant::Danger, false, p)
+                                    .when(self.batch_running, |d| {
+                                        d.child(
+                                            studio_btn(
+                                                "bm-stop-after",
+                                                if stopping {
+                                                    "Stopping After Current…"
+                                                } else {
+                                                    "Stop After Current"
+                                                },
+                                                PillVariant::Default,
+                                                stopping,
+                                                p,
+                                            )
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.batch_stop.store(true, Ordering::Release);
                                                 cx.notify();
-                                            }))
-                                    } else {
-                                        studio_btn(
-                                            "bm-start",
-                                            format!("⚡ Start Batch ({pending})"),
-                                            PillVariant::Primary,
-                                            self.running || pending == 0,
-                                            p,
+                                            })),
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.start_batch(cx);
-                                        }))
+                                        .child(
+                                            studio_btn(
+                                                "bm-cancel-now",
+                                                "Cancel Now",
+                                                PillVariant::Danger,
+                                                false,
+                                                p,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_batch_now(cx);
+                                            })),
+                                        )
                                     })
-                                    .when(errors > 0 && !self.batch_running, |d| {
+                                    .when(!self.batch_running, |d| {
                                         d.child(
-                                            studio_btn("bm-retry-err", format!("Retry Failed ({errors})"), PillVariant::Default, false, p)
+                                            studio_btn(
+                                                "bm-start",
+                                                format!("⚡ Start Batch ({pending_enabled})"),
+                                                PillVariant::Primary,
+                                                self.running || pending_enabled == 0,
+                                                p,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.start_batch(cx);
+                                            })),
+                                        )
+                                        .when(errors > 0, |dd| {
+                                            dd.child(
+                                                studio_btn(
+                                                    "bm-retry-err",
+                                                    format!("Retry Failed ({errors})"),
+                                                    PillVariant::Default,
+                                                    false,
+                                                    p,
+                                                )
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     for it in &mut this.batch_queue {
                                                         if it.status == BatchItemStatus::Error {
                                                             it.status = BatchItemStatus::Pending;
+                                                            it.enabled = true;
                                                             it.error = None;
                                                         }
                                                     }
+                                                    this.save_batch_queue_state();
                                                     cx.notify();
                                                 })),
-                                        )
+                                            )
+                                        })
                                     }),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .gap(px(6.0))
-                                    .when(done > 0 && !self.batch_running, |d| {
+                                    .when(finished_total > 0 && !self.batch_running, |d| {
                                         d.child(
-                                            studio_btn("bm-clr-done", "Clear Done", PillVariant::Default, false, p)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.batch_queue.retain(|x| x.status != BatchItemStatus::Done);
-                                                    cx.notify();
-                                                })),
+                                            studio_btn(
+                                                "bm-clr-done",
+                                                "Clear Done",
+                                                PillVariant::Default,
+                                                false,
+                                                p,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.batch_queue.retain(|x| {
+                                                    !matches!(
+                                                        x.status,
+                                                        BatchItemStatus::Done
+                                                            | BatchItemStatus::Skipped
+                                                    )
+                                                });
+                                                this.save_batch_queue_state();
+                                                cx.notify();
+                                            })),
                                         )
                                     })
-                                    .when(!self.batch_queue.is_empty() && !self.batch_running, |d| {
+                                    .when(total > 0 && !self.batch_running, |d| {
                                         d.child(
-                                            studio_btn("bm-clr-all", "Clear All", PillVariant::DangerGhost, false, p)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.batch_queue.clear();
-                                                    cx.notify();
-                                                })),
+                                            studio_btn(
+                                                "bm-clr-all",
+                                                "Clear All",
+                                                PillVariant::DangerGhost,
+                                                false,
+                                                p,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.batch_queue.clear();
+                                                this.batch_filter = BatchFilter::All;
+                                                this.save_batch_queue_state();
+                                                cx.notify();
+                                            })),
                                         )
                                     }),
                             ),

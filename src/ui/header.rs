@@ -31,7 +31,7 @@ impl StudioApp {
             "No video loaded".to_string()
         };
 
-        let is_busy = self.running || self.retranslating;
+        let is_busy = self.running || self.retranslating || self.batch_running;
         let has_err = !self.error_msg.is_empty() && !is_busy;
         let (pill_fg, pill_bg, pill_border) = if is_busy {
             (p.primary, p.primary_bg, p.primary_border)
@@ -41,12 +41,19 @@ impl StudioApp {
             (p.success, p.success_bg, p.success_border)
         };
 
-        let pill_elapsed: Option<String> = if (self.running && self.current_step > 0) || self.retranslating {
-            Some(format_elapsed_sec(self.run_elapsed_sec))
-        } else {
-            None
-        };
-        let pill_text = if self.running && self.current_step > 0 {
+        let pill_elapsed: Option<String> =
+            if (self.running && self.current_step > 0) || self.retranslating || self.batch_running {
+                Some(format_elapsed_sec(self.run_elapsed_sec))
+            } else {
+                None
+            };
+        let pill_text = if self.batch_running {
+            if let Some(ref detail) = self.live_stage_detail {
+                format!("M{} · {} — {detail}", self.current_step.max(1), self.status_label)
+            } else {
+                format!("M{} · {}", self.current_step.max(1), self.status_label)
+            }
+        } else if self.running && self.current_step > 0 {
             format!(
                 "M{} · {}",
                 self.current_step,
@@ -249,13 +256,30 @@ impl StudioApp {
                     .child(with_tooltip(
                         studio_btn_icon(
                             "hdr-batch-btn",
-                            IconName::Layers,
+                            if self.batch_running {
+                                IconName::LoaderCircle
+                            } else {
+                                IconName::Layers
+                            },
                             if self.batch_queue.is_empty() {
                                 "Batch".to_string()
+                            } else if self.batch_running {
+                                let done = self
+                                    .batch_queue
+                                    .iter()
+                                    .filter(|i| {
+                                        matches!(
+                                            i.status,
+                                            crate::models::BatchItemStatus::Done
+                                                | crate::models::BatchItemStatus::Skipped
+                                        )
+                                    })
+                                    .count();
+                                format!("Batch {done}/{}", self.batch_queue.len())
                             } else {
                                 format!("Batch ({})", self.batch_queue.len())
                             },
-                            if self.show_batch_drawer {
+                            if self.show_batch_drawer || self.batch_running {
                                 PillVariant::PrimaryGhost
                             } else {
                                 PillVariant::Subtle
@@ -273,7 +297,7 @@ impl StudioApp {
                         studio_btn_icon(
                             "hdr-logs-btn",
                             IconName::Terminal,
-                            if self.running && !self.show_logs_drawer {
+                            if (self.running || self.batch_running) && !self.show_logs_drawer {
                                 "Logs •"
                             } else {
                                 "Logs"

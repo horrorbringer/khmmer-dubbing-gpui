@@ -2,6 +2,9 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use crate::backend::runtime::{
     app_local_data_dir, build_augmented_path, find_ffmpeg_dir, find_project_root,
@@ -106,6 +109,12 @@ pub fn build_pipeline_args(options: &DubbingOptions) -> Vec<String> {
             args.push(tpath.clone());
         }
     }
+    if let Some(sub_in) = &options.subtitle_input {
+        if !sub_in.trim().is_empty() {
+            args.push("--subtitle-input".to_string());
+            args.push(sub_in.clone());
+        }
+    }
     if let Some(lang) = &options.source_lang {
         if !lang.trim().is_empty() && lang != "auto" {
             args.push("--source-lang".to_string());
@@ -201,6 +210,28 @@ pub fn execute_pipeline<F>(options: DubbingOptions, on_event: F) -> Result<Pipel
 where
     F: Fn(PipelineEvent) + Send + Sync + Clone + 'static,
 {
+    execute_pipeline_cancellable(options, None, on_event)
+}
+
+pub fn execute_pipeline_cancellable<F>(
+    options: DubbingOptions,
+    cancel: Option<Arc<AtomicBool>>,
+    on_event: F,
+) -> Result<PipelineResult, String>
+where
+    F: Fn(PipelineEvent) + Send + Sync + Clone + 'static,
+{
+    if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("Cancelled by user".to_string());
+    }
+    if let Some(out) = options.output_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(parent) = Path::new(out).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+    }
+
     let root = find_project_root()?;
     let python = find_python_executable(&root);
     let ffmpeg_dir = find_ffmpeg_dir(&root);
@@ -249,6 +280,30 @@ where
 
     let stdout = child.stdout.take().ok_or("Failed to capture stdout")?;
     let stderr = child.stderr.take().ok_or("Failed to capture stderr")?;
+
+    let child_handle = Arc::new(Mutex::new(child));
+    let done_signal = Arc::new((Mutex::new(false), Condvar::new()));
+    let watcher_handle = cancel.as_ref().map(|cancel_flag| {
+        let flag = Arc::clone(cancel_flag);
+        let ch = Arc::clone(&child_handle);
+        let sig = Arc::clone(&done_signal);
+        std::thread::spawn(move || {
+            let (lock, cvar) = &*sig;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*guard {
+                if flag.load(Ordering::Acquire) {
+                    if let Ok(mut c) = ch.lock() {
+                        let _ = c.kill();
+                    }
+                    break;
+                }
+                let (next_guard, _) = cvar
+                    .wait_timeout(guard, Duration::from_millis(120))
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_guard;
+            }
+        })
+    });
 
     let on_err_event = on_event.clone();
     let stderr_handle = std::thread::spawn(move || -> Vec<String> {
@@ -321,10 +376,27 @@ where
         on_event(PipelineEvent::Log(line));
     }
 
+    {
+        let (lock, cvar) = &*done_signal;
+        if let Ok(mut finished) = lock.lock() {
+            *finished = true;
+            cvar.notify_all();
+        }
+    }
+    if let Some(h) = watcher_handle {
+        let _ = h.join();
+    }
+
     let stderr_lines = stderr_handle.join().unwrap_or_default();
-    let status = child
+    let status = child_handle
+        .lock()
+        .map_err(|_| "Internal lock error waiting for Python process".to_string())?
         .wait()
         .map_err(|e| format!("Failed waiting for Python process: {e}"))?;
+
+    if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("Cancelled by user".to_string());
+    }
 
     if !status.success() {
         let tail = if let Some(err_idx) = stderr_lines
@@ -1404,48 +1476,90 @@ pub fn extract_waveform(media_path: &str, bins: usize) -> Result<WaveformResult,
     })
 }
 
+#[allow(dead_code)]
 pub fn list_folder_videos(folder_path: &str) -> Result<Vec<FolderVideoItem>, String> {
+    list_folder_videos_opts(folder_path, false)
+}
+
+pub fn list_folder_videos_opts(
+    folder_path: &str,
+    recursive: bool,
+) -> Result<Vec<FolderVideoItem>, String> {
     let dir = Path::new(folder_path);
     if !dir.is_dir() {
         return Err(format!("Folder does not exist: '{folder_path}'"));
     }
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| format!("Failed to read folder '{folder_path}': {e}"))?;
 
-    let mut videos = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
+    fn walk_dir(
+        root: &Path,
+        current: &Path,
+        recursive: bool,
+        depth: usize,
+        out: &mut Vec<FolderVideoItem>,
+    ) -> Result<(), String> {
+        let entries = std::fs::read_dir(current)
+            .map_err(|e| format!("Failed to read folder '{}': {e}", current.display()))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if recursive && depth < 8 {
+                    let dir_name = entry.file_name().to_string_lossy().into_owned();
+                    if !dir_name.starts_with('.')
+                        && !dir_name.starts_with('@')
+                        && dir_name != "__pycache__"
+                    {
+                        let _ = walk_dir(root, &path, true, depth + 1, out);
+                    }
+                }
+                continue;
+            }
+            if !ft.is_file() || !crate::models::is_supported_video_path(&path) {
+                continue;
+            }
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            if stem.ends_with("_dubbed_km") || stem.ends_with("_9x16_short") {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let relative_dir = path
+                .parent()
+                .and_then(|p| p.strip_prefix(root).ok())
+                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                .filter(|s| !s.is_empty());
+            let path_str = path.to_string_lossy().into_owned();
+            let sidecar_subtitle = crate::models::find_sidecar_subtitle(&path_str);
+            out.push(FolderVideoItem {
+                path: path_str,
+                name,
+                size_bytes,
+                relative_dir,
+                sidecar_subtitle,
+            });
         }
-        let Some(ext_str) = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-        else {
-            continue;
-        };
-        if !matches!(ext_str.as_str(), "mp4" | "mov" | "mkv" | "avi" | "webm") {
-            continue;
-        }
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        if stem.ends_with("_dubbed_km") {
-            continue;
-        }
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_string();
-        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-        videos.push(FolderVideoItem {
-            path: path.to_string_lossy().into_owned(),
-            name,
-            size_bytes,
-        });
+        Ok(())
     }
 
-    videos.sort_by(|a, b| crate::models::compare_episode_names(&a.name, &b.name));
+    let mut videos = Vec::new();
+    walk_dir(dir, dir, recursive, 0, &mut videos)?;
+
+    videos.sort_by(|a, b| {
+        crate::models::compare_episode_names(
+            a.relative_dir.as_deref().unwrap_or(""),
+            b.relative_dir.as_deref().unwrap_or(""),
+        )
+        .then_with(|| crate::models::compare_episode_names(&a.name, &b.name))
+    });
     Ok(videos)
 }
 
@@ -1605,6 +1719,42 @@ pub fn relaunch_application(executable_path: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn open_folder_in_file_manager(dir_path: &str) -> Result<(), String> {
+    let target = Path::new(dir_path);
+    let dir = if target.is_dir() {
+        target
+    } else {
+        target.parent().unwrap_or(target)
+    };
+    if !dir.exists() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("Failed to open Explorer: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("Failed to open Finder: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("Failed to open file manager: {e}"))?;
+        Ok(())
+    }
+}
+
 pub fn reveal_in_file_manager(path: &str) -> Result<(), String> {
     let target = Path::new(path);
     #[cfg(target_os = "windows")]
@@ -1696,6 +1846,7 @@ mod tests {
             output_path: Some("/tmp/out.mp4".into()),
             mode: Some("prepare".into()),
             translated_json_path: None,
+            subtitle_input: Some("/tmp/in.srt".into()),
             asr_backend: "local".into(),
             asr_model: "base".into(),
             asr_base_url: None,
@@ -1734,5 +1885,42 @@ mod tests {
         assert!(args.contains(&"--normalize-dub".to_string()));
         assert!(args.contains(&"--burn-subtitles".to_string()));
         assert!(args.contains(&"capcut".to_string()));
+        assert!(args.contains(&"--subtitle-input".to_string()));
+        assert!(args.contains(&"/tmp/in.srt".to_string()));
+    }
+
+    #[test]
+    fn scans_folder_recursively_with_sidecars_and_extra_formats() {
+        let tmp = std::env::temp_dir().join(format!(
+            "khmer_dub_scan_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let s1 = tmp.join("Season 1");
+        let s2 = tmp.join("Season 2");
+        std::fs::create_dir_all(&s1).unwrap();
+        std::fs::create_dir_all(&s2).unwrap();
+
+        std::fs::write(tmp.join("EP00.ts"), b"v").unwrap();
+        std::fs::write(s1.join("EP02.mp4"), b"v").unwrap();
+        std::fs::write(s1.join("EP02.srt"), b"1\n").unwrap();
+        std::fs::write(s1.join("EP02_dubbed_km.mp4"), b"v").unwrap();
+        std::fs::write(s2.join("EP01.m4v"), b"v").unwrap();
+
+        let top_only = list_folder_videos_opts(&tmp.to_string_lossy(), false).unwrap();
+        assert_eq!(top_only.len(), 1);
+        assert_eq!(top_only[0].name, "EP00.ts");
+        assert!(top_only[0].relative_dir.is_none());
+
+        let rec = list_folder_videos_opts(&tmp.to_string_lossy(), true).unwrap();
+        assert_eq!(rec.len(), 3);
+        assert_eq!(rec[0].name, "EP00.ts");
+        assert_eq!(rec[1].name, "EP02.mp4");
+        assert_eq!(rec[1].relative_dir.as_deref(), Some("Season 1"));
+        assert!(rec[1].sidecar_subtitle.as_deref().is_some_and(|s| s.ends_with("EP02.srt")));
+        assert_eq!(rec[2].name, "EP01.m4v");
+        assert_eq!(rec[2].relative_dir.as_deref(), Some("Season 2"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -267,8 +267,19 @@ pub struct StudioApp {
     pub batch_queue: Vec<BatchQueueItem>,
     pub batch_mode: String,
     pub batch_output_dir: String,
+    pub batch_include_subfolders: bool,
+    pub batch_skip_existing: bool,
+    pub batch_use_sidecars: bool,
+    pub batch_auto_retry: bool,
+    pub batch_per_episode_auto_voices: bool,
+    pub batch_filter: BatchFilter,
     pub batch_running: bool,
     pub batch_stop: Arc<AtomicBool>,
+    pub batch_cancel_now: Arc<AtomicBool>,
+    pub batch_started_at: Option<Instant>,
+    pub batch_item_started_at: Option<Instant>,
+    pub batch_item_elapsed_sec: u64,
+    pub batch_active_item_id: Option<String>,
 
     // Native GStreamer Video / Audio
     pub video_player: VideoPlayer,
@@ -344,6 +355,7 @@ impl StudioApp {
         let voice_profiles = storage.load_voice_profiles();
         let recent_sessions = storage.load_recent_sessions();
         let skipped_update_version = storage.load_skipped_update();
+        let batch_state = storage.load_batch_queue();
 
         apply_studio_theme(theme, Some(window), cx);
 
@@ -634,11 +646,22 @@ impl StudioApp {
             glossary_entries,
             llm_config,
             llm_health: HashMap::new(),
-            batch_queue: Vec::new(),
-            batch_mode: "full".to_string(),
-            batch_output_dir: String::new(),
+            batch_queue: batch_state.items,
+            batch_mode: batch_state.mode,
+            batch_output_dir: batch_state.output_dir,
+            batch_include_subfolders: batch_state.include_subfolders,
+            batch_skip_existing: batch_state.skip_existing,
+            batch_use_sidecars: batch_state.use_sidecar_subtitles,
+            batch_auto_retry: batch_state.auto_retry,
+            batch_per_episode_auto_voices: batch_state.per_episode_auto_voices,
+            batch_filter: BatchFilter::All,
             batch_running: false,
             batch_stop: Arc::new(AtomicBool::new(false)),
+            batch_cancel_now: Arc::new(AtomicBool::new(false)),
+            batch_started_at: None,
+            batch_item_started_at: None,
+            batch_item_elapsed_sec: 0,
+            batch_active_item_id: None,
             video_player: VideoPlayer::new(),
             audio_player: AudioPreviewPlayer::new(),
             current_frame: None,
@@ -887,6 +910,41 @@ impl StudioApp {
         if self.running {
             return;
         }
+        // Dropping a folder imports it straight into the Batch Queue
+        if let Some(dir) = paths.iter().find(|p| p.is_dir()) {
+            if !self.batch_running {
+                let folder_str = dir.to_string_lossy().into_owned();
+                self.import_batch_folder_from_path(folder_str, true, cx);
+            }
+            return;
+        }
+
+        // Dropping multiple videos (or any video while Batch drawer is open) queues them
+        let video_paths: Vec<&PathBuf> = paths
+            .iter()
+            .filter(|p| p.is_file() && is_supported_video_path(p))
+            .collect();
+        if video_paths.len() > 1 || (self.show_batch_drawer && !video_paths.is_empty()) {
+            if !self.batch_running {
+                let items: Vec<FolderVideoItem> = video_paths
+                    .into_iter()
+                    .map(|p| {
+                        let path_str = p.to_string_lossy().into_owned();
+                        FolderVideoItem {
+                            name: get_base_name(&path_str),
+                            size_bytes: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
+                            relative_dir: None,
+                            sidecar_subtitle: find_sidecar_subtitle(&path_str),
+                            path: path_str,
+                        }
+                    })
+                    .collect();
+                self.show_batch_drawer = true;
+                self.enqueue_batch_videos(items, cx);
+            }
+            return;
+        }
+
         for path in paths {
             let path_str = path.to_string_lossy().into_owned();
             let lower = path_str.to_ascii_lowercase();
@@ -899,13 +957,7 @@ impl StudioApp {
             } else if lower.ends_with(".srt") || lower.ends_with(".vtt") || lower.ends_with(".ass") {
                 self.run_import_subtitle_file(path_str, cx);
                 return;
-            } else if lower.ends_with(".mp4")
-                || lower.ends_with(".mov")
-                || lower.ends_with(".mkv")
-                || lower.ends_with(".avi")
-                || lower.ends_with(".webm")
-                || lower.ends_with(".m4v")
-            {
+            } else if is_supported_video_path(path) {
                 self.open_video_file(path_str, cx);
                 return;
             }
@@ -1046,12 +1098,21 @@ impl StudioApp {
                             }
                         }
 
-                        // Update elapsed pipeline timer
+                        // Update elapsed pipeline & batch timers
                         if let Some(started) = app.run_started_at {
-                            if app.running || app.retranslating {
+                            if app.running || app.retranslating || app.batch_running {
                                 let elapsed = started.elapsed().as_secs();
                                 if elapsed != app.run_elapsed_sec {
                                     app.run_elapsed_sec = elapsed;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if app.batch_running {
+                            if let Some(item_started) = app.batch_item_started_at {
+                                let elapsed = item_started.elapsed().as_secs();
+                                if elapsed != app.batch_item_elapsed_sec {
+                                    app.batch_item_elapsed_sec = elapsed;
                                     changed = true;
                                 }
                             }
@@ -2200,6 +2261,7 @@ impl StudioApp {
             output_path,
             mode: Some(mode.to_string()),
             translated_json_path,
+            subtitle_input: None,
             asr_backend: self.asr_backend.as_str().to_string(),
             asr_model,
             asr_base_url,
@@ -3351,6 +3413,173 @@ impl StudioApp {
 
     // ---- Batch Queue ----
 
+    pub fn save_batch_queue_state(&self) {
+        let state = BatchQueueState {
+            items: self.batch_queue.clone(),
+            mode: self.batch_mode.clone(),
+            output_dir: self.batch_output_dir.clone(),
+            include_subfolders: self.batch_include_subfolders,
+            skip_existing: self.batch_skip_existing,
+            use_sidecar_subtitles: self.batch_use_sidecars,
+            auto_retry: self.batch_auto_retry,
+            per_episode_auto_voices: self.batch_per_episode_auto_voices,
+        };
+        self.storage.save_batch_queue(&state);
+    }
+
+    pub fn rebuild_batch_output_paths(&mut self) {
+        let out_dir = (!self.batch_output_dir.trim().is_empty())
+            .then(|| self.batch_output_dir.as_str());
+        for item in &mut self.batch_queue {
+            item.output_path = build_dub_output_path_with_rel(
+                &item.video_path,
+                out_dir,
+                item.relative_dir.as_deref(),
+            );
+        }
+    }
+
+    pub fn sync_batch_existing_statuses(&mut self) {
+        let mode = self.batch_mode.clone();
+        let skip = self.batch_skip_existing;
+        for item in &mut self.batch_queue {
+            if item.translated_json.is_none() {
+                item.translated_json = find_prepared_translated_json(&item.video_path, None);
+            }
+            match item.status {
+                BatchItemStatus::Pending if skip && batch_item_has_existing_output(item, &mode) => {
+                    item.status = BatchItemStatus::Skipped;
+                    item.error = None;
+                }
+                BatchItemStatus::Skipped
+                    if !skip || !batch_item_has_existing_output(item, &mode) =>
+                {
+                    item.status = BatchItemStatus::Pending;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn set_batch_mode(&mut self, mode: &str, cx: &mut Context<Self>) {
+        if self.batch_running {
+            return;
+        }
+        self.batch_mode = mode.to_string();
+        self.sync_batch_existing_statuses();
+        self.save_batch_queue_state();
+        cx.notify();
+    }
+
+    pub fn move_batch_item(&mut self, id: &str, delta: isize, cx: &mut Context<Self>) {
+        if self.batch_running {
+            return;
+        }
+        let Some(pos) = self.batch_queue.iter().position(|x| x.id == id) else {
+            return;
+        };
+        let target = pos as isize + delta;
+        if target < 0 || (target as usize) >= self.batch_queue.len() {
+            return;
+        }
+        self.batch_queue.swap(pos, target as usize);
+        self.save_batch_queue_state();
+        cx.notify();
+    }
+
+    pub fn toggle_batch_item_enabled(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(item) = self.batch_queue.iter_mut().find(|x| x.id == id) {
+            if item.status == BatchItemStatus::Running {
+                return;
+            }
+            item.enabled = !item.enabled;
+            self.save_batch_queue_state();
+            cx.notify();
+        }
+    }
+
+    pub fn open_batch_output_folder(&mut self, cx: &mut Context<Self>) {
+        let target = if !self.batch_output_dir.trim().is_empty() {
+            self.batch_output_dir.clone()
+        } else if let Some(first) = self.batch_queue.first() {
+            first.output_path.clone()
+        } else {
+            return;
+        };
+        if let Err(e) = backend::open_folder_in_file_manager(&target) {
+            self.error_msg = e;
+            cx.notify();
+        }
+    }
+
+    fn build_batch_dubbing_options(
+        &self,
+        mode: &str,
+        item: &BatchQueueItem,
+    ) -> Result<DubbingOptions, String> {
+        let mut opts = self.build_dubbing_options(
+            mode,
+            Some(item.video_path.clone()),
+            Some(item.output_path.clone()),
+        );
+        // Prevent single-editor SPEAKER_00 overrides from leaking across different episodes
+        if self.batch_per_episode_auto_voices {
+            opts.speaker_voices = None;
+        }
+        if mode == "render" {
+            let prepared = find_prepared_translated_json(
+                &item.video_path,
+                item.translated_json.as_deref(),
+            )
+            .ok_or_else(|| {
+                format!(
+                    "No prepared script (*_translated_km.json) found for '{}' — run Prepare (M1–M2) first.",
+                    item.name
+                )
+            })?;
+            opts.translated_json_path = Some(prepared);
+        } else {
+            opts.translated_json_path = None;
+            if self.batch_use_sidecars {
+                let sidecar = item
+                    .sidecar_subtitle
+                    .as_deref()
+                    .filter(|p| std::path::Path::new(p).is_file())
+                    .map(str::to_string)
+                    .or_else(|| find_sidecar_subtitle(&item.video_path));
+                opts.subtitle_input = sidecar;
+            }
+        }
+        Ok(opts)
+    }
+
+    pub fn import_batch_folder_from_path(
+        &mut self,
+        folder_str: String,
+        open_drawer: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let recursive = self.batch_include_subfolders;
+        if open_drawer {
+            self.show_batch_drawer = true;
+            cx.notify();
+        }
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { backend::list_folder_videos_opts(&folder_str, recursive) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(videos) => app.enqueue_batch_videos(videos, cx),
+                    Err(e) => app.error_msg = e,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn import_batch_folder(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -3362,16 +3591,8 @@ impl StudioApp {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if let Some(folder) = paths.into_iter().next() {
                     let folder_str = folder.to_string_lossy().into_owned();
-                    let res = cx
-                        .background_executor()
-                        .spawn(async move { backend::list_folder_videos(&folder_str) })
-                        .await;
                     let _ = this.update(cx, |app, cx| {
-                        match res {
-                            Ok(videos) => app.enqueue_batch_videos(videos, cx),
-                            Err(e) => app.error_msg = e,
-                        }
-                        cx.notify();
+                        app.import_batch_folder_from_path(folder_str, false, cx);
                     });
                 }
             }
@@ -3390,10 +3611,16 @@ impl StudioApp {
             if let Ok(Ok(Some(paths))) = rx.await {
                 let items: Vec<FolderVideoItem> = paths
                     .into_iter()
-                    .map(|p| FolderVideoItem {
-                        name: get_base_name(&p.to_string_lossy()),
-                        size_bytes: std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0),
-                        path: p.to_string_lossy().into_owned(),
+                    .filter(|p| p.is_file() && is_supported_video_path(p))
+                    .map(|p| {
+                        let path_str = p.to_string_lossy().into_owned();
+                        FolderVideoItem {
+                            name: get_base_name(&path_str),
+                            size_bytes: std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0),
+                            relative_dir: None,
+                            sidecar_subtitle: find_sidecar_subtitle(&path_str),
+                            path: path_str,
+                        }
                     })
                     .collect();
                 let _ = this.update(cx, |app, cx| app.enqueue_batch_videos(items, cx));
@@ -3408,26 +3635,58 @@ impl StudioApp {
             .iter()
             .map(|i| i.video_path.clone())
             .collect();
-        let out_dir = (!self.batch_output_dir.trim().is_empty()).then(|| self.batch_output_dir.as_str());
+        let out_dir =
+            (!self.batch_output_dir.trim().is_empty()).then(|| self.batch_output_dir.as_str());
+        let mode = self.batch_mode.clone();
+        let skip_existing = self.batch_skip_existing;
+        let had_items = !self.batch_queue.is_empty();
+
         for v in videos {
             if existing.contains(&v.path) {
                 continue;
             }
-            let out = build_dub_output_path(&v.path, out_dir);
-            self.batch_queue.push(BatchQueueItem {
-                id: format!("ep-{}-{}", chrono::Utc::now().timestamp_millis(), self.batch_queue.len()),
+            let out = build_dub_output_path_with_rel(&v.path, out_dir, v.relative_dir.as_deref());
+            let prepared = find_prepared_translated_json(&v.path, None);
+            let sidecar = v.sidecar_subtitle.or_else(|| find_sidecar_subtitle(&v.path));
+            let mut item = BatchQueueItem {
+                id: format!(
+                    "ep-{}-{}",
+                    chrono::Utc::now().timestamp_millis(),
+                    self.batch_queue.len()
+                ),
                 video_path: v.path,
                 output_path: out,
                 name: v.name,
+                relative_dir: v.relative_dir,
                 size_bytes: Some(v.size_bytes),
                 status: BatchItemStatus::Pending,
+                enabled: true,
                 error: None,
-                translated_json: None,
+                translated_json: prepared,
                 subtitles_path: None,
+                sidecar_subtitle: sidecar,
+                elapsed_secs: None,
+                current_step: 0,
+                stage_label: None,
+                stage_detail: None,
+                sub_fraction: None,
+            };
+            if skip_existing && batch_item_has_existing_output(&item, &mode) {
+                item.status = BatchItemStatus::Skipped;
+            }
+            self.batch_queue.push(item);
+        }
+        // Only auto-sort when importing into a fresh queue so manual Up/Down order is preserved
+        if !had_items {
+            self.batch_queue.sort_by(|a, b| {
+                compare_episode_names(
+                    a.relative_dir.as_deref().unwrap_or(""),
+                    b.relative_dir.as_deref().unwrap_or(""),
+                )
+                .then_with(|| compare_episode_names(&a.name, &b.name))
             });
         }
-        self.batch_queue
-            .sort_by(|a, b| compare_episode_names(&a.name, &b.name));
+        self.save_batch_queue_state();
         cx.notify();
     }
 
@@ -3443,10 +3702,10 @@ impl StudioApp {
                 if let Some(dir) = paths.into_iter().next() {
                     let dir_str = dir.to_string_lossy().into_owned();
                     let _ = this.update(cx, |app, cx| {
-                        app.batch_output_dir = dir_str.clone();
-                        for item in &mut app.batch_queue {
-                            item.output_path = build_dub_output_path(&item.video_path, Some(&dir_str));
-                        }
+                        app.batch_output_dir = dir_str;
+                        app.rebuild_batch_output_paths();
+                        app.sync_batch_existing_statuses();
+                        app.save_batch_queue_state();
                         cx.notify();
                     });
                 }
@@ -3455,79 +3714,429 @@ impl StudioApp {
         .detach();
     }
 
+    pub fn cancel_batch_now(&mut self, cx: &mut Context<Self>) {
+        if !self.batch_running {
+            return;
+        }
+        self.batch_stop.store(true, Ordering::Release);
+        self.batch_cancel_now.store(true, Ordering::Release);
+        self.status_label = "Cancelling current batch episode…".to_string();
+        self.logs
+            .push("[batch] Cancelling active episode immediately…".to_string());
+        cx.notify();
+    }
+
     pub fn start_batch(&mut self, cx: &mut Context<Self>) {
         if self.batch_running || self.running {
             return;
         }
+        self.sync_batch_existing_statuses();
+        let runnable = self
+            .batch_queue
+            .iter()
+            .filter(|i| i.enabled && i.status == BatchItemStatus::Pending)
+            .count();
+        if runnable == 0 {
+            self.save_batch_queue_state();
+            cx.notify();
+            return;
+        }
+
         self.batch_running = true;
         self.batch_stop.store(false, Ordering::Release);
+        self.batch_cancel_now.store(false, Ordering::Release);
+        self.batch_started_at = Some(Instant::now());
+        self.batch_item_started_at = None;
+        self.batch_item_elapsed_sec = 0;
+        self.batch_active_item_id = None;
+        self.run_started_at = Some(Instant::now());
+        self.run_elapsed_sec = 0;
+        self.live_stage_detail = None;
+        self.live_sub_fraction = None;
+        self.error_msg.clear();
+
         let stop_flag = Arc::clone(&self.batch_stop);
+        let cancel_now_flag = Arc::clone(&self.batch_cancel_now);
         let mode = self.batch_mode.clone();
+        self.logs.push(format!(
+            "=== Starting batch queue ({runnable} episode(s), mode: {mode}) ==="
+        ));
+        self.save_batch_queue_state();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
+            let mut processed_in_run: usize = 0;
             loop {
-                if stop_flag.load(Ordering::Acquire) {
+                if stop_flag.load(Ordering::Acquire) || cancel_now_flag.load(Ordering::Acquire) {
                     break;
                 }
-                let next_job = this
+
+                // Pick the next enabled Pending episode, handling Skip Existing & option building
+                enum NextBatchAction {
+                    Run {
+                        item_id: String,
+                        item_name: String,
+                        ep_index: usize,
+                        total_count: usize,
+                        opts: DubbingOptions,
+                        auto_retry: bool,
+                    },
+                    Continue,
+                    Finish,
+                }
+
+                let action = this
                     .update(cx, |app, cx| {
-                        let idx = app
+                        let Some(idx) = app
                             .batch_queue
                             .iter()
-                            .position(|i| i.status == BatchItemStatus::Pending)?;
+                            .position(|i| i.enabled && i.status == BatchItemStatus::Pending)
+                        else {
+                            return NextBatchAction::Finish;
+                        };
+
+                        if app.batch_skip_existing
+                            && batch_item_has_existing_output(&app.batch_queue[idx], &mode)
+                        {
+                            app.batch_queue[idx].status = BatchItemStatus::Skipped;
+                            app.batch_queue[idx].error = None;
+                            app.save_batch_queue_state();
+                            cx.notify();
+                            return NextBatchAction::Continue;
+                        }
+
+                        let total_count = app.batch_queue.len();
+                        let item_snapshot = app.batch_queue[idx].clone();
+                        let opts = match app.build_batch_dubbing_options(&mode, &item_snapshot) {
+                            Ok(o) => o,
+                            Err(err) => {
+                                app.batch_queue[idx].status = BatchItemStatus::Error;
+                                app.batch_queue[idx].error = Some(err.clone());
+                                app.logs.push(format!(
+                                    "[batch] Skipped '{}': {err}",
+                                    item_snapshot.name
+                                ));
+                                app.save_batch_queue_state();
+                                cx.notify();
+                                return NextBatchAction::Continue;
+                            }
+                        };
+
+                        let init_step = if mode == "render" { 3 } else { 1 };
+                        let init_label = match mode.as_str() {
+                            "prepare" => "Transcribing & translating…".to_string(),
+                            "render" => "Synthesizing Khmer speech…".to_string(),
+                            _ => "Starting pipeline…".to_string(),
+                        };
+
                         app.batch_queue[idx].status = BatchItemStatus::Running;
                         app.batch_queue[idx].error = None;
-                        let item = app.batch_queue[idx].clone();
-                        let opts = app.build_dubbing_options(
-                            &mode,
-                            Some(item.video_path.clone()),
-                            Some(item.output_path.clone()),
-                        );
-                        app.status_label = format!("Batch: {}", item.name);
-                        cx.notify();
-                        Some((item.id, opts))
-                    })
-                    .ok()
-                    .flatten();
+                        app.batch_queue[idx].current_step = init_step;
+                        app.batch_queue[idx].stage_label = Some(init_label);
+                        app.batch_queue[idx].stage_detail = None;
+                        app.batch_queue[idx].sub_fraction = None;
 
-                let Some((item_id, opts)) = next_job else {
-                    break;
+                        app.batch_active_item_id = Some(item_snapshot.id.clone());
+                        app.batch_item_started_at = Some(Instant::now());
+                        app.batch_item_elapsed_sec = 0;
+                        app.current_step = init_step;
+                        app.live_stage_detail = None;
+                        app.live_sub_fraction = None;
+                        app.status_label = format!(
+                            "Batch [{}/{}]: {}",
+                            idx + 1,
+                            total_count,
+                            item_snapshot.name
+                        );
+
+                        if let Some(ref sub) = opts.subtitle_input {
+                            app.logs.push(format!(
+                                "--- Batch [{}/{}]: {} (using sidecar {}) ---",
+                                idx + 1,
+                                total_count,
+                                item_snapshot.name,
+                                get_base_name(sub)
+                            ));
+                        } else {
+                            app.logs.push(format!(
+                                "--- Batch [{}/{}]: {} ---",
+                                idx + 1,
+                                total_count,
+                                item_snapshot.name
+                            ));
+                        }
+                        cx.notify();
+
+                        NextBatchAction::Run {
+                            item_id: item_snapshot.id,
+                            item_name: item_snapshot.name,
+                            ep_index: idx + 1,
+                            total_count,
+                            opts,
+                            auto_retry: app.batch_auto_retry,
+                        }
+                    })
+                    .unwrap_or(NextBatchAction::Finish);
+
+                let (item_id, item_name, ep_index, total_count, opts, auto_retry) = match action {
+                    NextBatchAction::Run {
+                        item_id,
+                        item_name,
+                        ep_index,
+                        total_count,
+                        opts,
+                        auto_retry,
+                    } => (item_id, item_name, ep_index, total_count, opts, auto_retry),
+                    NextBatchAction::Continue => continue,
+                    NextBatchAction::Finish => break,
                 };
 
-                let res = cx
-                    .background_executor()
-                    .spawn(async move { backend::execute_pipeline(opts, |_| {}) })
-                    .await;
+                let item_started = Instant::now();
+                let mut final_res: Result<PipelineResult, String> =
+                    Err("Batch run interrupted".to_string());
+                let max_attempts: usize = if auto_retry { 2 } else { 1 };
 
-                let alive = this
-                    .update(cx, |app, cx| {
-                        if let Some(item) = app.batch_queue.iter_mut().find(|i| i.id == item_id) {
-                            match res {
-                                Ok(r) => {
-                                    item.status = BatchItemStatus::Done;
-                                    item.translated_json = r.translated_json;
-                                    item.subtitles_path = r.subtitles_path;
-                                    if let Some(v) = r.output_video {
-                                        item.output_path = v;
-                                    }
-                                }
-                                Err(e) => {
-                                    item.status = BatchItemStatus::Error;
-                                    item.error = Some(e);
+                for attempt in 0..max_attempts {
+                    if cancel_now_flag.load(Ordering::Acquire) {
+                        final_res = Err("Cancelled by user".to_string());
+                        break;
+                    }
+                    let (tx, rx) = std::sync::mpsc::channel::<PipelineEvent>();
+                    let opts_attempt = opts.clone();
+                    let cancel_for_bg = Arc::clone(&cancel_now_flag);
+                    let mut bg = Some(cx.background_executor().spawn(async move {
+                        backend::execute_pipeline_cancellable(
+                            opts_attempt,
+                            Some(cancel_for_bg),
+                            move |ev| {
+                                let _ = tx.send(ev);
+                            },
+                        )
+                    }));
+
+                    let attempt_res = loop {
+                        let mut drained = Vec::new();
+                        let mut disconnected = false;
+                        loop {
+                            match rx.try_recv() {
+                                Ok(ev) => drained.push(ev),
+                                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                    disconnected = true;
+                                    break;
                                 }
                             }
                         }
+
+                        if !drained.is_empty() {
+                            let item_id_ev = item_id.clone();
+                            let item_name_ev = item_name.clone();
+                            let alive = this
+                                .update(cx, |app, cx| {
+                                    for ev in drained {
+                                        match ev {
+                                            PipelineEvent::Log(line) => {
+                                                app.push_pipeline_log(line);
+                                                if let Some(it) = app
+                                                    .batch_queue
+                                                    .iter_mut()
+                                                    .find(|i| i.id == item_id_ev)
+                                                {
+                                                    it.stage_detail = app.live_stage_detail.clone();
+                                                    it.sub_fraction = app.live_sub_fraction;
+                                                }
+                                            }
+                                            PipelineEvent::Stage(st) => {
+                                                app.current_step = st.step;
+                                                app.status_label = format!(
+                                                    "Batch [{ep_index}/{total_count}] {item_name_ev} — {}",
+                                                    st.label
+                                                );
+                                                app.live_stage_detail = None;
+                                                app.live_sub_fraction = None;
+                                                if let Some(it) = app
+                                                    .batch_queue
+                                                    .iter_mut()
+                                                    .find(|i| i.id == item_id_ev)
+                                                {
+                                                    it.current_step = st.step;
+                                                    it.stage_label = Some(st.label);
+                                                    it.stage_detail = None;
+                                                    it.sub_fraction = None;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    cx.notify();
+                                })
+                                .is_ok();
+                            if !alive {
+                                cancel_now_flag.store(true, Ordering::Release);
+                                break Err("Window closed".to_string());
+                            }
+                        }
+
+                        if disconnected {
+                            break bg.take().unwrap().await;
+                        }
+
+                        cx.background_executor()
+                            .timer(Duration::from_millis(80))
+                            .await;
+                    };
+
+                    match attempt_res {
+                        Ok(r) => {
+                            final_res = Ok(r);
+                            break;
+                        }
+                        Err(e) => {
+                            let can_retry = attempt + 1 < max_attempts
+                                && !cancel_now_flag.load(Ordering::Acquire)
+                                && !stop_flag.load(Ordering::Acquire)
+                                && is_transient_batch_error(&e);
+                            if can_retry {
+                                let item_id_r = item_id.clone();
+                                let item_name_r = item_name.clone();
+                                let err_preview = e.lines().next().unwrap_or(&e).to_string();
+                                let _ = this.update(cx, |app, cx| {
+                                    app.logs.push(format!(
+                                        "[batch] Transient error on '{item_name_r}' ({err_preview}) — retrying once in 4s…"
+                                    ));
+                                    if let Some(it) =
+                                        app.batch_queue.iter_mut().find(|i| i.id == item_id_r)
+                                    {
+                                        it.stage_label =
+                                            Some("Transient error — retrying in 4s…".to_string());
+                                        it.stage_detail = None;
+                                        it.sub_fraction = None;
+                                    }
+                                    cx.notify();
+                                });
+                                for _ in 0..20 {
+                                    if cancel_now_flag.load(Ordering::Acquire)
+                                        || stop_flag.load(Ordering::Acquire)
+                                    {
+                                        break;
+                                    }
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(200))
+                                        .await;
+                                }
+                                continue;
+                            }
+                            final_res = Err(e);
+                            break;
+                        }
+                    }
+                }
+
+                let item_elapsed = item_started.elapsed().as_secs().max(1);
+                let cancelled = cancel_now_flag.load(Ordering::Acquire);
+                processed_in_run += 1;
+
+                let alive = this
+                    .update(cx, |app, cx| {
+                        app.batch_active_item_id = None;
+                        app.batch_item_started_at = None;
+                        app.batch_item_elapsed_sec = 0;
+                        if let Some(item) = app.batch_queue.iter_mut().find(|i| i.id == item_id) {
+                            item.stage_label = None;
+                            item.stage_detail = None;
+                            item.sub_fraction = None;
+                            if cancelled {
+                                item.status = BatchItemStatus::Pending;
+                                item.error = None;
+                                item.current_step = 0;
+                            } else {
+                                match final_res {
+                                    Ok(r) => {
+                                        item.status = BatchItemStatus::Done;
+                                        item.error = None;
+                                        item.current_step = 4;
+                                        item.elapsed_secs = Some(item_elapsed);
+                                        if r.translated_json.is_some() {
+                                            item.translated_json = r.translated_json;
+                                        }
+                                        if r.subtitles_path.is_some() {
+                                            item.subtitles_path = r.subtitles_path;
+                                        }
+                                        if let Some(v) = r.output_video {
+                                            item.output_path = v;
+                                        }
+                                        app.logs.push(format!(
+                                            "[batch] Done '{}' in {}",
+                                            item.name,
+                                            format_elapsed_sec(item_elapsed)
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        item.status = BatchItemStatus::Error;
+                                        item.error = Some(e.clone());
+                                        item.elapsed_secs = Some(item_elapsed);
+                                        app.logs.push(format!(
+                                            "[batch] Failed '{}': {e}",
+                                            item.name
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        app.save_batch_queue_state();
                         cx.notify();
                     })
                     .is_ok();
-                if !alive {
+                if !alive || cancelled {
                     break;
                 }
             }
+
             let _ = this.update(cx, |app, cx| {
+                let total_elapsed = app
+                    .batch_started_at
+                    .map(|t| t.elapsed().as_secs())
+                    .unwrap_or(0);
+                let cancelled = cancel_now_flag.load(Ordering::Acquire);
+                let stopped = stop_flag.load(Ordering::Acquire);
+                let done_cnt = app
+                    .batch_queue
+                    .iter()
+                    .filter(|i| i.status == BatchItemStatus::Done)
+                    .count();
+                let err_cnt = app
+                    .batch_queue
+                    .iter()
+                    .filter(|i| i.status == BatchItemStatus::Error)
+                    .count();
+
                 app.batch_running = false;
-                app.status_label = "Batch queue finished".to_string();
+                app.batch_active_item_id = None;
+                app.batch_started_at = None;
+                app.batch_item_started_at = None;
+                app.batch_item_elapsed_sec = 0;
+                app.run_started_at = None;
+                app.live_stage_detail = None;
+                app.live_sub_fraction = None;
+
+                app.status_label = if cancelled {
+                    "Batch cancelled".to_string()
+                } else if stopped {
+                    format!("Batch paused ({done_cnt} done · {err_cnt} failed)")
+                } else if err_cnt > 0 {
+                    format!(
+                        "Batch done: {done_cnt} done · {err_cnt} failed ({})",
+                        format_elapsed_sec(total_elapsed)
+                    )
+                } else if processed_in_run > 0 {
+                    format!(
+                        "Batch finished: {done_cnt} done ({})",
+                        format_elapsed_sec(total_elapsed)
+                    )
+                } else {
+                    "Batch queue finished".to_string()
+                };
+                app.logs.push(format!("=== {} ===", app.status_label));
+                app.save_batch_queue_state();
                 cx.notify();
             });
         })

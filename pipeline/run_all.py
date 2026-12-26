@@ -268,6 +268,7 @@ def _run_render(
         raise RuntimeError(f"TTS stage failed: {reports}")
 
     exported_sub_path: Path | None = None
+    resolved_output.parent.mkdir(parents=True, exist_ok=True)
     normalized_sub_style = (subtitle_style or "classic").strip().lower()
     if export_subtitles_fmt in {"srt", "vtt", "ass"}:
         exported_sub_path = export_subtitles(

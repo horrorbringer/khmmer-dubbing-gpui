@@ -41,6 +41,8 @@ pub struct DubbingOptions {
     pub output_path: Option<String>,
     pub mode: Option<String>,
     pub translated_json_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_input: Option<String>,
     pub asr_backend: String,
     pub asr_model: String,
     pub asr_base_url: Option<String>,

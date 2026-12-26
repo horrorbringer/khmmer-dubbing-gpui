@@ -2,8 +2,8 @@ use serde::{de::DeserializeOwned, Serialize};
 use std::path::PathBuf;
 
 use crate::models::{
-    AsrCloudConfigs, GlossaryEntry, LlmConfig, StudioSession, StudioToolDefaults, ThemeMode,
-    VoiceCastProfile,
+    AsrCloudConfigs, BatchItemStatus, BatchQueueState, GlossaryEntry, LlmConfig, StudioSession,
+    StudioToolDefaults, ThemeMode, VoiceCastProfile,
 };
 
 #[derive(Debug, Clone)]
@@ -106,6 +106,24 @@ impl StudioStorage {
     pub fn save_skipped_update(&self, version: &str) {
         self.save_json("skipped_update.json", &version);
     }
+
+    pub fn load_batch_queue(&self) -> BatchQueueState {
+        let mut state: BatchQueueState = self.load_json("batch_queue.json");
+        if !matches!(state.mode.as_str(), "full" | "prepare" | "render") {
+            state.mode = "full".to_string();
+        }
+        // Crash recovery: any episode stuck in Running from a closed session becomes Pending
+        for item in &mut state.items {
+            if item.status == BatchItemStatus::Running {
+                item.status = BatchItemStatus::Pending;
+            }
+        }
+        state
+    }
+
+    pub fn save_batch_queue(&self, state: &BatchQueueState) {
+        self.save_json("batch_queue.json", state);
+    }
 }
 
 #[cfg(test)]
@@ -133,6 +151,36 @@ mod tests {
         }];
         storage.save_glossary(&glossary);
         assert_eq!(storage.load_glossary(), glossary);
+
+        let mut bq = BatchQueueState::default();
+        bq.mode = "render".into();
+        bq.include_subfolders = true;
+        bq.items.push(crate::models::BatchQueueItem {
+            id: "ep-1".into(),
+            video_path: "/tmp/EP01.mp4".into(),
+            output_path: "/tmp/EP01_dubbed_km.mp4".into(),
+            name: "EP01.mp4".into(),
+            relative_dir: Some("Season 1".into()),
+            size_bytes: Some(1024),
+            status: BatchItemStatus::Running,
+            enabled: true,
+            error: None,
+            translated_json: None,
+            subtitles_path: None,
+            sidecar_subtitle: None,
+            elapsed_secs: None,
+            current_step: 2,
+            stage_label: None,
+            stage_detail: None,
+            sub_fraction: None,
+        });
+        storage.save_batch_queue(&bq);
+        let reloaded = storage.load_batch_queue();
+        assert_eq!(reloaded.mode, "render");
+        assert!(reloaded.include_subfolders);
+        assert_eq!(reloaded.items.len(), 1);
+        // Running item recovers to Pending across restarts
+        assert_eq!(reloaded.items[0].status, BatchItemStatus::Pending);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

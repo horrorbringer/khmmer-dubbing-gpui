@@ -866,7 +866,7 @@ impl StudioApp {
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.close_menu();
-                        this.run_pipeline("transcribe", cx);
+                        this.run_pipeline_fresh("transcribe", cx);
                     })),
                 )
             })
@@ -1104,12 +1104,53 @@ impl StudioApp {
         let seg = self.segments.get(idx)?;
         let rate = seg.rate.unwrap_or(0);
         let pitch = seg.pitch.unwrap_or(0);
+        let cur_emotion = seg
+            .emotion
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        let has_override = seg.rate.is_some() || seg.pitch.is_some() || !cur_emotion.is_empty();
+
+        let mut emotion_pills = div().flex().items_center().flex_wrap().gap(px(5.0));
+        for &(emo_id, emo_label, _) in EDGE_EMOTION_OPTIONS {
+            let active = cur_emotion.eq_ignore_ascii_case(emo_id);
+            let emo_owned = emo_id.to_string();
+            emotion_pills = emotion_pills.child(
+                studio_btn(
+                    SharedString::from(format!(
+                        "tune-emo-{}",
+                        if emo_id.is_empty() { "auto" } else { emo_id }
+                    )),
+                    emo_label,
+                    if active {
+                        PillVariant::PrimaryGhost
+                    } else {
+                        PillVariant::Default
+                    },
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(s) = this.segments.get_mut(idx) {
+                        s.emotion = if emo_owned.is_empty() {
+                            None
+                        } else {
+                            Some(emo_owned.clone())
+                        };
+                        this.preview_meta.remove(&idx);
+                        this.mark_script_dirty();
+                        cx.notify();
+                    }
+                })),
+            );
+        }
 
         Some(
             modal_shell(
                 "tune-modal",
-                360.0,
-                &format!("Line #{} Speech Tuning", idx + 1),
+                410.0,
+                &format!("Line #{} Emotion & Speech Tuning", idx + 1),
                 p,
                 cx.listener(|this, _, _, cx| {
                     this.tuning_row_idx = None;
@@ -1119,6 +1160,29 @@ impl StudioApp {
                     .flex()
                     .flex_col()
                     .gap(px(12.0))
+                    .when(self.tts_backend == "edge", |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_dim)
+                                        .child("EMOTION PRESET"),
+                                )
+                                .child(emotion_pills)
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(p.text_muted)
+                                        .child(edge_emotion_hint(Some(cur_emotion))),
+                                ),
+                        )
+                        .child(div().h(px(1.0)).bg(p.border))
+                    })
                     .child(
                         div()
                             .flex()
@@ -1139,6 +1203,7 @@ impl StudioApp {
                                                 if let Some(s) = this.segments.get_mut(idx) {
                                                     s.rate = Some((s.rate.unwrap_or(0) - 5).max(-30));
                                                     this.preview_meta.remove(&idx);
+                                                    this.mark_script_dirty();
                                                     cx.notify();
                                                 }
                                             })),
@@ -1149,6 +1214,7 @@ impl StudioApp {
                                                 if let Some(s) = this.segments.get_mut(idx) {
                                                     s.rate = Some((s.rate.unwrap_or(0) + 5).min(40));
                                                     this.preview_meta.remove(&idx);
+                                                    this.mark_script_dirty();
                                                     cx.notify();
                                                 }
                                             })),
@@ -1176,6 +1242,7 @@ impl StudioApp {
                                                     if let Some(s) = this.segments.get_mut(idx) {
                                                         s.pitch = Some((s.pitch.unwrap_or(0) - 2).max(-20));
                                                         this.preview_meta.remove(&idx);
+                                                        this.mark_script_dirty();
                                                         cx.notify();
                                                     }
                                                 })),
@@ -1186,6 +1253,7 @@ impl StudioApp {
                                                     if let Some(s) = this.segments.get_mut(idx) {
                                                         s.pitch = Some((s.pitch.unwrap_or(0) + 2).min(20));
                                                         this.preview_meta.remove(&idx);
+                                                        this.mark_script_dirty();
                                                         cx.notify();
                                                     }
                                                 })),
@@ -1199,12 +1267,14 @@ impl StudioApp {
                             .justify_between()
                             .gap(px(8.0))
                             .child(
-                                studio_btn("tune-reset", "Reset to 0", PillVariant::Default, rate == 0 && pitch == 0, p)
+                                studio_btn("tune-reset", "Reset to Auto", PillVariant::Default, !has_override, p)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(s) = this.segments.get_mut(idx) {
-                                            s.rate = Some(0);
-                                            s.pitch = Some(0);
+                                            s.rate = None;
+                                            s.pitch = None;
+                                            s.emotion = None;
                                             this.preview_meta.remove(&idx);
+                                            this.mark_script_dirty();
                                             cx.notify();
                                         }
                                     })),
@@ -2706,6 +2776,66 @@ impl StudioApp {
             }
         }
 
+        let is_dubbing_fit =
+            self.manual_translate_prompt_mode == ManualTranslatePromptMode::DubbingFit;
+        let mode_pills = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(5.0))
+                    .child(
+                        studio_btn(
+                            "mt-mode-full",
+                            "Full Meaning",
+                            if !is_dubbing_fit {
+                                PillVariant::PrimaryGhost
+                            } else {
+                                PillVariant::Default
+                            },
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.manual_translate_prompt_mode =
+                                ManualTranslatePromptMode::FullMeaning;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        studio_btn(
+                            "mt-mode-fit",
+                            "Timing-Aware (Dubbing Fit)",
+                            if is_dubbing_fit {
+                                PillVariant::PrimaryGhost
+                            } else {
+                                PillVariant::Default
+                            },
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.manual_translate_prompt_mode =
+                                ManualTranslatePromptMode::DubbingFit;
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(p.text_muted)
+                    .child(if is_dubbing_fit {
+                        "Preserves full meaning first, with soft (Xs) slot pacing hints (~14–18 Khmer chars/sec) for tighter dubbing sync."
+                    } else {
+                        "Preserves complete meaning & details — omits (Xs) duration tags so ChatGPT/Gemini/Claude won't over-shorten lines."
+                    }),
+            );
+
         let preview_lines: Vec<String> = self
             .segments
             .get(range_start..range_end)
@@ -2719,7 +2849,12 @@ impl StudioApp {
                 } else {
                     s.km_text.trim()
                 };
-                format!("[{}] {}", range_start + i + 1, txt)
+                if is_dubbing_fit {
+                    let dur = (s.end - s.start).max(0.2);
+                    format!("[{}] ({dur:.1}s) {txt}", range_start + i + 1)
+                } else {
+                    format!("[{}] {txt}", range_start + i + 1)
+                }
             })
             .collect();
 
@@ -2769,6 +2904,7 @@ impl StudioApp {
                             .text_color(p.text_dim)
                             .child("STEP 1 · COPY OR EXPORT FOR BROWSER (CHATGPT / GEMINI / CLAUDE)"),
                     )
+                    .child(mode_pills)
                     .child(batch_pills)
                     .when(!preview_lines.is_empty(), |d| {
                         d.child(

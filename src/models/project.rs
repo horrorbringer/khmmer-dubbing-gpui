@@ -149,6 +149,12 @@ impl KhmerDubProjectFile {
                     .and_then(|m| m.get("pitch"))
                     .and_then(|v| v.as_i64())
                     .map(|v| v as i32),
+                emotion: row
+                    .and_then(|m| m.get("emotion"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
             });
         }
 

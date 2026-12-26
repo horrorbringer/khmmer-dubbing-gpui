@@ -17,6 +17,36 @@ pub struct Segment {
     pub rate: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pitch: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emotion: Option<String>,
+}
+
+/// Curated per-line Edge TTS emotion presets: `(id, label, short_hint)`.
+pub const EDGE_EMOTION_OPTIONS: &[(&str, &str, &str)] = &[
+    ("", "Auto", "Follows original actor via Match Delivery"),
+    ("excited", "Excited", "+3Hz, +8% pace, bright lift"),
+    ("angry", "Angry", "+3Hz, +10% pace, punchy projection"),
+    ("sad", "Sad / Soft", "-3Hz, -8% pace, warm & gentle"),
+    ("whisper", "Whisper", "-2Hz, -8% pace, hushed intimate tone"),
+    ("serious", "Serious", "-4Hz, -5% pace, calm & grounded"),
+];
+
+pub fn edge_emotion_label(id: Option<&str>) -> &'static str {
+    let key = id.map(str::trim).unwrap_or("");
+    EDGE_EMOTION_OPTIONS
+        .iter()
+        .find(|(k, _, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, lbl, _)| *lbl)
+        .unwrap_or("Auto")
+}
+
+pub fn edge_emotion_hint(id: Option<&str>) -> &'static str {
+    let key = id.map(str::trim).unwrap_or("");
+    EDGE_EMOTION_OPTIONS
+        .iter()
+        .find(|(k, _, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, _, hint)| *hint)
+        .unwrap_or("Follows original actor via Match Delivery")
 }
 
 fn default_speaker() -> String {
@@ -368,6 +398,9 @@ pub fn merge_imported_subtitle_preserving_speakers(
             if seg.pitch.is_none() {
                 seg.pitch = ex.pitch;
             }
+            if seg.emotion.is_none() {
+                seg.emotion = ex.emotion.clone();
+            }
             preserved += 1;
         }
         merged.push(seg);
@@ -375,32 +408,119 @@ pub fn merge_imported_subtitle_preserving_speakers(
     (merged, preserved)
 }
 
+/// Prompt style for Manual Translate (Browser).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ManualTranslatePromptMode {
+    /// Prioritize complete, faithful meaning and nuance without duration-based shortening pressure.
+    #[default]
+    FullMeaning,
+    /// Preserve full meaning first while giving soft `(Xs)` dubbing slot pacing hints.
+    DubbingFit,
+}
+
 /// Build a ready-to-paste browser LLM prompt for manual translation of `segments[start_idx..end_idx]`.
-/// Includes each line's `(Xs)` video slot duration so the translated Khmer fits naturally at 1.0x speed.
+/// Defaults to preserving full meaning (`ManualTranslatePromptMode::FullMeaning`); `DubbingFit`
+/// adds soft `(Xs)` slot pacing hints while still keeping full meaning as the top priority.
 pub fn build_manual_translate_prompt(
     segments: &[Segment],
     start_idx: usize,
     end_idx: usize,
+    mode: ManualTranslatePromptMode,
+    glossary: &HashMap<String, String>,
 ) -> String {
     let lo = start_idx.min(segments.len());
     let hi = end_idx.min(segments.len());
-    let mut out = String::from(
-        "Translate each numbered dialogue line below into natural, conversational spoken Khmer for video dubbing.\n\
-         Rules:\n\
-         - Match the spoken duration shown in parentheses (e.g. 1.2s -> ~12–16 Khmer chars) so the Khmer voice syncs naturally with the video without rushing.\n\
-         - Keep the EXACT [number] prefix on every line (do NOT include the (Xs) duration in your output).\n\
-         - Use natural spoken Khmer phrasing (not stiff literal book translation), with clean Khmer punctuation (។ ? !).\n\
-         - Return ONLY the numbered Khmer lines, one line per number, with no extra commentary.\n\n",
-    );
+    let mut out = match mode {
+        ManualTranslatePromptMode::FullMeaning => String::from(
+            "Translate each numbered dialogue line below into natural, conversational spoken Khmer (ភាសាខ្មែរ) for video dubbing.\n\
+             Rules:\n\
+             - Preserve the FULL meaning, details, names, numbers, and emotional tone of every line. Do NOT summarize, omit clauses, or shorten lines at the expense of meaning.\n\
+             - Use natural spoken Cambodian Khmer phrasing (not stiff literal book translation), written strictly in Khmer script (never Thai/Lao), with clean Khmer punctuation (។ ? !).\n\
+             - Do NOT add parenthetical English/original-language glosses or repeat names in parentheses (e.g. write \"ជេស៊ីកា!\" instead of \"ជេស៊ីកា (Jessica)!\"), because every word will be spoken aloud by TTS.\n\
+             - Keep the EXACT [number] prefix on every line, one line per number.\n\
+             - Return ONLY the numbered Khmer lines, with no extra commentary.\n",
+        ),
+        ManualTranslatePromptMode::DubbingFit => String::from(
+            "Translate each numbered dialogue line below into natural, conversational spoken Khmer (ភាសាខ្មែរ) for video dubbing.\n\
+             Rules:\n\
+             - Preserve the FULL meaning, details, names, numbers, and emotional tone of every line. NEVER drop important details or distort meaning just to make a line shorter.\n\
+             - The duration in parentheses (e.g. 2.0s) is a soft dubbing-pacing hint (roughly ~14–18 Khmer chars/sec). When two phrasings carry the exact same meaning, prefer the tighter natural spoken one — without omitting information.\n\
+             - Use natural spoken Cambodian Khmer phrasing (not stiff literal book translation), written strictly in Khmer script (never Thai/Lao), with clean Khmer punctuation (។ ? !).\n\
+             - Do NOT add parenthetical English/original-language glosses or repeat names in parentheses (e.g. write \"ជេស៊ីកា!\" instead of \"ជេស៊ីកា (Jessica)!\"), because every word will be spoken aloud by TTS.\n\
+             - Keep the EXACT [number] prefix on every line (do NOT include the (Xs) duration in your output).\n\
+             - Return ONLY the numbered Khmer lines, one line per number, with no extra commentary.\n",
+        ),
+    };
+
+    // Include sorted glossary terms when configured so names/terminology stay consistent.
+    if !glossary.is_empty() {
+        let mut pairs: Vec<(&str, &str)> = glossary
+            .iter()
+            .filter_map(|(k, v)| {
+                let src = k.trim();
+                let dst = v.trim();
+                (!src.is_empty() && !dst.is_empty()).then_some((src, dst))
+            })
+            .collect();
+        if !pairs.is_empty() {
+            pairs.sort_by(|a, b| a.0.cmp(b.0));
+            out.push_str(
+                "\nGlossary (use these exact Khmer translations when these terms appear):\n",
+            );
+            for (src, dst) in pairs {
+                out.push_str(&format!("- {src} => {dst}\n"));
+            }
+        }
+    }
+
+    // For chunked batches (start_idx > 0), include up to 2 prior lines as unnumbered read-only
+    // context so pronouns and split sentences stay consistent across batch boundaries.
+    if lo > 0 && lo < hi {
+        let ctx_start = lo.saturating_sub(2);
+        let ctx_lines: Vec<String> = segments[ctx_start..lo]
+            .iter()
+            .filter_map(|seg| {
+                let src = seg.source_text.trim();
+                let km = seg.km_text.trim();
+                if !src.is_empty() && !km.is_empty() {
+                    Some(format!("- {src} => {km}"))
+                } else if !src.is_empty() {
+                    Some(format!("- {src}"))
+                } else if !km.is_empty() {
+                    Some(format!("- {km}"))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !ctx_lines.is_empty() {
+            out.push_str(
+                "\nPrevious context (for continuity only — do NOT translate or include in output):\n",
+            );
+            for ln in ctx_lines {
+                out.push_str(&ln);
+                out.push('\n');
+            }
+        }
+    }
+
+    out.push('\n');
     for (offset, seg) in segments[lo..hi].iter().enumerate() {
         let num = lo + offset + 1;
-        let dur = (seg.end - seg.start).max(0.2);
         let text = if !seg.source_text.trim().is_empty() {
             seg.source_text.trim()
         } else {
             seg.km_text.trim()
         };
-        out.push_str(&format!("[{num}] ({dur:.1}s) {text}\n"));
+        match mode {
+            ManualTranslatePromptMode::FullMeaning => {
+                out.push_str(&format!("[{num}] {text}\n"));
+            }
+            ManualTranslatePromptMode::DubbingFit => {
+                let dur = (seg.end - seg.start).max(0.2);
+                out.push_str(&format!("[{num}] ({dur:.1}s) {text}\n"));
+            }
+        }
     }
     out
 }
@@ -609,6 +729,7 @@ mod tests {
             km_text: km.into(),
             rate: None,
             pitch: None,
+            emotion: None,
         }
     }
 
@@ -660,6 +781,7 @@ mod tests {
                 km_text: "".into(),
                 rate: Some(5),
                 pitch: Some(-2),
+                emotion: Some("whisper".into()),
             },
             Segment {
                 start: 2.2,
@@ -669,6 +791,7 @@ mod tests {
                 km_text: "".into(),
                 rate: None,
                 pitch: None,
+                emotion: None,
             },
         ];
         let imported = vec![
@@ -681,6 +804,7 @@ mod tests {
         assert_eq!(merged[0].source_text, "你好");
         assert_eq!(merged[0].km_text, "សួស្តី");
         assert_eq!(merged[0].rate, Some(5));
+        assert_eq!(merged[0].emotion.as_deref(), Some("whisper"));
         assert_eq!(merged[1].speaker, "SPEAKER_02");
         assert_eq!(merged[1].km_text, "មានរឿងអី?");
     }
@@ -697,5 +821,61 @@ mod tests {
         let srt_map = parse_manual_translate_reply(srt, 5, 0);
         assert_eq!(srt_map.get(&0).map(String::as_str), Some("សួស្តី"));
         assert_eq!(srt_map.get(&1).map(String::as_str), Some("អរគុណ"));
+    }
+
+    #[test]
+    fn builds_manual_prompt_full_meaning_and_dubbing_fit() {
+        let segments = vec![
+            Segment {
+                start: 0.0,
+                end: 1.2,
+                speaker: "SPEAKER_00".into(),
+                source_text: "I left the key on the kitchen table before leaving.".into(),
+                km_text: "ខ្ញុំបានទុកសោលើតុផ្ទះបាយមុនពេលចេញទៅ។".into(),
+                rate: None,
+                pitch: None,
+                emotion: None,
+            },
+            Segment {
+                start: 1.3,
+                end: 3.1,
+                speaker: "SPEAKER_00".into(),
+                source_text: "Don't forget to bring it to Phnom Penh tomorrow.".into(),
+                km_text: String::new(),
+                rate: None,
+                pitch: None,
+                emotion: None,
+            },
+        ];
+        let mut glossary = HashMap::new();
+        glossary.insert("Phnom Penh".to_string(), "ភ្នំពេញ".to_string());
+
+        let full = build_manual_translate_prompt(
+            &segments,
+            0,
+            2,
+            ManualTranslatePromptMode::FullMeaning,
+            &glossary,
+        );
+        assert!(full.contains("Preserve the FULL meaning"));
+        assert!(full.contains("Do NOT summarize, omit clauses, or shorten"));
+        assert!(full.contains("Do NOT add parenthetical English/original-language glosses"));
+        assert!(full.contains("- Phnom Penh => ភ្នំពេញ"));
+        assert!(full.contains("[1] I left the key on the kitchen table before leaving."));
+        assert!(!full.contains("(1.2s)"));
+        assert!(!full.contains("12–16"));
+
+        let fit = build_manual_translate_prompt(
+            &segments,
+            1,
+            2,
+            ManualTranslatePromptMode::DubbingFit,
+            &glossary,
+        );
+        assert!(fit.contains("Preserve the FULL meaning"));
+        assert!(fit.contains("soft dubbing-pacing hint"));
+        assert!(fit.contains("Previous context (for continuity only"));
+        assert!(fit.contains("- I left the key on the kitchen table before leaving. => ខ្ញុំបានទុកសោលើតុផ្ទះបាយមុនពេលចេញទៅ។"));
+        assert!(fit.contains("[2] (1.8s) Don't forget to bring it to Phnom Penh tomorrow."));
     }
 }

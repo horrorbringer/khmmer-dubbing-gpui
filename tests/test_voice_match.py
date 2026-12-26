@@ -148,18 +148,39 @@ def test_edge_plan_avoids_pitch_wobble_and_follows_pace_and_energy() -> None:
     plan = build_delivery_plan(
         segments, feats, {"SPEAKER_00": "km-KH-PisethNeural"}, "km-KH-SreymomNeural"
     )
+    # Normal calm lines stay untouched (no wobble).
+    for calm_idx in (0, 1, 2, 3):
+        assert calm_idx not in plan or (
+            plan[calm_idx]["pitch_hz"] == 0 and not plan[calm_idx].get("emotion")
+        )
+    # Clear dramatic shout & whisper get bounded micro-pitch (<= +/-3 Hz), tone cue, pace & gain.
     shout = plan[4]
-    assert shout["pitch_hz"] == 0  # steady character voice — no flat Hz pitch wobble
+    assert shout["emotion"] == "angry"
+    assert 0 < shout["pitch_hz"] <= 3
     assert shout["rate_pct"] > 0
     assert shout["gain_db"] > 0.75
-    assert plan[5]["gain_db"] < -0.75  # whisper stays softer
-    assert plan[5]["rate_pct"] < 0
-    assert plan[5]["pitch_hz"] == 0
+    whisper = plan[5]
+    assert whisper["emotion"] == "whisper"
+    assert -3 <= whisper["pitch_hz"] < 0
+    assert whisper["gain_db"] < -0.75
+    assert whisper["rate_pct"] < 0
 
-    # Explicit per-line rate from the user wins; unknown backends get no swaps/rates.
+    # Explicit per-line emotion / rate / pitch from the user wins; unknown backends get no swaps/rates.
     segments[4]["rate"] = -5
+    segments[4]["pitch"] = 0
     plan = build_delivery_plan(segments, feats, None, "km-KH-PisethNeural")
     assert plan[4]["rate_pct"] == 0
+    assert plan[4]["pitch_hz"] == 0
+
+    segments[5]["emotion"] = "sad"
+    plan = build_delivery_plan(segments, feats, None, "km-KH-PisethNeural")
+    assert 5 not in plan or (
+        not plan[5].get("emotion")
+        and plan[5]["pitch_hz"] == 0
+        and plan[5]["rate_pct"] == 0
+        and plan[5]["gain_db"] == 0.0
+    )
+
     plan = build_delivery_plan(segments, feats, None, "x", backend="custom")
     assert all(p["pitch_hz"] == 0 and p["rate_pct"] == 0 and not p["swapped"] for p in plan.values())
 

@@ -42,7 +42,7 @@ SWAP_MIN_RATIO = 0.10           # ...and this share of the speaker's confident l
 SWAP_MAX_RATIO = 0.50           # above this the voice was chosen deliberately
 
 # Native speaking-pace following (Edge TTS) -----------------------------------
-RATE_MIN_PCT = -8
+RATE_MIN_PCT = -10
 RATE_MAX_PCT = 12
 RATE_DEADBAND_PCT = 3
 
@@ -51,6 +51,59 @@ GAIN_FOLLOW = 0.45
 GAIN_MAX_DB = 3.5
 GAIN_MIN_DB = -5.0
 GAIN_DEADBAND_DB = 0.75
+
+# Edge TTS per-line emotion presets:
+# (pitch_hz_delta, rate_pct_delta, gain_db, optional FFmpeg tone-shaping filter).
+# Pitch deltas stay tightly bounded ([-4, +3] Hz) so character voice identity
+# remains steady while pace, loudness, and spectral character convey real mood.
+EDGE_EMOTION_PRESETS: dict[str, dict[str, Any]] = {
+    "excited": {
+        "pitch_hz": 3,
+        "rate_pct": 8,
+        "gain_db": 1.5,
+        "filter": "equalizer=f=2800:t=q:w=1.4:g=1.4,treble=g=1.2:f=5800:t=s:w=0.7",
+    },
+    "angry": {
+        "pitch_hz": 3,
+        "rate_pct": 10,
+        "gain_db": 2.8,
+        "filter": (
+            "equalizer=f=2400:t=q:w=1.3:g=2.2,"
+            "acompressor=threshold=-18dB:ratio=2.4:attack=8:release=120:makeup=1.5dB,"
+            "alimiter=limit=0.95:attack=5:release=50"
+        ),
+    },
+    "sad": {
+        "pitch_hz": -3,
+        "rate_pct": -8,
+        "gain_db": -2.2,
+        "filter": "equalizer=f=200:t=q:w=1.1:g=1.4,highshelf=g=-2.5:f=3600:t=s:w=0.7",
+    },
+    "whisper": {
+        "pitch_hz": -2,
+        "rate_pct": -8,
+        "gain_db": -4.5,
+        "filter": (
+            "highpass=f=130,"
+            "equalizer=f=220:t=q:w=1.2:g=1.8,"
+            "highshelf=g=-4.5:f=3000:t=s:w=0.7"
+        ),
+    },
+    "serious": {
+        "pitch_hz": -4,
+        "rate_pct": -5,
+        "gain_db": -0.5,
+        "filter": "equalizer=f=170:t=q:w=1.1:g=1.8,highshelf=g=-1.2:f=4200:t=s:w=0.7",
+    },
+}
+
+
+def resolve_edge_emotion_preset(emotion: str | None) -> dict[str, Any] | None:
+    """Return normalized Edge emotion preset dict for a known emotion ID, else None."""
+    key = str(emotion or "").strip().lower()
+    if not key or key == "auto":
+        return None
+    return EDGE_EMOTION_PRESETS.get(key)
 
 _EDGE_VOICE_GENDER = {
     "km-KH-PisethNeural": "male",
@@ -421,6 +474,39 @@ def infer_acting_style(
     return None
 
 
+def _infer_edge_emotion(
+    *,
+    loud_delta_db: float | None,
+    pitch_delta_st: float | None,
+    pitch_range_st: float = 0.0,
+    text: str = "",
+    clean_vocals: bool = True,
+) -> str | None:
+    """Detect clear dramatic moments for subtle Edge TTS tone + micro-pitch shaping.
+
+    Returns None for normal conversational lines so everyday dialogue stays 100%
+    steady with zero pitch wobble.
+    """
+    ld = loud_delta_db if loud_delta_db is not None else 0.0
+    ps = pitch_delta_st if pitch_delta_st is not None else 0.0
+    has_exclaim = "!" in text or "！" in text
+    has_question = "?" in text or "？" in text
+
+    # Require slightly stronger acoustic evidence when analysing an unseparated BGM mix.
+    loud_margin = 0.0 if clean_vocals else 1.5
+    if ld <= -(4.5 + loud_margin):
+        return "whisper"
+    if ld >= (4.0 + loud_margin) and (ps >= 1.5 or has_exclaim):
+        return "angry"
+    if ld <= -(2.8 + loud_margin) and ps <= -1.2:
+        return "sad"
+    if ps >= 2.0 and (has_exclaim or has_question or pitch_range_st >= 3.5):
+        return "excited"
+    if ps <= -2.0 and ld <= -(0.8 + loud_margin * 0.5):
+        return "serious"
+    return None
+
+
 def _infer_edge_rate_delta(
     *,
     loud_delta_db: float | None,
@@ -436,9 +522,9 @@ def _infer_edge_rate_delta(
         score += duty_delta * 38.0
     if loud_delta_db is not None:
         if loud_delta_db >= 2.5:
-            score += min(6.0, (loud_delta_db - 2.0) * 1.4)
+            score += min(7.0, (loud_delta_db - 2.0) * 1.5)
         elif loud_delta_db <= -3.0:
-            score += max(-6.0, (loud_delta_db + 2.5) * 1.2)
+            score += max(-8.0, (loud_delta_db + 2.5) * 1.4)
     if pitch_delta_st is not None and pitch_delta_st >= 2.0 and ("!" in text or "！" in text):
         score += 3.0
     delta = int(round(float(np.clip(score * scale, RATE_MIN_PCT, RATE_MAX_PCT))))
@@ -573,10 +659,14 @@ def build_delivery_plan(
         spk_duty = duty_base.get(info["speaker"])
         duty_delta = (float(duty) - spk_duty) if (duty is not None and spk_duty is not None) else None
 
-        # 3. Acting style (Gemini) or gentle neural speaking pace (Edge).
-        # Never apply flat per-line Hz pitch shifts on Edge TTS (causes voice wobble).
+        # 3. Acting style (Gemini) or gentle neural pace + peak emotion shaping (Edge).
+        # Normal Edge lines stay at 0 Hz (no wobble); only clear dramatic moments
+        # (whisper, angry shout, excited, sad, serious) apply tiny +/-2..3 Hz lift + tone EQ.
         style: str | None = None
+        emotion: str | None = None
+        pitch_hz = 0
         rate_pct = 0
+        explicit_emotion = str(seg.get("emotion") or "").strip().lower()
         if is_gemini and not str(seg.get("style") or "").strip():
             style = infer_acting_style(
                 loud_delta_db=loud_delta_db if clean_vocals else (
@@ -587,26 +677,39 @@ def build_delivery_plan(
                 duty_delta=duty_delta,
                 text=text_for_cues,
             )
-        elif is_edge and seg.get("rate") is None:
-            rate_pct = _infer_edge_rate_delta(
-                loud_delta_db=loud_delta_db,
-                pitch_delta_st=pitch_delta_st,
-                duty_delta=duty_delta,
-                text=text_for_cues,
-                clean_vocals=clean_vocals,
-            )
+        elif is_edge:
+            if not explicit_emotion:
+                emotion = _infer_edge_emotion(
+                    loud_delta_db=loud_delta_db,
+                    pitch_delta_st=pitch_delta_st,
+                    pitch_range_st=float(feat.get("pitch_range_st") or 0.0),
+                    text=text_for_cues,
+                    clean_vocals=clean_vocals,
+                )
+                if emotion and seg.get("pitch") is None:
+                    preset = EDGE_EMOTION_PRESETS[emotion]
+                    # Keep auto micro-pitch tightly within [-3, +3] Hz so voice stays steady.
+                    pitch_hz = int(max(-3, min(3, preset["pitch_hz"])))
+            if seg.get("rate") is None and not explicit_emotion:
+                rate_pct = _infer_edge_rate_delta(
+                    loud_delta_db=loud_delta_db,
+                    pitch_delta_st=pitch_delta_st,
+                    duty_delta=duty_delta,
+                    text=text_for_cues,
+                    clean_vocals=clean_vocals,
+                )
 
         # 4. Energy: follow shouts/whispers relative to the speaker's median.
         gain_db = 0.0
-        if loud_delta_db is not None:
+        if loud_delta_db is not None and not explicit_emotion:
             raw = loud_delta_db * GAIN_FOLLOW * gain_scale
             gain_db = float(np.clip(raw, GAIN_MIN_DB, GAIN_MAX_DB))
             if abs(gain_db) < GAIN_DEADBAND_DB:
                 gain_db = 0.0
 
-        if idx in swapped or rate_pct or gain_db or style:
+        if idx in swapped or pitch_hz or rate_pct or gain_db or style or emotion:
             entry: dict[str, Any] = {
-                "pitch_hz": 0,
+                "pitch_hz": pitch_hz,
                 "rate_pct": rate_pct,
                 "gain_db": round(gain_db, 2),
                 "source_pitch_hz": pitch,
@@ -614,6 +717,8 @@ def build_delivery_plan(
             }
             if style:
                 entry["style"] = style
+            if emotion:
+                entry["emotion"] = emotion
             if idx in swapped:
                 entry["voice"] = info["voice"]
             plan[idx] = entry
@@ -624,11 +729,14 @@ def summarize_delivery_plan(plan: dict[int, dict[str, Any]], total_lines: int) -
     """Human readable one-line summary for pipeline logs."""
     swaps = sum(1 for p in plan.values() if p.get("swapped"))
     styled = sum(1 for p in plan.values() if p.get("style"))
+    emotions = sum(1 for p in plan.values() if p.get("emotion"))
     paced = sum(1 for p in plan.values() if p.get("rate_pct"))
     gained = sum(1 for p in plan.values() if p.get("gain_db"))
     details = [f"{swaps} gender swap(s)"]
     if styled:
         details.append(f"{styled} acting style(s)")
+    if emotions:
+        details.append(f"{emotions} emotion cue(s)")
     if paced:
         details.append(f"{paced} pace tweak(s)")
     details.append(f"{gained} energy tweak(s)")
@@ -686,3 +794,55 @@ def apply_gain_db(wav_path: Path, gain_db: float, sample_rate: int) -> float:
         return 0.0
     write_pcm16_mono_wav(np.clip(x * factor, -1.0, 1.0), wav_path, sample_rate=rate or sample_rate)
     return round(applied, 2)
+
+
+def apply_emotion_tone(
+    wav_path: Path,
+    emotion: str | None,
+    sample_rate: int = 24000,
+) -> bool:
+    """Apply subtle spectral/dynamic tone shaping for an Edge TTS emotion cue in place."""
+    preset = resolve_edge_emotion_preset(emotion)
+    if not preset or not wav_path.is_file() or wav_path.stat().st_size <= 44:
+        return False
+    filter_expr = str(preset.get("filter") or "").strip()
+    if not filter_expr:
+        return False
+
+    import shutil
+    from pipeline.audio import run_ffmpeg
+
+    if shutil.which("ffmpeg") is None:
+        return False
+
+    tmp_out = wav_path.with_suffix(".emo.wav")
+    try:
+        run_ffmpeg(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(wav_path),
+                "-af",
+                filter_expr,
+                "-acodec",
+                "pcm_s16le",
+                "-ar",
+                str(sample_rate),
+                "-ac",
+                "1",
+                str(tmp_out),
+            ],
+            f"shaping '{emotion}' emotion tone on '{wav_path.name}'",
+        )
+        if tmp_out.is_file() and tmp_out.stat().st_size > 44:
+            tmp_out.replace(wav_path)
+            return True
+    except Exception:
+        return False
+    finally:
+        tmp_out.unlink(missing_ok=True)
+    return False

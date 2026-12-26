@@ -46,6 +46,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rate", type=int, default=0, help="Speaking rate delta percentage (e.g. -20 to +40).")
     parser.add_argument("--pitch", type=int, default=0, help="Edge TTS pitch delta in Hz (e.g. -20 to +20).")
     parser.add_argument("--style", default="", help="Optional acting/delivery style cue for Gemini TTS.")
+    parser.add_argument(
+        "--emotion",
+        default="",
+        help="Optional Edge TTS emotion preset (excited, angry, sad, whisper, serious).",
+    )
     parser.add_argument("--json", action="store_true", help="Print result as JSON.")
     return parser
 
@@ -84,6 +89,7 @@ def main(argv: list[str] | None = None) -> int:
             rate_pct=args.rate,
             pitch_hz=args.pitch,
             style=args.style,
+            emotion=args.emotion,
         )
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)

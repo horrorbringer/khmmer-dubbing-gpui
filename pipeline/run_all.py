@@ -51,7 +51,7 @@ def _emit_event(
         print(f"Dubbed video ready: {payload['output_video']}", flush=True)
 
 
-ASR_CACHE_VERSION = "v8_vocal_band_sync"
+ASR_CACHE_VERSION = "v9_anti_hallucination_dedupe"
 
 
 def _get_asr_cache_path(
@@ -78,6 +78,7 @@ def _get_asr_cache_path(
         "source_lang": source_lang or "auto",
         "diarize": bool(diarize),
         "num_speakers": num_speakers,
+        "remove_vocals": bool(remove_vocals),
     }
     digest = hashlib.sha256(
         json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
@@ -98,6 +99,7 @@ def _run_transcribe_cached(
     asr_backend: str = "local",
     asr_base_url: str | None = None,
     remove_vocals: bool = False,
+    no_asr_cache: bool = False,
 ) -> Path:
     resolved_asr_model = resolve_asr_model(asr_backend, asr_model)
     asr_cache_path = _get_asr_cache_path(
@@ -108,6 +110,7 @@ def _run_transcribe_cached(
         num_speakers=num_speakers,
         asr_backend=asr_backend,
         asr_base_url=asr_base_url,
+        remove_vocals=remove_vocals,
     )
 
     backend_tag = "" if asr_backend == "local" else f" ({asr_backend})"
@@ -123,7 +126,7 @@ def _run_transcribe_cached(
     )
 
     used_cache = False
-    if asr_cache_path.is_file():
+    if not no_asr_cache and asr_cache_path.is_file():
         try:
             cached_payload = json.loads(asr_cache_path.read_text(encoding="utf-8"))
             if isinstance(cached_payload, dict) and isinstance(
@@ -138,6 +141,12 @@ def _run_transcribe_cached(
                 )
         except Exception:
             used_cache = False
+    elif no_asr_cache:
+        print(
+            f"[m1] Bypassing ASR cache — running fresh {asr_backend} transcription.",
+            file=sys.stderr,
+            flush=True,
+        )
 
     if not used_cache:
         run_m1(
@@ -173,6 +182,7 @@ def _run_prepare(
     asr_backend: str = "local",
     asr_base_url: str | None = None,
     remove_vocals: bool = False,
+    no_asr_cache: bool = False,
 ) -> Path:
     transcript_json = staging_dir / "transcript.json"
     _run_transcribe_cached(
@@ -186,6 +196,7 @@ def _run_prepare(
         asr_backend=asr_backend,
         asr_base_url=asr_base_url,
         remove_vocals=remove_vocals,
+        no_asr_cache=no_asr_cache,
     )
 
     _emit_event(
@@ -437,6 +448,7 @@ def run_pipeline(
     blur_region: dict[str, Any] | None = None,
     progress_json: bool = False,
     match_delivery: bool = True,
+    no_asr_cache: bool = False,
 ) -> Path:
     """Run M1-M4 (full), M1 only (transcribe), M1-M2 (prepare), or M3-M4 (render)."""
     resolved_video = video_path.resolve()
@@ -470,6 +482,7 @@ def run_pipeline(
                 asr_backend=asr_backend,
                 asr_base_url=asr_base_url,
                 remove_vocals=remove_vocals,
+                no_asr_cache=no_asr_cache,
             )
             raw_transcript = json.loads(transcript_json.read_text(encoding="utf-8"))
             detected_lang = str(
@@ -555,6 +568,7 @@ def run_pipeline(
                     asr_backend=asr_backend,
                     asr_base_url=asr_base_url,
                     remove_vocals=remove_vocals,
+                    no_asr_cache=no_asr_cache,
                 )
             payload = json.loads(target_translated.read_text(encoding="utf-8"))
             _emit_event(
@@ -644,6 +658,7 @@ def run_pipeline(
                 asr_backend=asr_backend,
                 asr_base_url=asr_base_url,
                 remove_vocals=remove_vocals,
+                no_asr_cache=no_asr_cache,
             )
         return _run_render(
             resolved_video=resolved_video,
@@ -856,6 +871,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional external .srt/.vtt/.ass subtitle file (skips M1 Whisper ASR).",
     )
     parser.add_argument(
+        "--no-asr-cache",
+        action="store_true",
+        help="Force fresh Stage 1 ASR transcription instead of reusing cached transcript.",
+    )
+    parser.add_argument(
         "--progress-json",
         action="store_true",
         help="Emit JSON lines for UI progress streaming.",
@@ -920,6 +940,7 @@ def main(argv: list[str] | None = None) -> int:
             subtitle_style=args.subtitle_style,
             blur_region=blur_region,
             progress_json=args.progress_json,
+            no_asr_cache=args.no_asr_cache,
         )
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)

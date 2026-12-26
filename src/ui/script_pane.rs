@@ -8,7 +8,7 @@ use crate::models::*;
 use crate::theme::{color_with_alpha, StudioPalette, StudioTokens, MONO_FONT_FAMILY};
 use crate::ui::widgets::{
     studio_bar, studio_btn, studio_btn_icon, studio_icon_btn_svg, studio_select, studio_svg,
-    studio_tag, toolbar_sep, with_action_tooltip, with_tooltip, PillVariant,
+    studio_tag, toolbar_sep, with_action_tooltip, with_tooltip, with_tooltip_str, PillVariant,
 };
 use crate::ui::{ActiveMenu, JumpNextWarning, RedoEdit, SettingsTab, StudioApp, UndoEdit};
 
@@ -1331,7 +1331,8 @@ impl StudioApp {
         let voice_caption = voice_label(spk_voice).to_string();
         let rate = seg.rate.unwrap_or(0);
         let pitch = seg.pitch.unwrap_or(0);
-        let has_tuning = rate != 0 || pitch != 0;
+        let emotion = seg.emotion.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let has_tuning = rate != 0 || pitch != 0 || emotion.is_some();
         let is_preview_loading = self.previewing_idx == Some(idx);
         let is_retrans_loading = self.retranslating_idx == Some(idx);
         let start_val = seg.start;
@@ -1635,7 +1636,7 @@ impl StudioApp {
                         })),
                         "Preview Khmer TTS (Ctrl+Enter)",
                     ))
-                    .child(with_tooltip(
+                    .child(with_tooltip_str(
                         studio_icon_btn_svg(
                             SharedString::from(format!("row-tune-{idx}")),
                             IconName::SlidersHorizontal,
@@ -1655,7 +1656,11 @@ impl StudioApp {
                             };
                             cx.notify();
                         })),
-                        "Tune line speech speed & pitch",
+                        if let Some(emo) = emotion {
+                            format!("Tune emotion ({}) / speed / pitch", edge_emotion_label(Some(emo)))
+                        } else {
+                            "Tune line emotion, speed & pitch".to_string()
+                        },
                     ))
                     .child(with_tooltip(
                         studio_icon_btn_svg(

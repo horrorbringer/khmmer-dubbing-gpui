@@ -161,6 +161,9 @@ pub fn build_pipeline_args(options: &DubbingOptions) -> Vec<String> {
     } else {
         args.push("--no-match-delivery".to_string());
     }
+    if options.no_asr_cache {
+        args.push("--no-asr-cache".to_string());
+    }
     if let Some(sub_fmt) = &options.subtitle_format {
         if sub_fmt == "srt" || sub_fmt == "vtt" {
             args.push("--export-subtitles".to_string());
@@ -735,6 +738,7 @@ pub fn preview_segment_tts(
     voice: &str,
     rate: Option<i32>,
     pitch: Option<i32>,
+    emotion: Option<&str>,
     tts_config: Option<&serde_json::Value>,
 ) -> Result<PreviewResult, String> {
     let root = find_project_root()?;
@@ -782,6 +786,10 @@ pub fn preview_segment_tts(
     if let Some(p) = pitch.filter(|v| *v != 0) {
         args.push("--pitch".to_string());
         args.push(p.to_string());
+    }
+    if let Some(emo) = emotion.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--emotion".to_string());
+        args.push(emo.to_string());
     }
 
     let mut cmd = python_command(&python);
@@ -1877,6 +1885,7 @@ mod tests {
             blur_region: None,
             fit_gaps: true,
             match_delivery: true,
+            no_asr_cache: true,
         };
         let args = build_pipeline_args(&opts);
         assert!(args.contains(&"pipeline.run_all".to_string()));
@@ -1887,6 +1896,7 @@ mod tests {
         assert!(args.contains(&"capcut".to_string()));
         assert!(args.contains(&"--subtitle-input".to_string()));
         assert!(args.contains(&"/tmp/in.srt".to_string()));
+        assert!(args.contains(&"--no-asr-cache".to_string()));
     }
 
     #[test]

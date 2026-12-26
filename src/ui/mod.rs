@@ -250,6 +250,7 @@ pub struct StudioApp {
     pub show_glossary_modal: bool,
     pub show_manual_translate_modal: bool,
     pub manual_translate_batch_idx: usize,
+    pub manual_translate_prompt_mode: ManualTranslatePromptMode,
     pub show_settings_modal: bool,
     pub settings_tab: SettingsTab,
     pub tools_tab: ToolsTab,
@@ -636,6 +637,7 @@ impl StudioApp {
             show_glossary_modal: false,
             show_manual_translate_modal: false,
             manual_translate_batch_idx: 0,
+            manual_translate_prompt_mode: ManualTranslatePromptMode::FullMeaning,
             show_settings_modal: false,
             settings_tab: SettingsTab::General,
             tools_tab: ToolsTab::Audio,
@@ -1428,6 +1430,7 @@ impl StudioApp {
                 km_text: String::new(),
                 rate: None,
                 pitch: None,
+                emotion: None,
             },
         );
         self.preview_meta.clear();
@@ -1466,6 +1469,7 @@ impl StudioApp {
                 km_text: km_b,
                 rate: seg.rate,
                 pitch: seg.pitch,
+                emotion: seg.emotion,
             },
         );
         self.preview_meta.clear();
@@ -2296,6 +2300,7 @@ impl StudioApp {
             blur_region,
             fit_gaps: self.fit_gaps,
             match_delivery: self.match_delivery,
+            no_asr_cache: false,
         }
     }
 
@@ -2330,6 +2335,14 @@ impl StudioApp {
     }
 
     pub fn run_pipeline(&mut self, mode: &str, cx: &mut Context<Self>) {
+        self.run_pipeline_impl(mode, false, cx);
+    }
+
+    pub fn run_pipeline_fresh(&mut self, mode: &str, cx: &mut Context<Self>) {
+        self.run_pipeline_impl(mode, true, cx);
+    }
+
+    fn run_pipeline_impl(&mut self, mode: &str, force_fresh_asr: bool, cx: &mut Context<Self>) {
         if self.running || self.video_path.trim().is_empty() {
             return;
         }
@@ -2342,7 +2355,8 @@ impl StudioApp {
             }
         }
 
-        let options = self.build_dubbing_options(mode, None, None);
+        let mut options = self.build_dubbing_options(mode, None, None);
+        options.no_asr_cache = force_fresh_asr;
         let mode_owned = mode.to_string();
         self.running = true;
         self.running_mode = Some(mode_owned.clone());
@@ -2516,6 +2530,7 @@ impl StudioApp {
                         &voice,
                         seg.rate,
                         seg.pitch,
+                        seg.emotion.as_deref(),
                         tts_config.as_ref(),
                     )
                 })
@@ -2567,6 +2582,7 @@ impl StudioApp {
                         &voice,
                         None,
                         None,
+                        None,
                         tts_config.as_ref(),
                     )
                 })
@@ -2614,6 +2630,7 @@ impl StudioApp {
                     "voice": voice,
                     "rate": s.rate.unwrap_or(0),
                     "pitch": s.pitch.unwrap_or(0),
+                    "emotion": s.emotion.as_deref().unwrap_or(""),
                 })
             })
             .collect();
@@ -2889,21 +2906,34 @@ impl StudioApp {
             return;
         }
         let (start, end) = self.manual_translate_range();
-        let prompt = build_manual_translate_prompt(&self.segments, start, end);
+        let glossary = self.glossary_map();
+        let prompt = build_manual_translate_prompt(
+            &self.segments,
+            start,
+            end,
+            self.manual_translate_prompt_mode,
+            &glossary,
+        );
         cx.write_to_clipboard(ClipboardItem::new_string(prompt));
         let count = end.saturating_sub(start);
+        let mode_label = match self.manual_translate_prompt_mode {
+            ManualTranslatePromptMode::FullMeaning => "Full Meaning",
+            ManualTranslatePromptMode::DubbingFit => "Timing-Aware",
+        };
         self.status_label = format!(
-            "Copied lines {}–{} ({} lines) for ChatGPT / Gemini",
+            "Copied lines {}–{} ({} lines, {}) for ChatGPT / Gemini",
             start + 1,
             end,
-            count
+            count,
+            mode_label
         );
         Self::push_toast_success(
             window,
             format!(
-                "Copied lines {}–{} — paste into ChatGPT, Gemini, or Claude",
+                "Copied lines {}–{} ({}) — paste into ChatGPT, Gemini, or Claude",
                 start + 1,
-                end
+                end,
+                mode_label
             ),
             cx,
         );
@@ -4494,8 +4524,8 @@ impl Render for StudioApp {
                         .child(resizable_panel().child(top_workspace))
                         .child(
                             resizable_panel()
-                                .size(px(296.0))
-                                .size_range(px(200.0)..px(480.0))
+                                .size(px(220.0))
+                                .size_range(px(172.0)..px(480.0))
                                 .child(self.render_timeline_dock(&p, window, cx)),
                         ),
                 )

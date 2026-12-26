@@ -315,7 +315,7 @@ def test_synthesize_segments_and_preview_pass_rate_and_pitch(tmp_path: Path) -> 
         segments_dir=tmp_path / "segs",
         synthesizer_fn=fake_synth,
     )
-    assert seen == [(15, -4), (-10, 6)]
+    assert seen == [(20, 1), (-5, 11)]
 
 
 def test_synthesize_segments_cache_hits_and_drift_protection(tmp_path: Path) -> None:
@@ -570,11 +570,12 @@ def test_synthesize_segments_differentiates_shared_edge_voices(
         synthesizer_fn=fake_synth,
     )
     # SPEAKER_00 & SPEAKER_02 share Piseth -> SPEAKER_02 gets distinct auto prosody unless manually overridden
+    # Base Edge Khmer voices include the natural (+5Hz, +5%) tuning lift.
     assert seen == [
-        ("km-KH-PisethNeural", 0, 0),
-        ("km-KH-SreymomNeural", 0, 0),
-        ("km-KH-PisethNeural", 9, 4),
-        ("km-KH-PisethNeural", -12, 5),
+        ("km-KH-PisethNeural", 5, 5),
+        ("km-KH-SreymomNeural", 5, 5),
+        ("km-KH-PisethNeural", 14, 9),
+        ("km-KH-PisethNeural", -7, 10),
     ]
 
 
@@ -658,21 +659,21 @@ def test_all_edge_voice_presets_are_distinct_and_natural() -> None:
         assert tts._format_edge_delta(pitch_hz, "Hz") == f"{pitch_hz:+d}Hz"
         assert tts._format_edge_delta(rate_pct, "%") == f"{rate_pct:+d}%"
 
-    # Retired preset IDs still resolve cleanly for older saved sessions.
+    # Retired preset IDs still resolve cleanly to tuned base voices for older saved sessions.
     assert tts.resolve_edge_voice_preset("km-KH-PisethNeural:narrator") == (
         "km-KH-PisethNeural",
-        0,
-        0,
+        5,
+        5,
     )
     assert tts.resolve_edge_voice_preset("km-KH-SreymomNeural:soft") == (
         "km-KH-SreymomNeural",
-        0,
-        0,
+        5,
+        5,
     )
     assert tts.resolve_edge_voice_preset("km-KH-PisethNeural:deep") == (
         "km-KH-PisethNeural",
-        0,
-        0,
+        5,
+        5,
     )
     assert tts.resolve_edge_voice_preset("km-KH-SreymomNeural:cheerful") == (
         "km-KH-SreymomNeural",
@@ -680,9 +681,15 @@ def test_all_edge_voice_presets_are_distinct_and_natural() -> None:
         4,
     )
 
-    # Unknown IDs still pass through untouched (plain Edge voice names).
+    # Plain base Khmer voices apply natural (+5Hz, +5%) tuning on top of explicit offsets.
     assert tts.resolve_edge_voice_preset("km-KH-PisethNeural", 3, -2) == (
         "km-KH-PisethNeural",
+        8,
+        3,
+    )
+    # Non-Khmer / unknown Edge voice IDs pass through untouched.
+    assert tts.resolve_edge_voice_preset("en-US-AriaNeural", 3, -2) == (
+        "en-US-AriaNeural",
         3,
         -2,
     )
@@ -836,3 +843,202 @@ def test_rubberband_tempo_filter_preserves_formants_when_available() -> None:
         assert "formant=preserved" in expr
     else:
         assert "atempo=1.2500" in expr
+
+
+def test_edge_voice_preset_clamps_stacked_pitch_and_rate() -> None:
+    # Preset (+10Hz, +4%) + shared speaker offset (+16Hz, +6%) should clamp pitch to +16Hz.
+    assert tts.resolve_edge_voice_preset(
+        "km-KH-SreymomNeural:bright", pitch_hz=16, rate_pct=6
+    ) == ("km-KH-SreymomNeural", 16, 10)
+    assert tts.resolve_edge_voice_preset(
+        "km-KH-PisethNeural:energetic", pitch_hz=0, rate_pct=50
+    ) == ("km-KH-PisethNeural", 10, 50)
+    assert tts.resolve_edge_voice_preset(
+        "km-KH-PisethNeural", pitch_hz=-30, rate_pct=-40
+    ) == ("km-KH-PisethNeural", -16, -25)
+
+
+def test_edge_adaptive_rate_and_atempo_do_not_stack_into_garbled_speed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorded_tempos: list[float] = []
+    recorded_rates: list[int] = []
+
+    async def fake_edge_save(
+        _text: str,
+        _voice: str,
+        out_mp3: Path,
+        rate_pct: int = 0,
+        pitch_hz: int = 0,
+    ) -> None:
+        recorded_rates.append(rate_pct)
+        # Encode rate inside the mock file so _decode_audio_to_wav_fast produces shorter audio when faster.
+        out_mp3.write_text(str(rate_pct), encoding="utf-8")
+
+    def fake_decode(src_audio: Path, out_wav: Path, sample_rate: int) -> Path:
+        rate_pct = int(src_audio.read_text(encoding="utf-8"))
+        # 2.8s base clip sped up natively by (1 + rate_pct / 100)
+        dur = 2.8 / max(0.5, 1.0 + rate_pct / 100.0)
+        samples = np.full(int(round(sample_rate * dur)), 600, dtype=np.int16)
+        return audio.write_pcm16_mono_wav(samples, out_wav, sample_rate=sample_rate)
+
+    orig_convert = audio.convert_to_wav
+
+    def spy_convert(
+        src_audio: Path,
+        out_wav: Path,
+        sample_rate: int = 24000,
+        tempo: float = 1.0,
+    ) -> Path:
+        recorded_tempos.append(tempo)
+        return orig_convert(src_audio, out_wav, sample_rate=sample_rate, tempo=tempo)
+
+    monkeypatch.setattr(tts, "_edge_save_async", fake_edge_save)
+    monkeypatch.setattr(tts, "_decode_audio_to_wav_fast", fake_decode)
+    monkeypatch.setattr(tts, "convert_to_wav", spy_convert)
+    monkeypatch.setattr(tts.time, "sleep", lambda _s: None)
+
+    # 2.8s raw speech forced into a very tight 0.8s slot with another line right after.
+    report = tts.synthesize_segments(
+        segments=[
+            {"start": 0.0, "end": 0.8, "km_text": "សួស្តីអ្នកទាំងអស់គ្នាថ្ងៃនេះសុខសប្បាយជាទេ"},
+            {"start": 0.85, "end": 2.0, "km_text": "បាទ"},
+        ],
+        output_wav_path=tmp_path / "dub_stacked.wav",
+        segments_dir=tmp_path / "segs_stacked",
+        total_duration=2.5,
+        backend="edge",
+        max_speed=1.35,
+        prevent_drift=True,
+    )
+    first = report["segments"][0]
+    # Native Edge fast re-synth fired (+45%), and FFmpeg tempo stayed bounded (~1.35x, NOT 1.85x!).
+    assert any(r >= 40 for r in recorded_rates)
+    assert recorded_tempos and max(recorded_tempos) <= 1.40
+    # True combined tempo is reported and capped at <= 1.96x (never ~2.7x garbled speech).
+    assert 1.50 <= first["tempo"] <= 1.96
+
+
+def test_stage_cue_only_segment_produces_silence_without_calling_edge(
+    tmp_path: Path,
+) -> None:
+    report = tts.synthesize_segments(
+        segments=[{"start": 0.0, "end": 1.0, "km_text": "[music] (laughs)"}],
+        output_wav_path=tmp_path / "cue.wav",
+        segments_dir=tmp_path / "cue_segs",
+        synthesizer_fn=lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("should not synthesize non-spoken subtitle cue")
+        ),
+    )
+    assert report["segment_count"] == 1
+    assert report["segments"][0]["final_tts_duration"] == pytest.approx(0.2, abs=0.05)
+
+
+def test_edge_base_voice_tuning_applied_once_never_doubled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, int, int]] = []
+
+    async def fake_edge_save(
+        _text: str,
+        voice: str,
+        out_mp3: Path,
+        rate_pct: int = 0,
+        pitch_hz: int = 0,
+    ) -> None:
+        calls.append((voice, pitch_hz, rate_pct))
+        out_mp3.write_bytes(b"ok")
+
+    def fake_decode(_src: Path, out_wav: Path, sample_rate: int) -> Path:
+        return audio.write_pcm16_mono_wav(
+            np.full(sample_rate // 2, 500, dtype=np.int16),
+            out_wav,
+            sample_rate=sample_rate,
+        )
+
+    monkeypatch.setattr(tts, "_edge_save_async", fake_edge_save)
+    monkeypatch.setattr(tts, "_decode_audio_to_wav_fast", fake_decode)
+    monkeypatch.setattr(tts.time, "sleep", lambda _s: None)
+
+    tts.synthesize_preview(
+        "សួស្តី",
+        tmp_path / "preview_sreymom.wav",
+        backend="edge",
+        voice="km-KH-SreymomNeural",
+        cache_dir=tmp_path / "cache",
+    )
+    tts.synthesize_preview(
+        "សួស្តី",
+        tmp_path / "preview_piseth.wav",
+        backend="edge",
+        voice="km-KH-PisethNeural",
+        cache_dir=tmp_path / "cache",
+    )
+    tts.synthesize_preview(
+        "សួស្តី",
+        tmp_path / "preview_bright.wav",
+        backend="edge",
+        voice="km-KH-SreymomNeural:bright",
+        cache_dir=tmp_path / "cache",
+    )
+    assert calls == [
+        ("km-KH-SreymomNeural", 5, 5),
+        ("km-KH-PisethNeural", 5, 5),
+        ("km-KH-SreymomNeural", 10, 4),
+    ]
+
+
+def test_edge_emotion_presets_apply_in_render_and_preview(tmp_path: Path) -> None:
+    seen: list[tuple[str, int, int]] = []
+
+    def fake_synth(
+        _text: str,
+        wav_path: Path,
+        sample_rate: int = 24000,
+        voice: str = "",
+        rate_pct: int = 0,
+        pitch_hz: int = 0,
+        **_kwargs: object,
+    ) -> Path:
+        seen.append((voice, pitch_hz, rate_pct))
+        t = np.arange(sample_rate // 2, dtype=np.float32) / sample_rate
+        tone = (np.sin(2.0 * np.pi * 240.0 * t) * 8000.0).astype(np.int16)
+        return audio.write_pcm16_mono_wav(tone, wav_path, sample_rate=sample_rate)
+
+    # Render with explicit emotion presets on Edge TTS
+    report = tts.synthesize_segments(
+        segments=[
+            {"start": 0.0, "end": 1.2, "km_text": "ឈប់ភ្លាម!", "emotion": "angry"},
+            {"start": 1.5, "end": 2.8, "km_text": "សូមស្ងាត់", "emotion": "whisper"},
+        ],
+        output_wav_path=tmp_path / "dub_emo.wav",
+        segments_dir=tmp_path / "segs_emo",
+        total_duration=3.0,
+        backend="edge",
+        voice="km-KH-PisethNeural",
+        synthesizer_fn=fake_synth,
+    )
+    # Base (+5Hz, +5%) + angry (+3Hz, +10%) = (+8Hz, +15%); + whisper (-2Hz, -8%) = (+3Hz, -3%)
+    assert seen == [
+        ("km-KH-PisethNeural", 8, 15),
+        ("km-KH-PisethNeural", 3, -3),
+    ]
+    assert report["segments"][0]["emotion"] == "angry"
+    assert report["segments"][0]["gain_db"] > 0.0
+    assert report["segments"][1]["emotion"] == "whisper"
+    assert report["segments"][1]["gain_db"] < -3.0
+
+    # Preview with explicit emotion runs tone filter + gain + studio polish cleanly
+    seen.clear()
+    prev_wav = tmp_path / "preview_whisper.wav"
+    prev = tts.synthesize_preview(
+        "សូមស្ងាត់",
+        prev_wav,
+        backend="edge",
+        voice="km-KH-SreymomNeural",
+        emotion="whisper",
+        synthesizer_fn=fake_synth,
+    )
+    assert seen == [("km-KH-SreymomNeural", 3, -3)]
+    assert prev["emotion"] == "whisper"
+    assert prev_wav.is_file() and prev_wav.stat().st_size > 44

@@ -667,3 +667,50 @@ def test_align_segments_to_speech_onset_snaps_leading_trailing_silence(tmp_path:
     assert 2.94 <= refined[1]["start"] <= 3.04
     assert 3.83 <= refined[1]["end"] <= 3.94
     assert refined[0]["end"] < refined[1]["start"]
+
+
+def test_dedupe_hallucinated_repetitions_collapses_runs_and_ping_pong_loops() -> None:
+    def seg(i: int, text: str) -> dict[str, object]:
+        return {"start": float(i), "end": float(i) + 0.9, "speaker": "SPEAKER_00", "text": text}
+
+    raw = [
+        seg(0, "Wait!"),
+        seg(1, "Wait!"),  # Legitimate short double exclamation -> keep both
+        seg(2, "Put it on"),
+        seg(3, "Put it on"),
+        seg(4, "Put it on"),  # 3x run -> collapse to 1
+        seg(5, "Line A"),
+        seg(6, "Line B"),
+        seg(7, "Line A"),
+        seg(8, "Line B"),
+        seg(9, "Line A"),
+        seg(10, "Line B"),
+        seg(11, "Line A"),  # Alternating ping-pong loop -> collapse to 1 cycle
+        *[seg(12 + k, "Put it on") for k in range(10)],  # 10x run -> collapse to 1
+        seg(22, "Final real line."),
+    ]
+    cleaned = transcribe.dedupe_hallucinated_repetitions(raw)
+    assert [s["text"] for s in cleaned] == [
+        "Wait!",
+        "Wait!",
+        "Put it on",
+        "Line A",
+        "Line B",
+        "Put it on",
+        "Final real line.",
+    ]
+
+    # Intra-segment 4x+ phrase loop also collapses cleanly
+    looped = [seg(0, "Hello there Hello there Hello there Hello there")]
+    assert transcribe.dedupe_hallucinated_repetitions(looped)[0]["text"] == "Hello there"
+
+
+def test_normalize_segments_drops_high_no_speech_and_compressed_hallucinations() -> None:
+    raw = [
+        {"start": 0.0, "end": 1.2, "text": "Real line.", "no_speech_prob": 0.1, "avg_logprob": -0.3},
+        {"start": 1.3, "end": 2.5, "text": "Ghost loop.", "no_speech_prob": 0.95, "avg_logprob": -0.5},
+        {"start": 2.6, "end": 3.8, "text": "Low conf.", "no_speech_prob": 0.85, "avg_logprob": -1.1},
+        {"start": 3.9, "end": 5.0, "text": "Compressed.", "compression_ratio": 3.2},
+    ]
+    out = transcribe._normalize_segments(raw, duration=6.0, speaker_label="SPEAKER_00")
+    assert [s["text"] for s in out] == ["Real line."]

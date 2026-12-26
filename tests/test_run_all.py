@@ -506,3 +506,68 @@ def test_run_pipeline_forwards_asr_backend_and_isolates_cache(
     assert captured_m1_calls[0]["asr_backend"] == "groq"
     assert captured_m1_calls[0]["model_size"] == "whisper-large-v3-turbo"
     assert captured_m1_calls[0]["asr_base_url"] == "https://proxy.example/v1"
+
+
+def test_no_asr_cache_forces_fresh_retranscription(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video = tmp_path / "retrans.mp4"
+    video.write_bytes(b"video-bytes")
+    out_json = tmp_path / "retrans.json"
+    m1_calls = 0
+
+    def fake_m1(video_path: Path, output_path: Path, **_kwargs: object) -> Path:
+        nonlocal m1_calls
+        m1_calls += 1
+        output_path.write_text(
+            json.dumps(
+                {
+                    "language": "zh",
+                    "duration": 2.0,
+                    "segments": [
+                        {
+                            "start": 0.0,
+                            "end": 1.0,
+                            "speaker": "SPEAKER_00",
+                            "text": f"pass-{m1_calls}",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        return output_path
+
+    monkeypatch.setattr(run_all, "run_m1", fake_m1)
+
+    # Pass 1: populates cache
+    assert run_all.main([str(video), "--mode", "transcribe", "--translated-json", str(out_json)]) == 0
+    assert m1_calls == 1
+    assert json.loads(out_json.read_text(encoding="utf-8"))["segments"][0]["source_text"] == "pass-1"
+
+    # Pass 2 without --no-asr-cache: reuses cache
+    assert run_all.main([str(video), "--mode", "transcribe", "--translated-json", str(out_json)]) == 0
+    assert m1_calls == 1
+
+    # Pass 3 with --no-asr-cache: bypasses cache and runs fresh M1
+    assert (
+        run_all.main(
+            [
+                str(video),
+                "--mode",
+                "transcribe",
+                "--translated-json",
+                str(out_json),
+                "--no-asr-cache",
+            ]
+        )
+        == 0
+    )
+    assert m1_calls == 2
+    assert json.loads(out_json.read_text(encoding="utf-8"))["segments"][0]["source_text"] == "pass-2"
+
+    # Cache key also differentiates remove_vocals
+    c_raw = run_all._get_asr_cache_path(video.resolve(), None, None, False, None, remove_vocals=False)
+    c_voc = run_all._get_asr_cache_path(video.resolve(), None, None, False, None, remove_vocals=True)
+    assert c_raw != c_voc

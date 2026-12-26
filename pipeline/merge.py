@@ -50,16 +50,58 @@ def escape_subtitles_filter_path(subtitle_path: Path) -> str:
     )
 
 
-# Automatic studio vocal chain applied to dubbed Khmer speech so neural TTS
-# sounds warmer, clearer over background music, and evenly leveled with zero
-# manual tweaking required.
+# Automatic studio vocal chain tuned for Khmer neural TTS (cuts Edge MP3 nasal/harsh
+# mids around 1 kHz & 3.1 kHz, adds clean low-mid warmth and smooth high-end air so
+# dubbed speech sounds fuller and more pleasant over video audio).
 STUDIO_VOCAL_POLISH_FILTERS: tuple[str, ...] = (
     "highpass=f=80",
-    "equalizer=f=180:t=q:w=1.2:g=1.5",
-    "equalizer=f=3200:t=q:w=1.4:g=2.0",
-    "acompressor=threshold=-14dB:ratio=1.6:attack=15:release=180:makeup=1.0dB",
+    "equalizer=f=190:t=q:w=1.1:g=2.0",
+    "equalizer=f=1050:t=q:w=1.4:g=-1.8",
+    "equalizer=f=3100:t=q:w=1.5:g=-1.1",
+    "treble=g=1.9:f=6000:t=s:w=0.7",
+    "acompressor=threshold=-16dB:ratio=1.8:attack=12:release=160:makeup=1.5dB",
     "alimiter=limit=0.95:attack=5:release=50",
 )
+
+
+def polish_vocal_wav(
+    wav_path: Path,
+    sample_rate: int = 24000,
+) -> Path:
+    """Apply ``STUDIO_VOCAL_POLISH_FILTERS`` in-place to a single WAV (e.g. voice preview)."""
+    if not wav_path.is_file() or wav_path.stat().st_size <= 44:
+        return wav_path
+    if shutil.which("ffmpeg") is None:
+        return wav_path
+
+    tmp_out = wav_path.with_suffix(".polish.wav")
+    try:
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(wav_path),
+            "-af",
+            ",".join(STUDIO_VOCAL_POLISH_FILTERS),
+            "-acodec",
+            "pcm_s16le",
+            "-ar",
+            str(sample_rate),
+            "-ac",
+            "1",
+            str(tmp_out),
+        ]
+        run_ffmpeg(cmd, f"polishing vocal preview '{wav_path.name}'")
+        if tmp_out.is_file() and tmp_out.stat().st_size > 44:
+            tmp_out.replace(wav_path)
+    except Exception:
+        pass
+    finally:
+        tmp_out.unlink(missing_ok=True)
+    return wav_path
 
 
 def _build_dub_audio_filters(

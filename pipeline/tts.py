@@ -113,6 +113,12 @@ _GENDER_ROUTING_PROFILES: dict[str, dict[str, Any]] = {
         "ranks": {},
     },
 }
+# Natural default prosody lift for Edge's base Khmer voices so plain Sreymom/Piseth
+# sound livelier and warmer instead of stiff newsreader 0Hz/0%.
+EDGE_BASE_VOICE_TUNING: dict[str, tuple[int, int]] = {
+    "km-KH-SreymomNeural": (5, 5),
+    "km-KH-PisethNeural": (5, 5),
+}
 # Curated natural-sounding Edge TTS presets (mild pitch/rate deltas only so
 # voices stay clear and avoid robotic/chipmunk artifacts).
 EDGE_VOICE_PRESETS: dict[str, tuple[str, int, int]] = {
@@ -137,23 +143,34 @@ _LEGACY_EDGE_VOICE_ALIASES: dict[str, str] = {
 }
 
 
+_EDGE_PITCH_MIN_HZ = -16
+_EDGE_PITCH_MAX_HZ = 16
+_EDGE_RATE_MIN_PCT = -25
+_EDGE_RATE_MAX_PCT = 50
+_MAX_TOTAL_COMBINED_SPEED = 1.95
+
+
 def resolve_edge_voice_preset(
     voice: str,
     pitch_hz: int = 0,
     rate_pct: int = 0,
 ) -> tuple[str, int, int]:
-    """Resolve virtual Edge voice presets into (base_voice, pitch_hz, rate_pct)."""
+    """Resolve virtual Edge voice presets into safely clamped (base_voice, pitch_hz, rate_pct)."""
     cleaned = str(voice or DEFAULT_EDGE_VOICE).strip() or DEFAULT_EDGE_VOICE
     cleaned = _LEGACY_EDGE_VOICE_ALIASES.get(cleaned, cleaned)
     preset = EDGE_VOICE_PRESETS.get(cleaned)
     if preset is None:
-        return cleaned, int(round(pitch_hz)), int(round(rate_pct))
-    base_voice, preset_pitch, preset_rate = preset
-    return (
-        base_voice,
-        preset_pitch + int(round(pitch_hz)),
-        preset_rate + int(round(rate_pct)),
-    )
+        base_voice = cleaned
+        base_pitch, base_rate = EDGE_BASE_VOICE_TUNING.get(cleaned, (0, 0))
+        total_pitch = base_pitch + int(round(pitch_hz))
+        total_rate = base_rate + int(round(rate_pct))
+    else:
+        base_voice, preset_pitch, preset_rate = preset
+        total_pitch = preset_pitch + int(round(pitch_hz))
+        total_rate = preset_rate + int(round(rate_pct))
+    clamped_pitch = max(_EDGE_PITCH_MIN_HZ, min(_EDGE_PITCH_MAX_HZ, total_pitch))
+    clamped_rate = max(_EDGE_RATE_MIN_PCT, min(_EDGE_RATE_MAX_PCT, total_rate))
+    return base_voice, clamped_pitch, clamped_rate
 
 
 def _select_pitch_ranked_presets(
@@ -241,6 +258,7 @@ def resolve_speaker_voices_from_genders(
                 resolved[str(speaker)] = str(voice_id).strip()
     return resolved or None
 DEFAULT_SAMPLE_RATE = 24000
+_EDGE_CALL_LOCK = threading.Lock()
 _EDGE_MIN_INTERVAL_SEC = 0.25
 _LAST_EDGE_CALL_AT = 0.0
 
@@ -318,10 +336,16 @@ def _synthesize_edge(
     last_exc: Exception | None = None
 
     for attempt in range(3):
-        elapsed = time.monotonic() - _LAST_EDGE_CALL_AT
-        if _LAST_EDGE_CALL_AT > 0.0 and elapsed < _EDGE_MIN_INTERVAL_SEC:
-            time.sleep(_EDGE_MIN_INTERVAL_SEC - elapsed)
-        _LAST_EDGE_CALL_AT = time.monotonic()
+        wait_sec = 0.0
+        with _EDGE_CALL_LOCK:
+            now = time.monotonic()
+            if _LAST_EDGE_CALL_AT > 0.0 and (now - _LAST_EDGE_CALL_AT) < _EDGE_MIN_INTERVAL_SEC:
+                wait_sec = _EDGE_MIN_INTERVAL_SEC - (now - _LAST_EDGE_CALL_AT)
+                _LAST_EDGE_CALL_AT = now + wait_sec
+            else:
+                _LAST_EDGE_CALL_AT = now
+        if wait_sec > 0.0:
+            time.sleep(wait_sec)
 
         try:
             resolved_voice, resolved_pitch, resolved_rate = resolve_edge_voice_preset(
@@ -1081,7 +1105,7 @@ def _build_cache_paths(
         return None
     cache_dir.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {
-        "v": 4,
+        "v": 6,
         "text": spoken_text,
         "backend": backend,
         "voice": voice,
@@ -1116,7 +1140,7 @@ def _build_raw_cache_path(
     raw_dir = cache_dir / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {
-        "v": 2,
+        "v": 3,
         "text": spoken_text,
         "backend": backend,
         "voice": voice,
@@ -1160,7 +1184,7 @@ def _synthesize_fitted_segment(
     prefetched_raw_wav: Path | None = None,
 ) -> tuple[float, float, float, float, bool]:
     """Synthesize one segment, normalize Khmer text, trim silence, and fit slot timing."""
-    spoken_text = normalize_khmer_tts_text(km_text) or km_text.strip()
+    spoken_text = normalize_khmer_tts_text(km_text)
     if not has_speakable_text(spoken_text):
         silent_len = max(1, int(round(0.2 * sample_rate)))
         write_pcm16_mono_wav(
@@ -1227,11 +1251,15 @@ def _synthesize_fitted_segment(
             assert raw_cache_path is not None
             shutil.copy2(raw_cache_path, raw_seg_wav)
         else:
-            synth_voice, synth_pitch, synth_rate = (
-                resolve_edge_voice_preset(voice, pitch_hz=pitch_hz, rate_pct=rate_pct)
-                if backend == "edge"
-                else (voice, pitch_hz, rate_pct)
-            )
+            # Let _synthesize_edge resolve Edge presets/base tuning once so base
+            # tuning is never double-applied; custom synth callables receive
+            # already-resolved (voice, pitch_hz, rate_pct).
+            if backend == "edge" and synth is not _synthesize_edge:
+                synth_voice, synth_pitch, synth_rate = resolve_edge_voice_preset(
+                    voice, pitch_hz=pitch_hz, rate_pct=rate_pct
+                )
+            else:
+                synth_voice, synth_pitch, synth_rate = voice, pitch_hz, rate_pct
             synth(
                 spoken_text,
                 raw_seg_wav,
@@ -1281,8 +1309,10 @@ def _synthesize_fitted_segment(
         # Native Edge Neural speaking-rate adaptation: for extreme overflows
         # (>1.45x, where even formant-preserving rubberband would sound rushed),
         # re-synthesize ONCE with Edge TTS's native neural prosody rate so fast
-        # dialogue sounds like a natural Khmer voice actor. Moderate fits (<=1.45x)
-        # stay zero-extra-network via formant-preserving rubberband.
+        # dialogue sounds like a natural Khmer voice actor. Track the measured
+        # native speedup so subsequent FFmpeg atempo stays capped to a clear,
+        # intelligible combined speed instead of stacking to garbled speech.
+        native_speed_factor = 1.0
         if (
             backend == "edge"
             and synth is _synthesize_edge
@@ -1311,16 +1341,13 @@ def _synthesize_fitted_segment(
                             assert fast_cache_path is not None
                             shutil.copy2(fast_cache_path, fast_raw_wav)
                         else:
-                            fv, fp, fr = resolve_edge_voice_preset(
-                                voice, pitch_hz=pitch_hz, rate_pct=adaptive_rate
-                            )
                             synth(
                                 spoken_text,
                                 fast_raw_wav,
                                 sample_rate=sample_rate,
-                                voice=fv,
-                                rate_pct=fr,
-                                pitch_hz=fp,
+                                voice=voice,
+                                rate_pct=adaptive_rate,
+                                pitch_hz=pitch_hz,
                             )
                             if fast_cache_path is not None and _is_usable_cached_wav(
                                 fast_raw_wav, sample_rate
@@ -1343,6 +1370,7 @@ def _synthesize_fitted_segment(
                                     target_duration=slot_duration,
                                 )
                             if 0.1 < fast_dur < fit_source_duration * 0.96:
+                                native_speed_factor = fit_source_duration / fast_dur
                                 shutil.copy2(fast_raw_wav, raw_seg_wav)
                                 fit_source_duration = fast_dur
                                 # Recompute comfortable gap borrow for the faster native clip
@@ -1358,17 +1386,33 @@ def _synthesize_fitted_segment(
                     except Exception:
                         pass
 
+        # Account for any native neural speedup already baked into raw_seg_wav so
+        # FFmpeg atempo never stacks on top into unintelligible >2x speech.
+        if native_speed_factor > 1.0:
+            total_soft_cap = max(max_speed, min(1.55, max_speed + 0.20))
+            total_drift_cap = max(
+                effective_cap, min(_MAX_TOTAL_COMBINED_SPEED, effective_cap + 0.10)
+            )
+            remaining_max_speed = max(1.0, total_soft_cap / native_speed_factor)
+            remaining_effective_cap = max(1.0, total_drift_cap / native_speed_factor)
+        else:
+            total_drift_cap = max(effective_cap, _MAX_TOTAL_COMBINED_SPEED)
+            remaining_max_speed = max_speed
+            remaining_effective_cap = effective_cap
+
         applied_tempo = base_tempo
         expected_duration = (
             fit_source_duration / base_tempo if base_tempo > 0 else fit_source_duration
         )
         if (
-            max_speed > 1.0
+            remaining_max_speed > 1.0
             and effective_slot > 0.0
             and expected_duration > effective_slot * 1.03
         ):
             fit_tempo = fit_source_duration / effective_slot
-            applied_tempo = min(max(max_speed, base_tempo), max(base_tempo, fit_tempo))
+            applied_tempo = min(
+                max(remaining_max_speed, base_tempo), max(base_tempo, fit_tempo)
+            )
 
         if (
             prevent_drift
@@ -1378,7 +1422,7 @@ def _synthesize_fitted_segment(
         ):
             drift_tempo = fit_source_duration / hard_slot_limit
             applied_tempo = min(
-                max(effective_cap, applied_tempo),
+                max(remaining_effective_cap, applied_tempo),
                 max(applied_tempo, drift_tempo),
             )
 
@@ -1404,7 +1448,11 @@ def _synthesize_fitted_segment(
             ):
                 post_dur = get_wav_duration(out_wav)
                 if post_dur > hard_slot_limit + 0.015:
-                    nudge = min(post_dur / hard_slot_limit, max(1.0, 2.0 / max(applied_tempo, 1.0)))
+                    combined_now = max(applied_tempo * native_speed_factor, 1.0)
+                    nudge = min(
+                        post_dur / hard_slot_limit,
+                        max(1.0, total_drift_cap / combined_now),
+                    )
                     if nudge > 1.015:
                         tmp_nudge = Path(tmp_dir) / "nudge.wav"
                         try:
@@ -1419,6 +1467,7 @@ def _synthesize_fitted_segment(
                             applied_tempo = round(applied_tempo * nudge, 3)
                         except Exception:
                             pass
+    reported_tempo = round(applied_tempo * native_speed_factor, 3)
     final_duration = get_wav_duration(out_wav)
     if cache_file is not None:
         try:
@@ -1427,7 +1476,7 @@ def _synthesize_fitted_segment(
                 json.dumps(
                     {
                         "raw_duration": raw_duration,
-                        "applied_tempo": applied_tempo,
+                        "applied_tempo": reported_tempo,
                         "effective_slot": effective_slot,
                     }
                 ),
@@ -1435,7 +1484,7 @@ def _synthesize_fitted_segment(
             )
         except Exception:
             pass
-    return raw_duration, final_duration, applied_tempo, effective_slot, False
+    return raw_duration, final_duration, reported_tempo, effective_slot, False
 
 
 def synthesize_preview(
@@ -1448,6 +1497,7 @@ def synthesize_preview(
     rate_pct: int = 0,
     pitch_hz: int = 0,
     style: str = "",
+    emotion: str = "",
     sample_rate: int = DEFAULT_SAMPLE_RATE,
     cache_dir: Path | None = None,
     synthesizer_fn: Callable[..., Path] | None = None,
@@ -1456,6 +1506,19 @@ def synthesize_preview(
     cleaned = text.strip()
     if not cleaned:
         raise ValueError("Preview text cannot be empty.")
+
+    eff_rate = int(round(rate_pct))
+    eff_pitch = int(round(pitch_hz))
+    emo_gain_db = 0.0
+    clean_emotion = str(emotion or "").strip().lower()
+    if backend == "edge" and clean_emotion:
+        from pipeline.voice_match import resolve_edge_emotion_preset
+
+        emo_preset = resolve_edge_emotion_preset(clean_emotion)
+        if emo_preset is not None:
+            eff_rate += int(emo_preset["rate_pct"])
+            eff_pitch += int(emo_preset["pitch_hz"])
+            emo_gain_db = float(emo_preset["gain_db"])
 
     synth = synthesizer_fn or get_tts_synthesizer(backend)
     resolved_cache = cache_dir if cache_dir is not None else (
@@ -1471,14 +1534,25 @@ def synthesize_preview(
         max_speed=max_speed,
         sample_rate=sample_rate,
         backend=backend,
-        rate_pct=int(round(rate_pct)),
-        pitch_hz=int(round(pitch_hz)),
+        rate_pct=eff_rate,
+        pitch_hz=eff_pitch,
         style=str(style or "").strip(),
         cache_dir=resolved_cache,
     )
+    if backend == "edge" and clean_emotion:
+        from pipeline.voice_match import apply_emotion_tone, apply_gain_db
+
+        apply_emotion_tone(output_wav_path, clean_emotion, sample_rate=sample_rate)
+        if emo_gain_db:
+            apply_gain_db(output_wav_path, emo_gain_db, sample_rate)
+    from pipeline.merge import polish_vocal_wav
+
+    polish_vocal_wav(output_wav_path, sample_rate=sample_rate)
+    final_duration = get_wav_duration(output_wav_path)
     return {
         "backend": backend,
         "voice": voice,
+        "emotion": clean_emotion,
         "output_wav": str(output_wav_path),
         "raw_tts_duration": round(raw_duration, 3),
         "final_tts_duration": round(final_duration, 3),
@@ -1514,9 +1588,17 @@ def preview_segments_batch(
             voice = str(item.get("voice") or default_voice)
             rate_pct = int(round(float(item.get("rate", 0) or 0)))
             pitch_hz = int(round(float(item.get("pitch", 0) or 0)))
+            emotion = str(item.get("emotion") or "").strip().lower()
+            if backend == "edge" and emotion:
+                from pipeline.voice_match import resolve_edge_emotion_preset
+
+                emo_preset = resolve_edge_emotion_preset(emotion)
+                if emo_preset is not None:
+                    rate_pct += int(emo_preset["rate_pct"])
+                    pitch_hz += int(emo_preset["pitch_hz"])
             prepared.append((idx, text, slot, voice, rate_pct, pitch_hz))
 
-            spoken = normalize_khmer_tts_text(text) or text
+            spoken = normalize_khmer_tts_text(text)
             if backend == "edge" and synth is _synthesize_edge and has_speakable_text(spoken):
                 paths = _build_cache_paths(
                     cache_dir=resolved_cache,
@@ -1683,18 +1765,37 @@ def synthesize_segments(
         line_plan = (delivery_plan or {}).get(idx) or {}
         if line_plan.get("voice") and not seg.get("voice"):
             seg_voice = str(line_plan["voice"])
+        explicit_emotion = str(seg.get("emotion") or "").strip().lower()
+        seg_emotion = explicit_emotion or str(line_plan.get("emotion") or "").strip().lower()
+        emo_preset = None
+        if backend == "edge" and explicit_emotion:
+            from pipeline.voice_match import resolve_edge_emotion_preset
+
+            emo_preset = resolve_edge_emotion_preset(explicit_emotion)
+
         seg_rate = int(
             round(float(seg["rate"] if seg.get("rate") is not None else auto_rate))
         )
-        if seg.get("rate") is None and line_plan.get("rate_pct"):
+        if emo_preset is not None:
+            seg_rate += int(emo_preset["rate_pct"])
+        elif seg.get("rate") is None and line_plan.get("rate_pct"):
             seg_rate += int(line_plan["rate_pct"])
+
         seg_pitch = int(
             round(float(seg["pitch"] if seg.get("pitch") is not None else auto_pitch))
         )
-        if seg.get("pitch") is None and line_plan.get("pitch_hz"):
+        if emo_preset is not None:
+            seg_pitch += int(emo_preset["pitch_hz"])
+        elif seg.get("pitch") is None and line_plan.get("pitch_hz"):
             seg_pitch += int(line_plan["pitch_hz"])
+
+        seg_gain_db = (
+            float(emo_preset["gain_db"])
+            if emo_preset is not None
+            else float(line_plan.get("gain_db") or 0.0)
+        )
         seg_style = str(seg.get("style") or line_plan.get("style") or "").strip()
-        spoken_text = normalize_khmer_tts_text(km_text) or km_text
+        spoken_text = normalize_khmer_tts_text(km_text)
 
         effective_cap = _compute_effective_speed_cap(
             max_speed, hard_slot_limit, prevent_drift
@@ -1759,7 +1860,8 @@ def synthesize_segments(
                 "rate": seg_rate,
                 "pitch": seg_pitch,
                 "style": seg_style,
-                "gain_db": float(line_plan.get("gain_db") or 0.0),
+                "emotion": seg_emotion,
+                "gain_db": seg_gain_db,
                 "voice_swapped": bool(line_plan.get("swapped")),
             }
         )
@@ -1891,7 +1993,9 @@ def synthesize_segments(
                     )
                 if final_seg_duration > remaining_budget + 0.015:
                     extra_tempo = final_seg_duration / remaining_budget
-                    max_extra = max(1.0, 2.0 / max(applied_tempo, 1.0))
+                    max_extra = max(
+                        1.0, _MAX_TOTAL_COMBINED_SPEED / max(applied_tempo, 1.0)
+                    )
                     needed = min(extra_tempo, max_extra)
                     if needed > 1.02:
                         tmp_tight = seg_wav.with_suffix(".tight.wav")
@@ -1932,6 +2036,14 @@ def synthesize_segments(
                 if start_sec + nudge + final_seg_duration <= max_safe_end:
                     timeline_start = round(start_sec + nudge, 3)
 
+            if backend == "edge" and job["emotion"]:
+                try:
+                    from pipeline.voice_match import apply_emotion_tone
+
+                    apply_emotion_tone(seg_wav, job["emotion"], sample_rate=sample_rate)
+                except Exception:
+                    pass
+
             applied_gain_db = 0.0
             if job["gain_db"]:
                 try:
@@ -1955,6 +2067,7 @@ def synthesize_segments(
                     "rate": job["rate"],
                     "pitch": job["pitch"],
                     "style": job["style"],
+                    "emotion": job["emotion"],
                     "gain_db": applied_gain_db,
                     "voice_swapped": job["voice_swapped"],
                     "effective_slot": round(effective_slot, 3),

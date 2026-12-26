@@ -373,6 +373,156 @@ def _request_with_retries(
     raise RuntimeError(f"{label} request failed without a response.")  # pragma: no cover
 
 
+_ASR_NORM_STRIP_RE = re.compile(
+    r"[\s\.,!?;:\-–—…~\"'()\[\]{}。！？，、：「」『』《》〈〉«»“”។៕៖]+"
+)
+_INTRA_SEGMENT_LOOP_RE = re.compile(
+    r"(.{2,32}?)(?:[\s,，.。!！?？、;；\-–—]*\1){3,}"
+)
+
+
+def _norm_asr_key(text: str) -> str:
+    """Normalize ASR segment text for repetition-loop detection."""
+    return _ASR_NORM_STRIP_RE.sub("", (text or "").strip().lower())
+
+
+def _collapse_intra_segment_loop(text: str) -> str:
+    """Collapse degenerate 4x+ phrase loops occurring inside a single ASR segment."""
+    cleaned = (text or "").strip()
+    if len(cleaned) < 8:
+        return cleaned
+    collapsed = _INTRA_SEGMENT_LOOP_RE.sub(lambda m: m.group(1).strip(), cleaned)
+    return re.sub(r"[ \t]{2,}", " ", collapsed).strip()
+
+
+def _is_low_confidence_hallucination(
+    no_speech_prob: Any,
+    avg_logprob: Any,
+    compression_ratio: Any,
+) -> bool:
+    """Return True if Whisper segment confidence metrics indicate a silence/loop hallucination."""
+    try:
+        nsp = float(no_speech_prob) if no_speech_prob is not None else None
+    except (TypeError, ValueError):
+        nsp = None
+    try:
+        alp = float(avg_logprob) if avg_logprob is not None else None
+    except (TypeError, ValueError):
+        alp = None
+    try:
+        cr = float(compression_ratio) if compression_ratio is not None else None
+    except (TypeError, ValueError):
+        cr = None
+
+    if cr is not None and cr >= 2.6:
+        return True
+    if nsp is not None and nsp >= 0.92:
+        return True
+    if nsp is not None and alp is not None:
+        if nsp >= 0.82 and alp <= -0.80:
+            return True
+        if nsp >= 0.50 and alp <= -1.35:
+            return True
+    return False
+
+
+def dedupe_hallucinated_repetitions(
+    segments: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Collapse Whisper/ASR repetition loops across consecutive and alternating segments.
+
+    Removes classic non-speech / BGM hallucination loops:
+    - Single-phrase runs (``A, A, A, ...``): 3+ consecutive identical lines collapse to 1
+      (or 2 back-to-back identical longer sentences within <= 1.0s gap).
+    - Alternating 2-line / 3-line ping-pong loops (``A, B, A, B, A, B, ...``): collapses
+      repeated cycles down to the first single cycle.
+    - Degenerate 4x+ repeated phrases inside a single segment.
+    """
+    if not segments:
+        return segments
+
+    # Pass 0: collapse 4x+ phrase loops inside any single segment.
+    working: list[dict[str, Any]] = []
+    for seg in segments:
+        item = dict(seg)
+        item["text"] = _collapse_intra_segment_loop(str(item.get("text") or ""))
+        if item["text"]:
+            working.append(item)
+
+    def _collapse_consecutive(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        n = len(items)
+        i = 0
+        while i < n:
+            key = _norm_asr_key(items[i].get("text", ""))
+            if not key:
+                out.append(items[i])
+                i += 1
+                continue
+            j = i + 1
+            while j < n and _norm_asr_key(items[j].get("text", "")) == key:
+                j += 1
+            run_len = j - i
+            if run_len >= 3:
+                # 3+ identical lines in a row -> ASR repetition loop; keep only the first.
+                out.append(items[i])
+            elif run_len == 2:
+                gap = float(items[i + 1].get("start", 0.0)) - float(items[i].get("end", 0.0))
+                if len(key) >= 6 and gap <= 1.0:
+                    # Back-to-back duplicate sentence (chunk/VAD boundary overlap).
+                    out.append(items[i])
+                else:
+                    out.append(items[i])
+                    out.append(items[i + 1])
+            else:
+                out.append(items[i])
+            i = j
+        return out
+
+    def _collapse_cycles(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        keys = [_norm_asr_key(seg.get("text", "")) for seg in items]
+        n = len(items)
+        i = 0
+        while i < n:
+            matched_cycle = False
+            for period in (2, 3):
+                if i + period * 2 >= n:
+                    continue
+                pattern = keys[i : i + period]
+                if not all(pattern) or len(set(pattern)) < 2:
+                    continue
+                j = i + period
+                while j < n and keys[j] == pattern[(j - i) % period]:
+                    j += 1
+                span = j - i
+                # Require at least 2.5 cycles for period=2 (>=5 lines: A,B,A,B,A)
+                # or 2.33 cycles for period=3 (>=7 lines: A,B,C,A,B,C,A).
+                min_span = 5 if period == 2 else 7
+                if span >= min_span:
+                    out.extend(items[i : i + period])
+                    i = j
+                    matched_cycle = True
+                    break
+            if not matched_cycle:
+                out.append(items[i])
+                i += 1
+        return out
+
+    before = len(working)
+    cleaned = _collapse_consecutive(working)
+    cleaned = _collapse_cycles(cleaned)
+    cleaned = _collapse_consecutive(cleaned)
+    removed = before - len(cleaned)
+    if removed > 0:
+        print(
+            f"[asr] Removed {removed} hallucinated duplicate/loop segment(s).",
+            file=sys.stderr,
+            flush=True,
+        )
+    return cleaned
+
+
 def _normalize_segments(
     raw_segments: list[dict[str, Any]],
     duration: float,
@@ -386,6 +536,12 @@ def _normalize_segments(
         text = str(seg.get("text") or "").strip()
         if not text:
             continue
+        if _is_low_confidence_hallucination(
+            seg.get("no_speech_prob"),
+            seg.get("avg_logprob"),
+            seg.get("compression_ratio"),
+        ):
+            continue
         start = _parse_timestamp_seconds(seg.get("start", 0.0))
         end = _parse_timestamp_seconds(seg.get("end", start))
         if duration > 0:
@@ -398,7 +554,7 @@ def _normalize_segments(
                 "text": text,
             }
         )
-    return segments
+    return dedupe_hallucinated_repetitions(segments)
 
 
 def _transcribe_openai_compatible(
@@ -553,6 +709,7 @@ def _transcribe_gemini(
         f"{lang_hint}"
         "Do NOT skip quiet dialogue, short exclamations, fast speech, or lines spoken "
         "over background music — cover the entire audio timeline from start to finish. "
+        "NEVER repeat or loop the same phrase over silence, music, or non-speech sounds. "
         "Split the transcription into natural sentence/phrase segments with accurate "
         "`start` and `end` timestamps in seconds (numbers). "
         'Return JSON only matching {"language": "<iso-code>", '
@@ -834,6 +991,12 @@ def _extract_whisper_segments(
         text = str(getattr(seg, "text", "") or "").strip()
         if not text:
             continue
+        if _is_low_confidence_hallucination(
+            getattr(seg, "no_speech_prob", None),
+            getattr(seg, "avg_logprob", None),
+            getattr(seg, "compression_ratio", None),
+        ):
+            continue
         if filter_hallucinations and _is_hallucinated_gap_text(text):
             continue
         words = getattr(seg, "words", None) or []
@@ -941,6 +1104,12 @@ def _recover_missing_speech_gaps(
             kwargs["condition_on_previous_text"] = False
         if "no_speech_threshold" in sig_params:
             kwargs["no_speech_threshold"] = 0.75
+        if "compression_ratio_threshold" in sig_params:
+            kwargs["compression_ratio_threshold"] = 2.2
+        if "repetition_penalty" in sig_params:
+            kwargs["repetition_penalty"] = 1.1
+        if "no_repeat_ngram_size" in sig_params:
+            kwargs["no_repeat_ngram_size"] = 3
         if "temperature" in sig_params:
             kwargs["temperature"] = 0.0
         try:
@@ -1017,6 +1186,14 @@ def _run_whisper_transcribe(
             transcribe_kwargs["condition_on_previous_text"] = False
         if "no_speech_threshold" in sig_params:
             transcribe_kwargs["no_speech_threshold"] = 0.75
+        if "hallucination_silence_threshold" in sig_params:
+            transcribe_kwargs["hallucination_silence_threshold"] = 2.0
+        if "compression_ratio_threshold" in sig_params:
+            transcribe_kwargs["compression_ratio_threshold"] = 2.2
+        if "repetition_penalty" in sig_params:
+            transcribe_kwargs["repetition_penalty"] = 1.1
+        if "no_repeat_ngram_size" in sig_params:
+            transcribe_kwargs["no_repeat_ngram_size"] = 3
         if "temperature" in sig_params:
             transcribe_kwargs["temperature"] = 0.0 if device == "cpu" else [0.0, 0.2, 0.4]
     except (TypeError, ValueError):
@@ -1144,6 +1321,7 @@ def transcribe_audio(
             language=detected_language or language,
             speaker_label=speaker_label,
         )
+    segments = dedupe_hallucinated_repetitions(segments)
     print(
         f"[asr] Transcription finished: {len(segments)} segment(s) "
         f"(language={detected_language}, duration={duration:.1f}s).",

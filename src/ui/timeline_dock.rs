@@ -17,8 +17,8 @@ const TL_MIN_ZOOM: f32 = 12.0;
 const TL_MAX_ZOOM: f32 = 240.0;
 const TL_HEADER_W: f32 = 88.0;
 const TL_RULER_H: f32 = 24.0;
-const TL_CLIPS_H: f32 = 66.0;
-const TL_WAVEFORM_H: f32 = 64.0;
+const TL_CLIPS_H: f32 = 48.0;
+const TL_WAVEFORM_H: f32 = 44.0;
 const TL_MINIMAP_H: f32 = 20.0;
 
 impl StudioApp {
@@ -1736,7 +1736,6 @@ impl StudioApp {
         let primary_color = p.primary;
         let playhead_color = p.playhead;
         let cut_fill = p.cut_fill;
-        let grid_color = p.border;
         let ruler_text = p.text_dim;
 
         // Active clip range (highlighted gently across waveform lane for visual lip-sync alignment)
@@ -1792,6 +1791,7 @@ impl StudioApp {
             .relative()
             .w(px(track_width))
             .h(px(TL_RULER_H))
+            .flex_shrink_0()
             .border_b_1()
             .border_color(p.border)
             .bg(p.bg_root)
@@ -1843,6 +1843,7 @@ impl StudioApp {
             .relative()
             .w(px(track_width))
             .h(px(TL_CLIPS_H))
+            .flex_shrink_0()
             .bg(p.bg_elevated)
             .border_b_1()
             .border_color(p.border)
@@ -1930,9 +1931,9 @@ impl StudioApp {
                         .id(SharedString::from(format!("tl-clip-{idx}")))
                         .absolute()
                         .left(px(left))
-                        .top(px(6.0))
+                        .top(px(4.0))
                         .w(px(width))
-                        .h(px(TL_CLIPS_H - 12.0))
+                        .h(px(TL_CLIPS_H - 8.0))
                         .rounded(px(5.0))
                         .bg(clip_bg)
                         .when(is_active, |d| d.border_2().border_color(clip_border))
@@ -2005,7 +2006,7 @@ impl StudioApp {
                                         div()
                                             .ml(px(2.0))
                                             .w(px(1.5))
-                                            .h(px(16.0))
+                                            .h(px(12.0))
                                             .rounded(px(1.0))
                                             .bg(handle_grip),
                                     )
@@ -2019,11 +2020,11 @@ impl StudioApp {
                                 .min_w_0()
                                 .h_full()
                                 .px(px(3.0))
-                                .py(px(3.0))
+                                .py(px(2.0))
                                 .flex()
                                 .flex_col()
                                 .justify_center()
-                                .gap(px(2.0))
+                                .gap(px(1.0))
                                 .when(show_two_row, |d| {
                                     d.child(
                                         div()
@@ -2102,7 +2103,7 @@ impl StudioApp {
                                             .overflow_hidden()
                                             .text_ellipsis()
                                             .whitespace_nowrap()
-                                            .text_size(px(11.5))
+                                            .text_size(px(10.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .child(label.clone()),
                                     )
@@ -2163,7 +2164,7 @@ impl StudioApp {
                                     d.child(
                                         div()
                                             .w(px(1.5))
-                                            .h(px(16.0))
+                                            .h(px(12.0))
                                             .rounded(px(1.0))
                                             .bg(handle_grip),
                                     )
@@ -2314,6 +2315,7 @@ impl StudioApp {
             .min_w_full()
             .h_full()
             .min_h(px(TL_RULER_H + TL_CLIPS_H + TL_WAVEFORM_H))
+            .bg(p.bg_root)
             .flex()
             .flex_col()
             .cursor_pointer()
@@ -2333,11 +2335,11 @@ impl StudioApp {
             .child(
                 div()
                     .w(px(track_width))
-                    .flex_1()
-                    .min_h(px(TL_WAVEFORM_H))
+                    .h(px(TL_WAVEFORM_H))
+                    .flex_shrink_0()
                     .bg(p.bg_panel)
                     .border_b_1()
-                    .border_color(grid_color)
+                    .border_color(p.border)
                     .child(wf_canvas),
             )
             // Capture bounds for mouse-to-time mapping
@@ -2506,6 +2508,7 @@ impl StudioApp {
             .child(
                 div()
                     .h(px(TL_RULER_H))
+                    .flex_shrink_0()
                     .px(px(8.0))
                     .bg(p.bg_root)
                     .border_b_1()
@@ -2534,6 +2537,7 @@ impl StudioApp {
                 div()
                     .relative()
                     .h(px(TL_CLIPS_H))
+                    .flex_shrink_0()
                     .pl(px(9.0))
                     .pr(px(6.0))
                     .border_b_1()
@@ -2541,7 +2545,7 @@ impl StudioApp {
                     .flex()
                     .flex_col()
                     .justify_center()
-                    .gap(px(4.0))
+                    .gap(px(2.0))
                     .child(
                         div()
                             .absolute()
@@ -2592,8 +2596,8 @@ impl StudioApp {
             .child(
                 div()
                     .relative()
-                    .flex_1()
-                    .min_h(px(TL_WAVEFORM_H))
+                    .h(px(TL_WAVEFORM_H))
+                    .flex_shrink_0()
                     .pl(px(9.0))
                     .pr(px(6.0))
                     .border_b_1()
@@ -2601,7 +2605,7 @@ impl StudioApp {
                     .flex()
                     .flex_col()
                     .justify_center()
-                    .gap(px(4.0))
+                    .gap(px(2.0))
                     .child(
                         div()
                             .absolute()
@@ -2644,7 +2648,7 @@ impl StudioApp {
                             .id("tl-src-mix-toggle")
                             .cursor_pointer()
                             .px(px(4.0))
-                            .py(px(1.5))
+                            .py(px(1.0))
                             .rounded(px(3.0))
                             .bg(p.bg_panel)
                             .border_1()

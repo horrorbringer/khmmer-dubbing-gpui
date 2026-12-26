@@ -75,6 +75,8 @@ pub struct DubbingOptions {
     pub fit_gaps: bool,
     #[serde(default = "default_true")]
     pub match_delivery: bool,
+    #[serde(default)]
+    pub no_asr_cache: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

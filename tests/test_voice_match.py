@@ -382,3 +382,128 @@ def test_decode_gemini_wav_container(tmp_path: Path) -> None:
     with wave.open(str(out_wav), "rb") as wf:
         assert wf.getframerate() == 24000
         assert wf.getnchannels() == 1
+
+
+def test_plan_swaps_low_ratio_minority_and_single_cameo_in_long_episode() -> None:
+    # 30-line male episode with only 2 female lines (~6.7%, below the old 10% cutoff).
+    pitches = [115.0] * 28 + [225.0, 230.0]
+    samples, segments = _build_track([(f0, 0.25) for f0 in pitches])
+    feats = analyze_line_delivery(samples, segments)
+    plan = build_delivery_plan(
+        segments, feats, {"SPEAKER_00": "km-KH-PisethNeural"}, "km-KH-PisethNeural"
+    )
+    swapped = sorted(i for i, p in plan.items() if p.get("swapped"))
+    assert swapped == [28, 29]
+    assert all(plan[i]["voice"] == "km-KH-SreymomNeural" for i in swapped)
+
+    # Even a single unmistakable female cameo line (235 Hz, 1.2s) inside a male speaker swaps.
+    pitches_cameo = [115.0] * 10 + [235.0]
+    samples_c, segments_c = _build_track([(f0, 0.25) for f0 in pitches_cameo])
+    feats_c = analyze_line_delivery(samples_c, segments_c)
+    plan_c = build_delivery_plan(
+        segments_c, feats_c, {"SPEAKER_00": "km-KH-PisethNeural"}, "km-KH-PisethNeural"
+    )
+    assert [i for i, p in plan_c.items() if p.get("swapped")] == [10]
+    assert plan_c[10]["voice"] == "km-KH-SreymomNeural"
+
+
+def test_plan_auto_speakers_corrects_majority_wrong_default_voice() -> None:
+    # Simulates imported subtitles or unedited default (female Sreymom) on a mostly-male video.
+    pitches = [110.0, 115.0, 108.0, 112.0, 118.0, 225.0]
+    samples, segments = _build_track([(f0, 0.25) for f0 in pitches])
+    feats = analyze_line_delivery(samples, segments)
+
+    # Without auto_speakers (explicit user voice choice), majority mismatch is respected.
+    explicit_plan = build_delivery_plan(segments, feats, None, "km-KH-SreymomNeural")
+    assert not any(p.get("swapped") for p in explicit_plan.values())
+
+    # With auto_speakers={"SPEAKER_00"}, all 5 male lines swap cleanly to Piseth while line 5 stays Sreymom.
+    auto_plan = build_delivery_plan(
+        segments,
+        feats,
+        None,
+        "km-KH-SreymomNeural",
+        auto_speakers={"SPEAKER_00"},
+    )
+    swapped = sorted(i for i, p in auto_plan.items() if p.get("swapped"))
+    assert swapped == [0, 1, 2, 3, 4]
+    assert all(auto_plan[i]["voice"] == "km-KH-PisethNeural" for i in swapped)
+    assert not auto_plan.get(5, {}).get("swapped")
+
+
+def test_plan_resolves_borderline_pitch_via_embeddings_and_skips_shared_pitch_on_swap(
+    tmp_path: Path,
+) -> None:
+    # 2 clear male (112, 116), 2 clear female (222, 228), plus 1 borderline male (158 Hz)
+    # and 1 borderline female (182 Hz) distinguished by speaker embeddings.
+    pitches = [112.0, 116.0, 222.0, 228.0, 158.0, 182.0]
+    samples, segments = _build_track([(f0, 0.25) for f0 in pitches])
+
+    def fake_embed(chunk: np.ndarray) -> np.ndarray:
+        from pipeline.diarize import estimate_pitch_hz
+
+        p = estimate_pitch_hz(chunk) or 150.0
+        # 158 Hz has male timbre; 182 Hz has female timbre.
+        if p < 170.0:
+            return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        return np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+
+    feats = analyze_line_delivery(samples, segments, embed_fn=fake_embed)
+    plan = build_delivery_plan(
+        segments,
+        feats,
+        {"SPEAKER_00": "km-KH-PisethNeural"},
+        "km-KH-PisethNeural",
+        auto_speakers={"SPEAKER_00"},
+    )
+    swapped = sorted(i for i, p in plan.items() if p.get("swapped"))
+    # Lines 2, 3 (clear female) AND line 5 (182 Hz borderline female) swap to Sreymom;
+    # line 4 (158 Hz borderline male) stays Piseth!
+    assert swapped == [2, 3, 5]
+
+    # Swapped lines must NOT inherit another speaker's shared-voice pitch offset.
+    seen: list[tuple[str, int, int]] = []
+
+    def fake_synth(
+        _text: str,
+        wav_path: Path,
+        sample_rate: int = 24000,
+        voice: str = "",
+        rate_pct: int = 0,
+        pitch_hz: int = 0,
+        **_kwargs: object,
+    ) -> Path:
+        seen.append((voice, pitch_hz, rate_pct))
+        return write_pcm16_mono_wav(_voiced(200, 0.5, 0.3), wav_path, sample_rate=sample_rate)
+
+    tts.synthesize_segments(
+        segments=[
+            {"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00", "km_text": "សួស្តី"},
+            {"start": 1.2, "end": 2.2, "speaker": "SPEAKER_01", "km_text": "បាទ"},
+            {"start": 2.4, "end": 3.4, "speaker": "SPEAKER_01", "km_text": "អរគុណ"},
+        ],
+        output_wav_path=tmp_path / "swap_clean.wav",
+        segments_dir=tmp_path / "segs_swap",
+        backend="edge",
+        speaker_voices={
+            "SPEAKER_00": "km-KH-PisethNeural",
+            "SPEAKER_01": "km-KH-PisethNeural",
+        },
+        synthesizer_fn=fake_synth,
+        delivery_plan={
+            2: {
+                "voice": "km-KH-SreymomNeural",
+                "pitch_hz": 0,
+                "rate_pct": 0,
+                "gain_db": 0.0,
+                "swapped": True,
+            }
+        },
+    )
+    # SPEAKER_01 normally gets +9Hz/+4% shared offset on Piseth (14Hz, 9%),
+    # but swapped line #2 gets clean base Sreymom (+5Hz, +5%), NOT (+14Hz, +9%)!
+    assert seen == [
+        ("km-KH-PisethNeural", 5, 5),
+        ("km-KH-PisethNeural", 14, 9),
+        ("km-KH-SreymomNeural", 5, 5),
+    ]

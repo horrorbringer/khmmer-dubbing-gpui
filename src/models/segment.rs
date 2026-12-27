@@ -14,11 +14,15 @@ pub struct Segment {
     #[serde(default)]
     pub km_text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pitch: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emotion: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
 }
 
 /// Curated per-line Edge TTS emotion presets: `(id, label, short_hint)`.
@@ -392,6 +396,9 @@ pub fn merge_imported_subtitle_preserving_speakers(
             if seg.source_text.trim().is_empty() {
                 seg.source_text = ex.source_text.clone();
             }
+            if seg.voice.is_none() {
+                seg.voice = ex.voice.clone();
+            }
             if seg.rate.is_none() {
                 seg.rate = ex.rate;
             }
@@ -400,6 +407,9 @@ pub fn merge_imported_subtitle_preserving_speakers(
             }
             if seg.emotion.is_none() {
                 seg.emotion = ex.emotion.clone();
+            }
+            if seg.style.is_none() {
+                seg.style = ex.style.clone();
             }
             preserved += 1;
         }
@@ -727,9 +737,11 @@ mod tests {
             speaker: "SPEAKER_00".into(),
             source_text: "hello".into(),
             km_text: km.into(),
+            voice: None,
             rate: None,
             pitch: None,
             emotion: None,
+            style: None,
         }
     }
 
@@ -779,9 +791,11 @@ mod tests {
                 speaker: "SPEAKER_01".into(),
                 source_text: "你好".into(),
                 km_text: "".into(),
+                voice: Some("km-KH-PisethNeural".into()),
                 rate: Some(5),
                 pitch: Some(-2),
                 emotion: Some("whisper".into()),
+                style: None,
             },
             Segment {
                 start: 2.2,
@@ -789,9 +803,11 @@ mod tests {
                 speaker: "SPEAKER_02".into(),
                 source_text: "怎么了".into(),
                 km_text: "".into(),
+                voice: None,
                 rate: None,
                 pitch: None,
                 emotion: None,
+                style: None,
             },
         ];
         let imported = vec![
@@ -803,6 +819,7 @@ mod tests {
         assert_eq!(merged[0].speaker, "SPEAKER_01");
         assert_eq!(merged[0].source_text, "你好");
         assert_eq!(merged[0].km_text, "សួស្តី");
+        assert_eq!(merged[0].voice.as_deref(), Some("km-KH-PisethNeural"));
         assert_eq!(merged[0].rate, Some(5));
         assert_eq!(merged[0].emotion.as_deref(), Some("whisper"));
         assert_eq!(merged[1].speaker, "SPEAKER_02");
@@ -832,9 +849,11 @@ mod tests {
                 speaker: "SPEAKER_00".into(),
                 source_text: "I left the key on the kitchen table before leaving.".into(),
                 km_text: "ខ្ញុំបានទុកសោលើតុផ្ទះបាយមុនពេលចេញទៅ។".into(),
+                voice: None,
                 rate: None,
                 pitch: None,
                 emotion: None,
+                style: None,
             },
             Segment {
                 start: 1.3,
@@ -842,9 +861,11 @@ mod tests {
                 speaker: "SPEAKER_00".into(),
                 source_text: "Don't forget to bring it to Phnom Penh tomorrow.".into(),
                 km_text: String::new(),
+                voice: None,
                 rate: None,
                 pitch: None,
                 emotion: None,
+                style: None,
             },
         ];
         let mut glossary = HashMap::new();
@@ -877,5 +898,22 @@ mod tests {
         assert!(fit.contains("Previous context (for continuity only"));
         assert!(fit.contains("- I left the key on the kitchen table before leaving. => ខ្ញុំបានទុកសោលើតុផ្ទះបាយមុនពេលចេញទៅ។"));
         assert!(fit.contains("[2] (1.8s) Don't forget to bring it to Phnom Penh tomorrow."));
+    }
+
+    #[test]
+    fn preserves_per_line_voice_and_style_roundtrip() {
+        let mut s = seg(1.0, 2.5, "សួស្តី");
+        s.voice = Some("km-KH-PisethNeural".into());
+        s.style = Some("soft, hushed whisper".into());
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("\"voice\":\"km-KH-PisethNeural\""));
+        assert!(json.contains("\"style\":\"soft, hushed whisper\""));
+        let decoded: Segment = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, s);
+
+        let plain = seg(0.0, 1.0, "បាទ");
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_json.contains("\"voice\""));
+        assert!(!plain_json.contains("\"style\""));
     }
 }

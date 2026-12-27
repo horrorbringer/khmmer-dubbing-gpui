@@ -1323,16 +1323,24 @@ impl StudioApp {
             seg.speaker.as_str()
         };
         let pal = get_speaker_palette(speaker_key, speakers);
-        let spk_voice = self
-            .speaker_voices
-            .get(speaker_key)
-            .map(|s| s.as_str())
+        let line_voice_override = seg
+            .voice
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let spk_voice = line_voice_override
+            .or_else(|| self.speaker_voices.get(speaker_key).map(|s| s.as_str()))
             .unwrap_or(&self.tts_voice);
-        let voice_caption = voice_label(spk_voice).to_string();
+        let voice_caption = if line_voice_override.is_some() {
+            format!("★ {}", voice_label(spk_voice))
+        } else {
+            voice_label(spk_voice).to_string()
+        };
         let rate = seg.rate.unwrap_or(0);
         let pitch = seg.pitch.unwrap_or(0);
         let emotion = seg.emotion.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let has_tuning = rate != 0 || pitch != 0 || emotion.is_some();
+        let has_tuning =
+            line_voice_override.is_some() || rate != 0 || pitch != 0 || emotion.is_some();
         let is_preview_loading = self.previewing_idx == Some(idx);
         let is_retrans_loading = self.retranslating_idx == Some(idx);
         let start_val = seg.start;

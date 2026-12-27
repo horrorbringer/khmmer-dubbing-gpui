@@ -714,3 +714,41 @@ def test_normalize_segments_drops_high_no_speech_and_compressed_hallucinations()
     ]
     out = transcribe._normalize_segments(raw, duration=6.0, speaker_label="SPEAKER_00")
     assert [s["text"] for s in out] == ["Real line."]
+
+
+def test_extract_whisper_clamps_dtw_stretched_first_word_and_tightens_oversized_segment(
+    tmp_path: Path,
+) -> None:
+    # 1. Word-level DTW stretch: first character spans 15s of dead air before actual speech.
+    fake_seg = SimpleNamespace(
+        start=10.0,
+        end=26.5,
+        text="只要你先生不在",
+        words=[
+            SimpleNamespace(start=10.0, end=25.1, word="只"),
+            SimpleNamespace(start=25.1, end=26.5, word="要你先生不在"),
+        ],
+    )
+    extracted = transcribe._extract_whisper_segments([fake_seg], duration=30.0, speaker_label="SPEAKER_00")
+    assert len(extracted) == 1
+    assert extracted[0]["start"] >= 23.0
+    assert extracted[0]["end"] == 26.5
+
+    # 2. Segment-level stretch (no word timestamps): 2-char phrase stretched over 18s of silence.
+    sr = 16000
+    t = np.linspace(0.0, 22.0, int(sr * 22.0), endpoint=False, dtype=np.float32)
+    samples = np.zeros_like(t)
+    burst = (t >= 18.8) & (t <= 19.8)
+    samples[burst] = 0.4 * np.sin(2.0 * np.pi * 240.0 * t[burst])
+    wav_path = tmp_path / "stretched.wav"
+    audio.write_pcm16_mono_wav(
+        np.clip(samples * 32767.0, -32768, 32767).astype(np.int16),
+        wav_path,
+        sample_rate=sr,
+    )
+    raw_segments = [
+        {"start": 2.0, "end": 20.0, "speaker": "SPEAKER_00", "text": "不要"},
+    ]
+    refined = transcribe.align_segments_to_speech_onset(raw_segments, wav_path, backend="local")
+    assert refined[0]["start"] >= 17.5
+    assert refined[0]["end"] <= 20.05

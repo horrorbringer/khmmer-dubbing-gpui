@@ -352,6 +352,50 @@ impl StudioApp {
                         })),
                     );
                 }
+                if self.speaker_voices_edited {
+                    c = c
+                        .child(div().h(px(1.0)).my(px(4.0)).bg(p.border))
+                        .child(
+                            menu_row_icon(
+                                SharedString::from(format!("sv-reset-auto-{spk}")),
+                                Some(IconName::RotateCcw),
+                                "Reset to Auto Gender Detect",
+                                false,
+                                false,
+                                false,
+                                p,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reset_auto_speaker_voices();
+                                if !this.translated_json_path.trim().is_empty() {
+                                    if let Ok(raw) =
+                                        backend::load_translated_json(&this.translated_json_path)
+                                    {
+                                        let genders: Option<std::collections::HashMap<String, String>> = raw
+                                            .get("speaker_genders")
+                                            .and_then(|v| serde_json::from_value(v.clone()).ok());
+                                        let pitches: Option<std::collections::HashMap<String, f64>> = raw
+                                            .get("speaker_pitches")
+                                            .and_then(|v| serde_json::from_value(v.clone()).ok());
+                                        let auto_voices = resolve_speaker_voices_for_backend(
+                                            genders.as_ref(),
+                                            pitches.as_ref(),
+                                            &this.tts_backend,
+                                        );
+                                        if !auto_voices.is_empty() {
+                                            this.speaker_voices = auto_voices;
+                                        }
+                                    }
+                                }
+                                this.preview_meta.clear();
+                                this.close_menu();
+                                this.status_label =
+                                    "Voice assignment reset to automatic gender detection"
+                                        .to_string();
+                                cx.notify();
+                            })),
+                        );
+                }
                 c
             }
             ActiveMenu::MergeSpeaker(src_spk) => {
@@ -1104,13 +1148,79 @@ impl StudioApp {
         let seg = self.segments.get(idx)?;
         let rate = seg.rate.unwrap_or(0);
         let pitch = seg.pitch.unwrap_or(0);
+        let cur_voice = seg
+            .voice
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
         let cur_emotion = seg
             .emotion
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("");
-        let has_override = seg.rate.is_some() || seg.pitch.is_some() || !cur_emotion.is_empty();
+        let has_override = !cur_voice.is_empty()
+            || seg.rate.is_some()
+            || seg.pitch.is_some()
+            || !cur_emotion.is_empty();
+
+        let spk_key = if seg.speaker.is_empty() {
+            "SPEAKER_00"
+        } else {
+            seg.speaker.as_str()
+        };
+        let spk_default_voice = self
+            .speaker_voices
+            .get(spk_key)
+            .map(|s| s.as_str())
+            .unwrap_or(&self.tts_voice);
+        let mut voice_pills = div().flex().items_center().flex_wrap().gap(px(5.0)).child(
+            studio_btn(
+                "tune-voice-auto",
+                format!("Auto ({})", voice_label(spk_default_voice)),
+                if cur_voice.is_empty() {
+                    PillVariant::PrimaryGhost
+                } else {
+                    PillVariant::Default
+                },
+                false,
+                p,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(s) = this.segments.get_mut(idx) {
+                    s.voice = None;
+                    this.preview_meta.remove(&idx);
+                    this.mark_script_dirty();
+                    cx.notify();
+                }
+            })),
+        );
+        for v in voices_for_backend(&self.tts_backend) {
+            let active = cur_voice.eq_ignore_ascii_case(v.id);
+            let vid = v.id.to_string();
+            voice_pills = voice_pills.child(
+                studio_btn(
+                    SharedString::from(format!("tune-voice-{}", v.id)),
+                    v.label,
+                    if active {
+                        PillVariant::PrimaryGhost
+                    } else {
+                        PillVariant::Default
+                    },
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(s) = this.segments.get_mut(idx) {
+                        s.voice = Some(vid.clone());
+                        this.preview_meta.remove(&idx);
+                        this.mark_script_dirty();
+                        cx.notify();
+                    }
+                })),
+            );
+        }
 
         let mut emotion_pills = div().flex().items_center().flex_wrap().gap(px(5.0));
         for &(emo_id, emo_label, _) in EDGE_EMOTION_OPTIONS {
@@ -1149,8 +1259,8 @@ impl StudioApp {
         Some(
             modal_shell(
                 "tune-modal",
-                410.0,
-                &format!("Line #{} Emotion & Speech Tuning", idx + 1),
+                440.0,
+                &format!("Line #{} Voice & Speech Tuning", idx + 1),
                 p,
                 cx.listener(|this, _, _, cx| {
                     this.tuning_row_idx = None;
@@ -1160,6 +1270,23 @@ impl StudioApp {
                     .flex()
                     .flex_col()
                     .gap(px(12.0))
+                    .when(supports_voice_picker(&self.tts_backend), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_dim)
+                                        .child("LINE VOICE OVERRIDE"),
+                                )
+                                .child(voice_pills),
+                        )
+                        .child(div().h(px(1.0)).bg(p.border))
+                    })
                     .when(self.tts_backend == "edge", |d| {
                         d.child(
                             div()
@@ -1270,6 +1397,7 @@ impl StudioApp {
                                 studio_btn("tune-reset", "Reset to Auto", PillVariant::Default, !has_override, p)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(s) = this.segments.get_mut(idx) {
+                                            s.voice = None;
                                             s.rate = None;
                                             s.pitch = None;
                                             s.emotion = None;

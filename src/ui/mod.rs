@@ -1144,12 +1144,24 @@ impl StudioApp {
         cx.notify();
     }
 
+    pub fn reset_auto_speaker_voices(&mut self) {
+        self.speaker_voices_edited = false;
+        self.speaker_voices.clear();
+        self.speaker_voices
+            .insert("SPEAKER_00".to_string(), self.tts_voice.clone());
+    }
+
     pub fn open_video_file(&mut self, path: String, cx: &mut Context<Self>) {
         if path.trim().is_empty() {
             return;
         }
+        let switched_video = !self.video_path.is_empty() && self.video_path != path;
         self.video_path = path.clone();
         self.output_path = build_dub_output_path(&path, None);
+        if switched_video {
+            self.custom_speakers.clear();
+            self.reset_auto_speaker_voices();
+        }
         self.finished_video.clear();
         self.finished_subtitles.clear();
         self.render_qc = None;
@@ -1428,9 +1440,11 @@ impl StudioApp {
                 speaker,
                 source_text: String::new(),
                 km_text: String::new(),
+                voice: None,
                 rate: None,
                 pitch: None,
                 emotion: None,
+                style: None,
             },
         );
         self.preview_meta.clear();
@@ -1467,9 +1481,11 @@ impl StudioApp {
                 speaker: seg.speaker,
                 source_text: src_b,
                 km_text: km_b,
+                voice: seg.voice,
                 rate: seg.rate,
                 pitch: seg.pitch,
                 emotion: seg.emotion,
+                style: seg.style,
             },
         );
         self.preview_meta.clear();
@@ -1731,8 +1747,7 @@ impl StudioApp {
         self.translate_backend = d.translate_backend.clone();
         self.tts_backend = d.tts_backend.clone();
         self.tts_voice = d.tts_voice.clone();
-        self.speaker_voices
-            .insert("SPEAKER_00".to_string(), d.tts_voice.clone());
+        self.reset_auto_speaker_voices();
         self.bg_volume = d.bg_volume;
         self.duck = d.duck;
         self.remove_vocals = d.remove_vocals;
@@ -1767,6 +1782,8 @@ impl StudioApp {
         self.finished_video.clear();
         self.finished_subtitles.clear();
         self.segments.clear();
+        self.custom_speakers.clear();
+        self.reset_auto_speaker_voices();
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.preview_meta.clear();
@@ -1844,13 +1861,11 @@ impl StudioApp {
         self.translate_backend = session.translate_backend;
         self.tts_backend = normalize_tts_backend(&session.tts_backend);
         self.tts_voice = normalize_voice_for_backend(&session.tts_voice, &self.tts_backend);
-        if !session.speaker_voices.is_empty() {
-            self.speaker_voices = session
-                .speaker_voices
-                .into_iter()
-                .map(|(k, v)| (k, normalize_voice_for_backend(&v, &self.tts_backend)))
-                .collect();
-        }
+        let saved_voices: HashMap<String, String> = session
+            .speaker_voices
+            .into_iter()
+            .map(|(k, v)| (k, normalize_voice_for_backend(&v, &self.tts_backend)))
+            .collect();
         self.bg_volume = session.bg_volume;
         self.duck = session.duck;
         self.remove_vocals = session.remove_vocals;
@@ -1869,6 +1884,9 @@ impl StudioApp {
 
         if !session.video_path.is_empty() {
             self.open_video_file(session.video_path, cx);
+        }
+        if !saved_voices.is_empty() {
+            self.speaker_voices = saved_voices;
         }
         if !session.output_path.is_empty() {
             self.output_path = session.output_path;
@@ -1959,8 +1977,24 @@ impl StudioApp {
                     .get("segments")
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                     .unwrap_or_default();
+                let loaded_genders: Option<HashMap<String, String>> = raw
+                    .get("speaker_genders")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok());
+                let loaded_pitches: Option<HashMap<String, f64>> = raw
+                    .get("speaker_pitches")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok());
                 self.translated_json_path = path.clone();
                 self.segments = segs;
+                if !self.speaker_voices_edited && loaded_genders.is_some() {
+                    let auto_voices = resolve_speaker_voices_for_backend(
+                        loaded_genders.as_ref(),
+                        loaded_pitches.as_ref(),
+                        &self.tts_backend,
+                    );
+                    if !auto_voices.is_empty() {
+                        self.speaker_voices = auto_voices;
+                    }
+                }
                 self.undo_stack.clear();
                 self.redo_stack.clear();
                 self.preview_meta.clear();
@@ -2188,6 +2222,11 @@ impl StudioApp {
             for voice in self.speaker_voices.values_mut() {
                 *voice = map_voice_to_backend(voice, &next_backend);
             }
+            for seg in &mut self.segments {
+                if let Some(v) = seg.voice.as_mut() {
+                    *v = map_voice_to_backend(v, &next_backend);
+                }
+            }
             if !self.speaker_voices.contains_key("SPEAKER_00") {
                 self.speaker_voices
                     .insert("SPEAKER_00".to_string(), self.tts_voice.clone());
@@ -2237,10 +2276,13 @@ impl StudioApp {
     ) -> DubbingOptions {
         let (asr_model, asr_base_url, asr_config) = self.effective_asr_config();
         let num_speakers = self.num_speakers.trim().parse::<u32>().ok().filter(|&n| n > 0);
-        let speaker_voices = if self.speaker_voices.is_empty() {
-            None
-        } else {
+        // Only forward speaker_voices as explicit overrides when the user actually
+        // edited voices (otherwise Python resolves auto-detected genders cleanly
+        // and Match Delivery can fix fallback/imported subtitle genders too).
+        let speaker_voices = if self.speaker_voices_edited && !self.speaker_voices.is_empty() {
             serde_json::to_value(&self.speaker_voices).ok()
+        } else {
+            None
         };
         let blur_region = if self.blur_region.enabled {
             serde_json::to_value(self.blur_region).ok()
@@ -2445,14 +2487,14 @@ impl StudioApp {
                                         app.preview_meta.clear();
                                         app.mark_script_dirty();
                                     }
-                                    if !app.speaker_voices_edited {
+                                    if !app.speaker_voices_edited && result.speaker_genders.is_some() {
                                         let auto_voices = resolve_speaker_voices_for_backend(
                                             result.speaker_genders.as_ref(),
                                             result.speaker_pitches.as_ref(),
                                             &app.tts_backend,
                                         );
-                                        for (k, v) in auto_voices {
-                                            app.speaker_voices.insert(k, v);
+                                        if !auto_voices.is_empty() {
+                                            app.speaker_voices = auto_voices;
                                         }
                                     }
                                     if let Some(subp) = result.subtitles_path {
@@ -2508,10 +2550,13 @@ impl StudioApp {
         if seg.km_text.trim().is_empty() {
             return;
         }
-        let voice = self
-            .speaker_voices
-            .get(&seg.speaker)
-            .cloned()
+        let voice = seg
+            .voice
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.speaker_voices.get(&seg.speaker).cloned())
             .unwrap_or_else(|| self.tts_voice.clone());
         let backend_name = self.tts_backend.clone();
         let tts_config = self.effective_tts_config();
@@ -2618,10 +2663,13 @@ impl StudioApp {
             .enumerate()
             .filter(|(_, s)| !s.km_text.trim().is_empty())
             .map(|(idx, s)| {
-                let voice = self
-                    .speaker_voices
-                    .get(&s.speaker)
-                    .cloned()
+                let voice = s
+                    .voice
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| self.speaker_voices.get(&s.speaker).cloned())
                     .unwrap_or_else(|| self.tts_voice.clone());
                 serde_json::json!({
                     "index": idx,
@@ -2709,7 +2757,11 @@ impl StudioApp {
             tts_backend: self.tts_backend.clone(),
             tts_config: self.effective_tts_config(),
             voice: self.tts_voice.clone(),
-            speaker_voices: serde_json::to_value(&self.speaker_voices).ok(),
+            speaker_voices: if self.speaker_voices_edited && !self.speaker_voices.is_empty() {
+                serde_json::to_value(&self.speaker_voices).ok()
+            } else {
+                None
+            },
             bg_volume: self.bg_volume,
             duck: self.duck,
             remove_vocals: self.remove_vocals,

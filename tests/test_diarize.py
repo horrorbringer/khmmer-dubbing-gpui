@@ -331,3 +331,86 @@ def test_detect_speaker_genders_from_pitch(tmp_path: Path) -> None:
     )
     assert genders == {"SPEAKER_00": "male", "SPEAKER_01": "female"}
     assert diarize.classify_gender_from_pitch(None) is None
+
+
+def test_yin_prevents_male_octave_doubling_and_tracks_high_female() -> None:
+    sr = 16000
+    t = np.arange(int(1.5 * sr), dtype=np.float64) / sr
+
+    # Compressed/high-passed male voice: weak 112 Hz fundamental + dominant 224 Hz 2nd harmonic.
+    weak_f0_male = (
+        0.22 * np.sin(2 * np.pi * 112.0 * t)
+        + 1.00 * np.sin(2 * np.pi * 224.0 * t)
+        + 0.45 * np.sin(2 * np.pi * 336.0 * t)
+        + 0.25 * np.sin(2 * np.pi * 448.0 * t)
+    ).astype(np.float32)
+    weak_f0_male /= np.max(np.abs(weak_f0_male))
+    male_hz = diarize.estimate_pitch_hz(weak_f0_male, sample_rate=sr)
+    assert male_hz is not None
+    assert 102.0 <= male_hz <= 122.0
+    assert diarize.classify_gender_from_pitch(male_hz) == "male"
+
+    # High-pitched anime/donghua female voice (~380 Hz) stays female (not halved to male).
+    high_fem = _voice(380.0, 1.5, sr=sr)
+    fem_hz = diarize.estimate_pitch_hz(high_fem, sample_rate=sr)
+    assert fem_hz is not None
+    assert 360.0 <= fem_hz <= 400.0
+    assert diarize.classify_gender_from_pitch(fem_hz) == "female"
+
+    # Female voice over strong 45 Hz sub-bass BGM rumble still tracks ~220 Hz.
+    fem_with_subbass = _voice(220.0, 1.5, sr=sr) + (
+        0.55 * np.sin(2 * np.pi * 45.0 * t)
+    ).astype(np.float32)
+    sub_hz = diarize.estimate_pitch_hz(fem_with_subbass, sample_rate=sr)
+    assert sub_hz is not None
+    assert 205.0 <= sub_hz <= 235.0
+
+    # Female voice over loud 95 Hz drama BGM bassline still stays female (~245 Hz),
+    # not dragged down to 95 Hz male pitch.
+    fem_with_bgm_bass = _voice(245.0, 1.5, sr=sr) + (
+        0.95 * np.sin(2 * np.pi * 95.0 * t)
+    ).astype(np.float32)
+    bgm_hz = diarize.estimate_pitch_hz(fem_with_bgm_bass, sample_rate=sr)
+    assert bgm_hz is not None
+    assert 230.0 <= bgm_hz <= 260.0
+    assert diarize.classify_gender_from_pitch(bgm_hz) == "female"
+
+
+def test_refine_segment_speakers_fixes_missed_turn_and_wrong_gender_line() -> None:
+    # 5 lines: 0,1,3 are Male (112 Hz); line 2 (missed turn) & line 4 are Female (220 Hz).
+    audio_sig = np.concatenate(
+        [
+            _voice(112.0, 1.5),  # 0.0 - 1.5 (SPEAKER_00 male)
+            _voice(114.0, 1.5),  # 1.5 - 3.0 (SPEAKER_00 male)
+            _voice(222.0, 1.5),  # 3.0 - 4.5 (female line missed by Pyannote -> assigned SPEAKER_00!)
+            _voice(110.0, 1.5),  # 4.5 - 6.0 (SPEAKER_00 male)
+            _voice(218.0, 1.5),  # 6.0 - 7.5 (SPEAKER_01 female)
+        ]
+    )
+    turns = [
+        {"start": 0.0, "end": 3.0, "speaker": "SPEAKER_00", "gender": "male"},
+        {"start": 4.5, "end": 6.0, "speaker": "SPEAKER_00", "gender": "male"},
+        {"start": 6.0, "end": 7.5, "speaker": "SPEAKER_01", "gender": "female"},
+    ]
+    segments = [
+        {"start": 0.0, "end": 1.5, "speaker": "SPEAKER_00", "text": "m1"},
+        {"start": 1.5, "end": 3.0, "speaker": "SPEAKER_00", "text": "m2"},
+        {"start": 3.0, "end": 4.5, "speaker": "SPEAKER_00", "text": "f_missed"},
+        {"start": 4.5, "end": 6.0, "speaker": "SPEAKER_00", "text": "m3"},
+        {"start": 6.0, "end": 7.5, "speaker": "SPEAKER_01", "text": "f1"},
+    ]
+    fixed = diarize.refine_segment_speakers(
+        None,
+        segments,
+        turns,
+        samples=audio_sig,
+        embed_fn=_fake_embed,
+        clean_vocals=True,
+    )
+    assert [s["speaker"] for s in fixed] == [
+        "SPEAKER_00",
+        "SPEAKER_00",
+        "SPEAKER_01",
+        "SPEAKER_00",
+        "SPEAKER_01",
+    ]

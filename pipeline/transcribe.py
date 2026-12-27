@@ -1000,14 +1000,31 @@ def _extract_whisper_segments(
         if filter_hallucinations and _is_hallucinated_gap_text(text):
             continue
         words = getattr(seg, "words", None) or []
-        word_starts = [
-            float(w.start) for w in words if getattr(w, "start", None) is not None
+        valid_words = [
+            (
+                float(w.start),
+                float(w.end),
+                str(getattr(w, "word", "") or "").strip(),
+            )
+            for w in words
+            if getattr(w, "start", None) is not None and getattr(w, "end", None) is not None
         ]
-        word_ends = [
-            float(w.end) for w in words if getattr(w, "end", None) is not None
-        ]
-        local_start = max(0.0, min(word_starts) if word_starts else float(seg.start))
-        local_end = max(word_ends) if word_ends else float(seg.end)
+        if valid_words:
+            # Guard against faster-whisper DTW stretching the first/last token
+            # across 5-25s of leading/trailing music or silence.
+            first_s, first_e, first_txt = valid_words[0]
+            max_first = max(1.4, min(2.8, len(first_txt) * 0.45 + 0.7))
+            if first_e - first_s > max_first:
+                first_s = max(first_s, first_e - max_first)
+            last_s, last_e, last_txt = valid_words[-1]
+            max_last = max(1.4, min(2.8, len(last_txt) * 0.45 + 0.7))
+            if last_e - last_s > max_last:
+                last_e = min(last_e, last_s + max_last)
+            local_start = max(0.0, first_s)
+            local_end = max(local_start, last_e)
+        else:
+            local_start = max(0.0, float(seg.start))
+            local_end = max(local_start, float(seg.end))
         start = max(0.0, offset_sec + local_start)
         end = max(start, offset_sec + local_end)
         if ceiling is not None and ceiling > 0:
@@ -1340,6 +1357,98 @@ def transcribe_audio(
     }
 
 
+_CJK_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
+
+
+def _max_plausible_speech_duration(text: str) -> float:
+    """Generous upper bound (seconds) on how long a spoken line can naturally last."""
+    cleaned = re.sub(
+        r"[\s\.,!?;:\-–—…~\"'()\[\]{}。！？，、：「」『』]+", "", text or ""
+    )
+    if not cleaned:
+        return 3.0
+    cjk_count = len(_CJK_CHAR_RE.findall(cleaned))
+    if cjk_count >= len(cleaned) * 0.4:
+        return max(2.2, min(12.0, cjk_count * 0.42 + 1.3))
+    words = len((text or "").split())
+    if words >= 2:
+        return max(2.5, min(14.0, words * 0.70 + 1.4))
+    return max(2.5, min(12.0, len(cleaned) * 0.22 + 1.4))
+
+
+def _tighten_stretched_segments(
+    segments: list[dict[str, Any]],
+    samples: np.ndarray,
+    *,
+    sample_rate: int = 16000,
+) -> tuple[list[dict[str, Any]], int]:
+    """Shrink segments grossly stretched across leading silence/BGM (e.g. 15-25s for 3 words).
+
+    Whisper's DTW alignment sometimes pins `start` right after the previous line
+    while the actual utterance occurs right before `end`, causing TTS to fire
+    10-20s early and pulling unrelated audio into diarization & gender detection.
+    """
+    if not segments or samples.size < 1024:
+        return segments, 0
+
+    vad_mod: Any = None
+    if sample_rate == 16000:
+        try:
+            from faster_whisper import vad as _fw_vad
+
+            vad_mod = _fw_vad
+        except Exception:
+            vad_mod = None
+
+    total_dur = float(samples.size) / float(sample_rate)
+    tightened: list[dict[str, Any]] = []
+    fixed = 0
+
+    for seg in segments:
+        orig_s = max(0.0, float(seg.get("start", 0.0)))
+        orig_e = min(total_dur, max(orig_s, float(seg.get("end", orig_s))))
+        dur = orig_e - orig_s
+        txt = str(seg.get("text") or seg.get("source_text") or "").strip()
+        max_dur = _max_plausible_speech_duration(txt)
+
+        if dur >= 4.5 and dur > max_dur * 1.45:
+            new_s = max(orig_s, orig_e - max_dur)
+            s_idx = max(0, int(round(orig_s * sample_rate)))
+            e_idx = min(samples.size, int(round(orig_e * sample_rate)))
+            chunk = samples[s_idx:e_idx]
+            if vad_mod is not None and chunk.size >= 1600:
+                try:
+                    ts = vad_mod.get_speech_timestamps(
+                        np.asarray(chunk, dtype=np.float32),
+                        vad_mod.VadOptions(
+                            threshold=0.35,
+                            min_speech_duration_ms=100,
+                            min_silence_duration_ms=300,
+                        ),
+                    )
+                    if ts:
+                        last_end = orig_s + float(ts[-1]["end"]) / float(sample_rate)
+                        if orig_e - last_end <= 1.2:
+                            grp_s = orig_s + float(ts[-1]["start"]) / float(sample_rate)
+                            for item in reversed(ts[:-1]):
+                                cand_s = orig_s + float(item["start"]) / float(sample_rate)
+                                cand_e = orig_s + float(item["end"]) / float(sample_rate)
+                                if grp_s - cand_e <= 0.65 and (orig_e - cand_s) <= max_dur:
+                                    grp_s = cand_s
+                                else:
+                                    break
+                            new_s = max(orig_s, min(orig_e - 0.25, grp_s - 0.05))
+                except Exception:
+                    pass
+            if new_s > orig_s + 0.5:
+                fixed += 1
+                tightened.append({**seg, "start": round(new_s, 3)})
+                continue
+        tightened.append(dict(seg))
+
+    return tightened, fixed
+
+
 def align_segments_to_speech_onset(
     segments: list[dict[str, Any]],
     audio_path: Path,
@@ -1349,9 +1458,10 @@ def align_segments_to_speech_onset(
 ) -> list[dict[str, Any]]:
     """Snap ASR segment start/end boundaries to actual vocal energy onset/offset.
 
-    Fixes two common dubbing sync issues without altering noisy/constant-music tracks:
-    1. Trims leading/trailing dead silence padded by VAD or cloud ASR.
-    2. Recovers slightly clipped word starts/tails (especially for LLM-estimated
+    Fixes three common dubbing sync issues without altering noisy/constant-music tracks:
+    1. Shrinks Whisper segments stretched across long leading silence/BGM (5-25s).
+    2. Trims leading/trailing dead silence padded by VAD or cloud ASR.
+    3. Recovers slightly clipped word starts/tails (especially for LLM-estimated
        timestamps like Gemini ASR) while strictly preventing segment overlaps.
     """
     if not segments or not audio_path.is_file():
@@ -1361,6 +1471,16 @@ def align_segments_to_speech_onset(
         samples = load_pcm16_mono_wav(audio_path, expected_rate=sample_rate)
     except Exception:
         return segments
+
+    segments, stretched_fixed = _tighten_stretched_segments(
+        segments, samples, sample_rate=sample_rate
+    )
+    if stretched_fixed > 0:
+        print(
+            f"[asr] Tightened {stretched_fixed} stretched segment(s) to actual speech window.",
+            file=sys.stderr,
+            flush=True,
+        )
 
     hop = max(1, int(round(0.010 * sample_rate)))  # 10 ms frame step
     num_frames = samples.size // hop

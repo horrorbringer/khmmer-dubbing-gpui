@@ -371,6 +371,12 @@ where
                     if let Some(q) = val.get("qc") {
                         qc = serde_json::from_value(q.clone()).ok();
                     }
+                    if let Some(g) = val.get("speaker_genders") {
+                        speaker_genders = serde_json::from_value(g.clone()).ok();
+                    }
+                    if let Some(p) = val.get("speaker_pitches") {
+                        speaker_pitches = serde_json::from_value(p.clone()).ok();
+                    }
                     continue;
                 }
                 _ => {}

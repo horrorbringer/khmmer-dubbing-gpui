@@ -15,6 +15,7 @@ from pipeline.diarize import (
     classify_gender_from_pitch,
     detect_speaker_pitches,
     diarize_audio,
+    refine_segment_speakers,
     speaker_genders_from_turns,
     speaker_pitches_from_turns,
 )
@@ -97,6 +98,15 @@ def _transcribe_and_optionally_diarize(
         turn_genders = speaker_genders_from_turns(turns)
         turn_pitches = speaker_pitches_from_turns(turns)
         transcript["segments"] = assign_speakers(transcript["segments"], turns)
+        try:
+            transcript["segments"] = refine_segment_speakers(
+                speaker_wav,
+                transcript["segments"],
+                turns,
+                clean_vocals=(speaker_wav != wav_path),
+            )
+        except Exception:
+            pass
         # Compact speaker IDs if any turn-only speaker dropped out during alignment.
         seen_spks: list[str] = []
         for seg in transcript["segments"]:

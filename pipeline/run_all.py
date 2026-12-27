@@ -51,7 +51,7 @@ def _emit_event(
         print(f"Dubbed video ready: {payload['output_video']}", flush=True)
 
 
-ASR_CACHE_VERSION = "v9_anti_hallucination_dedupe"
+ASR_CACHE_VERSION = "v11_bass_shelf_tight_sync"
 
 
 def _get_asr_cache_path(
@@ -255,6 +255,24 @@ def _run_render(
     segments_dir = staging_dir / "tts_segments"
     tts_cache_dir = Path(tempfile.gettempdir()) / "khmer_dub_mix_cache" / "tts_segments"
 
+    bg_audio_path: Path | None = None
+    if remove_vocals and bg_volume > 0.0 and has_audio_stream(resolved_video):
+        cached_bg = get_cached_instrumental_path(resolved_video)
+        if not cached_bg.is_file() or cached_bg.stat().st_size <= 44:
+            _emit_event(
+                progress_json,
+                "stage",
+                step=3,
+                total=4,
+                id="m3",
+                label="Separating vocals & background music bed...",
+            )
+            extract_instrumental_from_video(
+                video_path=resolved_video,
+                output_wav_path=cached_bg,
+            )
+        bg_audio_path = cached_bg
+
     _emit_event(
         progress_json,
         "stage",
@@ -318,24 +336,6 @@ def _run_render(
                 dual=dual_subtitles,
             )
 
-    bg_audio_path: Path | None = None
-    if remove_vocals and bg_volume > 0.0 and has_audio_stream(resolved_video):
-        cached_bg = get_cached_instrumental_path(resolved_video)
-        if not cached_bg.is_file() or cached_bg.stat().st_size <= 44:
-            _emit_event(
-                progress_json,
-                "stage",
-                step=4,
-                total=4,
-                id="m4",
-                label="Removing original vocals for background music bed...",
-            )
-            extract_instrumental_from_video(
-                video_path=resolved_video,
-                output_wav_path=cached_bg,
-            )
-        bg_audio_path = cached_bg
-
     _emit_event(
         progress_json,
         "stage",
@@ -364,6 +364,15 @@ def _run_render(
         subtitle_position=subtitle_position,
         blur_region=blur_region,
     )
+    done_extra: dict[str, object] = {}
+    try:
+        t_payload = json.loads(translated_json.read_text(encoding="utf-8"))
+        if isinstance(t_payload.get("speaker_genders"), dict):
+            done_extra["speaker_genders"] = t_payload["speaker_genders"]
+        if isinstance(t_payload.get("speaker_pitches"), dict):
+            done_extra["speaker_pitches"] = t_payload["speaker_pitches"]
+    except Exception:
+        pass
     _emit_event(
         progress_json,
         "done",
@@ -375,6 +384,7 @@ def _run_render(
             reports=reports,
             subtitles_path=exported_sub_path,
         ),
+        **done_extra,
     )
     return final_video
 

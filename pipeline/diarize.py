@@ -397,7 +397,63 @@ def speaker_pitches_from_turns(speaker_turns: list[dict[str, Any]]) -> dict[str,
 # --------------------------------------------------------------------------- #
 
 PITCH_FMIN_HZ = 65.0
-PITCH_FMAX_HZ = 350.0
+PITCH_FMAX_HZ = 420.0
+
+
+def _speech_bandpass_for_pitch(
+    samples: np.ndarray,
+    sample_rate: int = 16000,
+    low_hz: float = 75.0,
+    high_hz: float = 3200.0,
+    bass_shelf_hz: float = 162.0,
+    bass_shelf_gain: float = 0.12,
+) -> np.ndarray:
+    """Zero-phase speech-band filter with a -18 dB bass shelf before YIN F0 tracking.
+
+    Heavy cinema/drama BGM bass (70-150 Hz) easily dominates time-domain YIN and
+    drags female dialogue down into male pitch. Attenuating 75-162 Hz by ~18 dB
+    stops BGM bass from hijacking female voices while keeping male voices intact
+    via their rich upper harmonics (2*F0, 3*F0, 4*F0...) plus residual F0.
+    """
+    n = samples.size
+    if n < 256 or sample_rate <= 0:
+        return samples.astype(np.float32, copy=False)
+    nfft = _next_smooth_fft_len(n)
+    spec = np.fft.rfft(samples.astype(np.float32, copy=False), n=nfft)
+    freqs = np.fft.rfftfreq(nfft, d=1.0 / float(sample_rate))
+    gain = np.ones_like(freqs, dtype=np.float32)
+
+    lo_stop = max(20.0, low_hz - 13.0)
+    shelf_knee = max(low_hz, bass_shelf_hz - 20.0)
+    hi_stop = min(sample_rate * 0.49, high_hz + 400.0)
+
+    gain[freqs <= lo_stop] = 0.0
+    lo_trans = (freqs > lo_stop) & (freqs < low_hz)
+    if np.any(lo_trans):
+        gain[lo_trans] = bass_shelf_gain * 0.5 * (
+            1.0 - np.cos(np.pi * (freqs[lo_trans] - lo_stop) / max(1.0, low_hz - lo_stop))
+        )
+    shelf_flat = (freqs >= low_hz) & (freqs <= shelf_knee)
+    if np.any(shelf_flat):
+        gain[shelf_flat] = bass_shelf_gain
+    shelf_trans = (freqs > shelf_knee) & (freqs < bass_shelf_hz)
+    if np.any(shelf_trans):
+        gain[shelf_trans] = bass_shelf_gain + (1.0 - bass_shelf_gain) * 0.5 * (
+            1.0
+            - np.cos(
+                np.pi
+                * (freqs[shelf_trans] - shelf_knee)
+                / max(1.0, bass_shelf_hz - shelf_knee)
+            )
+        )
+    gain[freqs >= hi_stop] = 0.0
+    hi_trans = (freqs > high_hz) & (freqs < hi_stop)
+    if np.any(hi_trans):
+        gain[hi_trans] = 0.5 * (
+            1.0 + np.cos(np.pi * (freqs[hi_trans] - high_hz) / max(1.0, hi_stop - high_hz))
+        )
+    filtered = np.fft.irfft(spec * gain, n=nfft)[:n]
+    return filtered.astype(np.float32, copy=False)
 
 
 def _next_smooth_fft_len(n: int) -> int:
@@ -431,12 +487,15 @@ def _yin_f0_track(
     """
     if samples.size < 1024 or sample_rate <= 0:
         return np.zeros(0, dtype=np.float64)
-    x = samples.astype(np.float32, copy=False)
+    raw_x = samples.astype(np.float32, copy=False)
+    if float(np.max(np.abs(raw_x))) < 1e-4:
+        return np.zeros(0, dtype=np.float64)
+    x = _speech_bandpass_for_pitch(raw_x, sample_rate=sample_rate)
     if float(np.max(np.abs(x))) < 1e-4:
         return np.zeros(0, dtype=np.float64)
 
     window = int(round(0.032 * sample_rate))
-    min_lag = max(2, int(sample_rate / fmax))
+    min_lag = max(2, int(np.ceil(sample_rate / fmax)))
     max_lag = min(window - 2, int(np.ceil(sample_rate / fmin)))
     frame_len = window + max_lag
     hop = max(1, window // 2)
@@ -485,16 +544,16 @@ def _yin_f0_track(
     cmndf[:, 1:][valid] = (d[:, 1:] * idx)[valid] / rsum[valid]
 
     search = cmndf[:, min_lag : max_lag + 1]
-    is_below = search < 0.2
-    has_below = np.any(is_below, axis=1)
-
+    is_below = search < 0.14
     is_non_decreasing = np.ones_like(search, dtype=bool)
     is_non_decreasing[:, :-1] = search[:, 1:] >= search[:, :-1]
-    is_valley = is_below & is_non_decreasing
+    is_non_increasing_from_left = search <= cmndf[:, min_lag - 1 : max_lag]
+    is_valley = is_below & is_non_decreasing & is_non_increasing_from_left
+    has_below = np.any(is_valley, axis=1)
 
     best_rel = np.argmin(search, axis=1)
     best_val = search[np.arange(m), best_rel]
-    keep = has_below | (best_val < 0.3)
+    keep = has_below | (best_val < 0.28)
     if not np.any(keep):
         return np.zeros(0, dtype=np.float64)
 
@@ -503,9 +562,49 @@ def _yin_f0_track(
         np.argmax(is_valley, axis=1) + min_lag,
         best_rel + min_lag,
     )
-    tau_k = tau_all[keep]
+    tau_k = tau_all[keep].copy()
     cm_k = cmndf[keep]
+    a_mag_k = np.abs(a_fft[keep])
+    max_bin = a_mag_k.shape[1] - 1
     row_k = np.arange(tau_k.size)
+
+    # Subharmonic / octave-doubling verification: compressed male speech often
+    # has a weak 1st harmonic and strong 2nd harmonic, causing a shallow dip at
+    # tau = T/2 (e.g. 220 Hz) while the true fundamental sits at 2*tau (110 Hz).
+    for r in range(tau_k.size):
+        t0 = int(tau_k[r])
+        c0 = float(cm_k[r, t0])
+        if c0 <= 0.04 or t0 * 2 > max_lag - 1:
+            continue
+        f_cur = float(sample_rate) / float(t0)
+        if f_cur < max(150.0, fmin * 2.0):
+            continue
+        lo_d = max(min_lag, 2 * t0 - 2)
+        hi_d = min(max_lag, 2 * t0 + 2)
+        sub_slice = cm_k[r, lo_d : hi_d + 1]
+        rel_d = int(np.argmin(sub_slice))
+        tau_d = lo_d + rel_d
+        c_d = float(sub_slice[rel_d])
+        # Case 1: double-period valley is dramatically deeper than half-period
+        # dip (strong missing/weak-fundamental male periodicity where odd
+        # harmonics 3*F0, 5*F0 cancel at T/2 and align cleanly at T).
+        if c_d < c0 * 0.45 and c_d < 0.22:
+            tau_k[r] = tau_d
+            continue
+        # Case 2: moderately deeper double-period valley confirmed by real FFT
+        # energy at f_cur/2 or 1.5*f_cur (3rd harmonic of f_cur/2), guarding
+        # against unrelated bass notes halving a female voice.
+        if c_d < c0 * 0.85 and c_d < 0.14:
+            b_cur = int(round(f_cur * nfft / float(sample_rate)))
+            b_half = int(round((f_cur * 0.5) * nfft / float(sample_rate)))
+            b_three_half = int(round((f_cur * 1.5) * nfft / float(sample_rate)))
+            if 1 <= b_half < b_cur <= max_bin:
+                m_cur = float(np.max(a_mag_k[r, max(0, b_cur - 1) : min(max_bin + 1, b_cur + 2)]))
+                m_half = float(a_mag_k[r, b_half])
+                m_3h = float(a_mag_k[r, b_three_half]) if b_three_half <= max_bin else 0.0
+                if m_cur > 1e-9 and (m_half >= 0.30 * m_cur or m_3h >= 0.25 * m_cur):
+                    tau_k[r] = tau_d
+
     c_mid = cm_k[row_k, tau_k]
     c_prev = cm_k[row_k, np.maximum(tau_k - 1, 0)]
     c_next = cm_k[row_k, np.minimum(tau_k + 1, max_lag)]
@@ -517,6 +616,78 @@ def _yin_f0_track(
 
     f0 = sample_rate / tau_f
     return f0[(f0 >= fmin) & (f0 <= fmax)]
+
+
+def estimate_spectral_gender_score(
+    samples: np.ndarray,
+    sample_rate: int = 16000,
+    *,
+    clean_vocals: bool = True,
+) -> float:
+    """Estimate vocal-tract/formant gender evidence in [-2.0, +2.0] (>0 female, <0 male).
+
+    Uses voiced-frame formant spectral balance (320-3400 Hz) and—when isolated
+    vocals are available—low-fundamental band presence (85-155 Hz) to resolve
+    borderline pitch voices (145-195 Hz) without relying on pitch alone.
+    """
+    if samples.size < 1024 or sample_rate <= 0:
+        return 0.0
+    x = samples.astype(np.float32, copy=False)
+    if float(np.max(np.abs(x))) < 1e-4:
+        return 0.0
+
+    window = int(round(0.032 * sample_rate))
+    hop = max(1, window // 2)
+    if x.size < window * 2:
+        return 0.0
+
+    starts = np.arange(0, x.size - window + 1, hop)
+    if starts.size > 240:
+        starts = starts[np.linspace(0, starts.size - 1, 240).astype(int)]
+
+    frames = np.lib.stride_tricks.sliding_window_view(x, window)[starts].astype(np.float64)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    loud = float(np.percentile(rms, 90)) if rms.size else 0.0
+    if loud < 0.004:
+        return 0.0
+    active = frames[rms >= max(0.004, 0.25 * loud)]
+    if active.shape[0] < 3:
+        return 0.0
+
+    hann = np.hanning(window)
+    nfft = _next_smooth_fft_len(window)
+    spec = np.fft.rfft(active * hann[None, :], n=nfft, axis=1)
+    power = np.mean(np.abs(spec) ** 2, axis=0)
+    freqs = np.fft.rfftfreq(nfft, d=1.0 / float(sample_rate))
+
+    total_p = float(np.sum(power[freqs >= 60.0]))
+    if total_p <= 1e-12:
+        return 0.0
+    vocal_p = float(np.sum(power[(freqs >= 100.0) & (freqs <= 3800.0)]))
+    if vocal_p / total_p < 0.45:
+        return 0.0
+
+    formant_mask = (freqs >= 320.0) & (freqs <= 3400.0)
+    formant_p = power[formant_mask]
+    formant_sum = float(np.sum(formant_p))
+    if formant_sum <= 1e-12:
+        return 0.0
+    centroid_hz = float(np.sum(freqs[formant_mask] * formant_p) / formant_sum)
+    # Male formant centroid centers ~1000-1220 Hz; female centers ~1380-1850 Hz.
+    centroid_score = float(np.clip((centroid_hz - 1300.0) / 360.0, -2.0, 2.0))
+
+    if not clean_vocals:
+        # On unseparated BGM mixes, low bass (<200 Hz) can mimic male F0; use
+        # only the formant-band centroid with conservative damping.
+        return round(float(np.clip(centroid_score * 0.65, -1.5, 1.5)), 3)
+
+    f0_band_p = float(np.sum(power[(freqs >= 85.0) & (freqs <= 380.0)]))
+    if f0_band_p <= 1e-12:
+        return round(centroid_score, 3)
+    low_f0_share = float(np.sum(power[(freqs >= 85.0) & (freqs <= 155.0)]) / f0_band_p)
+    # Male voices concentrate F0 energy in 85-155 Hz (>0.45); female voices (<0.20).
+    low_band_score = float(np.clip((0.32 - low_f0_share) / 0.22, -2.0, 2.0))
+    return round(float(np.clip(0.45 * centroid_score + 0.55 * low_band_score, -2.0, 2.0)), 3)
 
 
 def _robust_pitch_from_track(f0_values: np.ndarray, min_frames: int = 5) -> float | None:
@@ -637,17 +808,19 @@ def detect_speaker_genders(
 # --------------------------------------------------------------------------- #
 
 UNIT_TARGET_SECONDS = 2.0  # long turns are cut into ~2 s analysis units
-UNIT_MIN_SECONDS = 1.0
-EMBED_MIN_SECONDS = 0.6
+UNIT_MIN_SECONDS = 0.45  # allow fast dialogue lines (~0.5s) to be re-assigned
+EMBED_MIN_SECONDS = 0.35
 STRONG_GENDER_LOGIT = 1.8  # |logit| above this = confident gender for a unit
 SPLIT_GENDER_LOGIT = 1.2  # |logit| for detecting mixed male+female clusters
 SPLIT_MAX_SIMILARITY = 0.60  # only split by gender when embeddings also differ
 JOIN_SIMILARITY = 0.45  # min cosine sim to move a unit into an existing speaker
 REASSIGN_MARGIN = 0.12  # cosine-sim margin required to re-assign a unit
-REASSIGN_UNCONDITIONAL_SIM = 0.70  # strong same-speaker match overrides noisy pitch
+REASSIGN_UNCONDITIONAL_SIM = 0.76  # strong same-speaker match overrides noisy pitch
 MERGE_SIMILARITY = 0.58  # same-gender speakers above this centroid sim are merged
-SAME_SPEAKER_SIMILARITY = 0.70  # unambiguous same-speaker centroid sim (overrides noisy pitch)
+SAME_SPEAKER_SIMILARITY = 0.78  # unambiguous same-speaker centroid sim (overrides noisy pitch)
+OPPOSITE_GENDER_OVERRIDE_SIM = 0.86  # require near-identical embeddings to merge opposite genders
 MIN_SPEAKER_SECONDS = 1.0  # floor for folding tiny noise clusters
+CAMEO_MIN_SECONDS = 0.55  # preserve clear opposite-gender cameos >= 0.55s
 MAX_AUTO_SPEAKERS = 6  # cap auto-detected speakers to avoid 15+ ghost speakers
 MAX_AUTO_PER_GENDER = 4  # cap same-gender auto speakers (merges closest same-gender pairs)
 
@@ -708,7 +881,7 @@ def _embedding_gender_logits(
     ambiguous-pitch units (high male / low female voices, music-contaminated
     pitch) be classified by how they actually sound.
     """
-    plausible = (pitch_hz > 0.0) & (pitch_hz < 300.0)
+    plausible = (pitch_hz > 0.0) & (pitch_hz < 420.0)
     conf = (
         has_emb
         & plausible
@@ -908,8 +1081,10 @@ def refine_speaker_turns(
             labels[i] = split_targets[key]
 
     # --- 4. merge unambiguous same-speaker fragments first -------------------
-    # High ERes2Net centroid similarity (>= 0.76) indicates the same physical
+    # High ERes2Net centroid similarity (>= 0.78) indicates the same physical
     # speaker even if one short fragment had a noisy/octave-doubled pitch.
+    # Never let shared BGM merge strongly opposite-gender speakers unless
+    # embeddings are nearly identical (>= 0.86).
     while True:
         stats = _stats()
         if len(stats) <= 1:
@@ -922,6 +1097,10 @@ def refine_speaker_turns(
                 if sa["centroid"] is None or sb["centroid"] is None:
                     continue
                 sim = _cos(sa["centroid"], sb["centroid"])
+                ga = _gender_of(sa["gender_score"], strong=1.2)
+                gb = _gender_of(sb["gender_score"], strong=1.2)
+                if ga != 0 and gb != 0 and ga != gb and sim < OPPOSITE_GENDER_OVERRIDE_SIM:
+                    continue
                 if sim > best_sim:
                     best_pair, best_sim = (keys[ai], keys[bi]), sim
         if best_pair is None or best_sim < SAME_SPEAKER_SIMILARITY:
@@ -1021,21 +1200,29 @@ def refine_speaker_turns(
             _merge(a_lab, b_lab)
 
     # Fold speakers with almost no speech into their most similar/nearby speaker.
+    protected_cameos: set[str] = set()
     while True:
         stats = _stats()
         if len(stats) <= 1:
             break
-        tiny = [lab for lab, st in stats.items() if st["dur"] < min_speaker_sec]
+        tiny = [
+            lab
+            for lab, st in stats.items()
+            if st["dur"] < min_speaker_sec and lab not in protected_cameos
+        ]
         if not tiny:
             break
         lab = min(tiny, key=lambda k: stats[k]["dur"])
         st = stats[lab]
         candidates = [k for k in stats if k != lab and _compatible(st, stats[k])]
         if not candidates:
-            # Don't fold a real opposite-gender cameo (> 1.0s) into the wrong
-            # gender just because it is shorter than min_speaker_sec.
-            if st["dur"] >= MIN_SPEAKER_SECONDS:
-                break
+            # Don't fold a real opposite-gender cameo (>= 1.0s, or >= 0.55s with
+            # strong gender evidence) into the wrong gender.
+            if st["dur"] >= MIN_SPEAKER_SECONDS or (
+                st["dur"] >= CAMEO_MIN_SECONDS and abs(st["gender_score"]) >= 1.2
+            ):
+                protected_cameos.add(lab)
+                continue
             candidates = [k for k in stats if k != lab]
         if st["centroid"] is not None:
             scored = [
@@ -1080,7 +1267,7 @@ def refine_speaker_turns(
         for lab in order
         if stats[lab]["centroid"] is not None
         and pooled_pitch[lab] is not None
-        and 180.0 <= pooled_pitch[lab] < 300.0
+        and 180.0 <= pooled_pitch[lab] < 420.0
     ]
     mal_c = [
         stats[lab]["centroid"]
@@ -1099,14 +1286,36 @@ def refine_speaker_turns(
                     diff = _cos(c, mu_f) - _cos(c, mu_m)
                     spk_timbre[lab] = float(np.clip(6.0 * diff, -3.0, 3.0))
 
+    # Spectral/formant tie-breaker per speaker for borderline F0 (145-190 Hz).
+    spk_spectral: dict[str, float] = {}
+    for lab in order:
+        pitch = pooled_pitch[lab]
+        if pitch is not None and 138.0 <= pitch <= 198.0:
+            segs_audio = [
+                samples[
+                    max(0, int(round(units[i]["start"] * sample_rate))) : min(
+                        samples.size, int(round(units[i]["end"] * sample_rate))
+                    )
+                ]
+                for i in range(n)
+                if labels[i] == lab
+            ]
+            if segs_audio:
+                joined = np.concatenate(segs_audio)
+                if joined.size >= 1024:
+                    spk_spectral[lab] = estimate_spectral_gender_score(
+                        joined, sample_rate=sample_rate, clean_vocals=False
+                    )
+
     speaker_gender: dict[str, str] = {}
     for lab in order:
         pitch = pooled_pitch[lab]
         p_logit = _pitch_gender_logit(pitch)
         t_logit = spk_timbre.get(lab, 0.0)
-        # Timbre resolves borderline pitch (145-185 Hz) without overturning a
-        # clear male (<135 Hz) or clear female (>200 Hz) voice.
-        combined = p_logit + 0.55 * t_logit
+        s_logit = spk_spectral.get(lab, 0.0)
+        # Timbre + spectral formants resolve borderline pitch (145-185 Hz)
+        # without overturning a clear male (<135 Hz) or clear female (>200 Hz).
+        combined = p_logit + 0.55 * t_logit + 0.35 * s_logit
         if abs(combined) >= 0.15:
             gender: str | None = "female" if combined > 0 else "male"
         else:
@@ -1160,3 +1369,270 @@ def refine_speaker_turns(
         flush=True,
     )
     return out
+
+
+def try_load_local_embedder(
+    models_dir: Path = DEFAULT_MODELS_DIR,
+) -> Any | None:
+    """Return a callable ``embed(chunk) -> ndarray | None`` if the local ONNX model exists.
+
+    Never downloads anything or raises; returns ``None`` if sherpa-onnx or the
+    embedding ONNX file is unavailable.
+    """
+    emb_model = (
+        models_dir / "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
+    )
+    if not emb_model.is_file():
+        return None
+    try:
+        extractor = _create_embedding_extractor(emb_model)
+    except Exception:
+        return None
+
+    def _embed(chunk: np.ndarray) -> np.ndarray | None:
+        if chunk.size < int(EMBED_MIN_SECONDS * 16000):
+            return None
+        stream = extractor.create_stream()
+        stream.accept_waveform(16000, np.ascontiguousarray(chunk, dtype=np.float32))
+        stream.input_finished()
+        if not extractor.is_ready(stream):
+            return None
+        return _normalize(np.asarray(extractor.compute(stream), dtype=np.float32))
+
+    return _embed
+
+
+def refine_segment_speakers(
+    audio_path: Path | None,
+    segments: list[dict[str, Any]],
+    speaker_turns: list[dict[str, Any]],
+    *,
+    samples: np.ndarray | None = None,
+    embed_fn: Any = None,
+    models_dir: Path = DEFAULT_MODELS_DIR,
+    sample_rate: int = 16000,
+    clean_vocals: bool = False,
+) -> list[dict[str, Any]]:
+    """Verify and fix per-segment speaker assignments after turn-overlap alignment.
+
+    Catches three common failure modes of pure time-overlap assignment:
+      1. Quiet/short lines missed by Pyannote VAD (weak or zero overlap -> fell
+         back to nearest turn, often the previous opposite-gender speaker).
+      2. Segments straddling a speaker-change boundary (mixed overlap).
+      3. Individual lines whose vocal pitch + timbre strongly contradict their
+         assigned speaker's gender while matching another speaker in the clip.
+    """
+    if not segments or not speaker_turns:
+        return segments
+
+    turn_genders = speaker_genders_from_turns(speaker_turns)
+    all_speakers = sorted(
+        {str(s.get("speaker") or "SPEAKER_00") for s in segments}
+        | {str(t.get("speaker") or "SPEAKER_00") for t in speaker_turns}
+    )
+    if len(all_speakers) < 2:
+        return segments
+
+    if samples is None:
+        if audio_path is None or not audio_path.is_file():
+            return segments
+        try:
+            samples_arr = load_pcm16_mono_wav(audio_path, expected_rate=sample_rate)
+        except Exception:
+            return segments
+    else:
+        samples_arr = np.asarray(samples, dtype=np.float32)
+    if samples_arr.size < 1024:
+        return segments
+
+    if embed_fn is None:
+        embed_fn = try_load_local_embedder(models_dir=models_dir)
+
+    # Measure per-segment turn overlap ratios, acoustic pitch/gender, and embeddings.
+    seg_info: list[dict[str, Any]] = []
+    for seg in segments:
+        t_start = max(0.0, float(seg.get("start", 0.0)))
+        t_end = max(t_start, float(seg.get("end", t_start)))
+        dur = t_end - t_start
+        assigned = str(seg.get("speaker") or "SPEAKER_00")
+
+        overlap_by_spk: dict[str, float] = {}
+        for turn in speaker_turns:
+            ov = min(t_end, float(turn["end"])) - max(t_start, float(turn["start"]))
+            if ov > 0.0:
+                spk = str(turn["speaker"])
+                overlap_by_spk[spk] = overlap_by_spk.get(spk, 0.0) + ov
+
+        ov_sorted = sorted(overlap_by_spk.items(), key=lambda kv: kv[1], reverse=True)
+        best_ov = ov_sorted[0][1] if ov_sorted else 0.0
+        second_ov = ov_sorted[1][1] if len(ov_sorted) >= 2 else 0.0
+        best_ratio = (best_ov / dur) if dur > 1e-6 else 0.0
+        is_ambiguous_boundary = (best_ratio < 0.45) or (
+            best_ov > 0.0 and second_ov >= 0.25 * best_ov
+        )
+
+        s_idx = max(0, int(round(t_start * sample_rate)))
+        e_idx = min(samples_arr.size, int(round(t_end * sample_rate)))
+        chunk = samples_arr[s_idx:e_idx] if e_idx > s_idx else np.zeros(0, dtype=np.float32)
+
+        emb: np.ndarray | None = None
+        if embed_fn is not None and chunk.size >= int(EMBED_MIN_SECONDS * sample_rate):
+            try:
+                raw_emb = embed_fn(chunk)
+                if raw_emb is not None:
+                    emb = _normalize(np.asarray(raw_emb, dtype=np.float32))
+            except Exception:
+                emb = None
+
+        track = (
+            _yin_f0_track(
+                chunk,
+                sample_rate=sample_rate,
+                max_frames=max(40, int(max(dur, 0.5) * 40)),
+            )
+            if chunk.size >= 1024
+            else np.zeros(0, dtype=np.float64)
+        )
+        pitch = _robust_pitch_from_track(track, min_frames=6) if track.size else None
+        spec_score = (
+            estimate_spectral_gender_score(
+                chunk, sample_rate=sample_rate, clean_vocals=clean_vocals
+            )
+            if chunk.size >= 1024
+            else 0.0
+        )
+
+        min_vframes = 12 if clean_vocals else 16
+        seg_gender: str | None = None
+        if pitch is not None and track.size >= min_vframes:
+            if pitch <= 142.0 or (pitch <= 156.0 and spec_score <= -0.45):
+                seg_gender = "male"
+            elif pitch >= 198.0 or (pitch >= 182.0 and spec_score >= 0.45):
+                seg_gender = "female"
+
+        seg_info.append(
+            {
+                "assigned": assigned,
+                "dur": dur,
+                "best_ratio": best_ratio,
+                "ambiguous": is_ambiguous_boundary,
+                "emb": emb,
+                "pitch": pitch,
+                "voiced_frames": int(track.size),
+                "gender": seg_gender,
+            }
+        )
+
+    # Build clean per-speaker embedding centroids and fallback genders.
+    centroids: dict[str, np.ndarray] = {}
+    emb_accum: dict[str, list[tuple[float, np.ndarray]]] = {}
+    pitch_accum: dict[str, list[float]] = {}
+    for info in seg_info:
+        spk = info["assigned"]
+        if info["emb"] is not None and info["dur"] >= 0.45:
+            weight = info["dur"] * (1.0 if info["best_ratio"] >= 0.6 else 0.35)
+            emb_accum.setdefault(spk, []).append((weight, info["emb"]))
+        if info["pitch"] is not None and info["best_ratio"] >= 0.5:
+            pitch_accum.setdefault(spk, []).append(float(info["pitch"]))
+
+    for spk, weighted in emb_accum.items():
+        total = sum(w * v for w, v in weighted)
+        normed = _normalize(total)
+        if normed is not None:
+            centroids[spk] = normed
+
+    spk_genders = dict(turn_genders)
+    for spk, vals in pitch_accum.items():
+        if spk not in spk_genders and vals:
+            g = classify_gender_from_pitch(float(np.median(vals)))
+            if g is not None:
+                spk_genders[spk] = g
+
+    # Count how many segments confirm each speaker's gender so a pitch-only
+    # heuristic never erases a speaker's sole segment on a clean turn overlap.
+    spk_seg_counts: dict[str, int] = {}
+    spk_gender_confirmations: dict[str, int] = {}
+    for info in seg_info:
+        spk = info["assigned"]
+        spk_seg_counts[spk] = spk_seg_counts.get(spk, 0) + 1
+        if info["gender"] is not None and info["gender"] == spk_genders.get(spk):
+            spk_gender_confirmations[spk] = spk_gender_confirmations.get(spk, 0) + 1
+
+    updated: list[dict[str, Any]] = []
+    fixed = 0
+    for seg, info in zip(segments, seg_info):
+        cur = info["assigned"]
+        cur_gender = spk_genders.get(cur)
+        seg_gender = info["gender"]
+        emb = info["emb"]
+        gender_conflict = (
+            seg_gender is not None
+            and cur_gender is not None
+            and seg_gender != cur_gender
+        )
+        chosen = cur
+
+        if gender_conflict or info["ambiguous"]:
+            cur_sim = (
+                _cos(emb, centroids[cur])
+                if (emb is not None and cur in centroids)
+                else -1.0
+            )
+            # Strong same-speaker embedding protects against noisy pitch glitches.
+            if not (gender_conflict and not info["ambiguous"] and cur_sim >= 0.72):
+                candidates = [
+                    spk
+                    for spk in all_speakers
+                    if spk != cur
+                    and (
+                        seg_gender is None
+                        or spk_genders.get(spk) in (None, seg_gender)
+                    )
+                ]
+                if gender_conflict:
+                    # Only move into a speaker whose gender matches the segment.
+                    candidates = [
+                        spk
+                        for spk in all_speakers
+                        if spk != cur and spk_genders.get(spk) == seg_gender
+                    ]
+
+                if candidates and emb is not None:
+                    scored = [
+                        (_cos(emb, centroids[spk]), spk)
+                        for spk in candidates
+                        if spk in centroids
+                    ]
+                    if scored:
+                        best_sim, best_spk = max(scored)
+                        if gender_conflict:
+                            if best_sim >= 0.36 and (
+                                cur_sim < 0.62 or best_sim > cur_sim + 0.04
+                            ):
+                                chosen = best_spk
+                        else:
+                            # Ambiguous / missed turn boundary -> require clear margin.
+                            if best_sim >= 0.44 and best_sim - cur_sim >= 0.08:
+                                chosen = best_spk
+                elif (
+                    gender_conflict
+                    and len(candidates) == 1
+                    and info["voiced_frames"] >= 16
+                    and (info["ambiguous"] or spk_gender_confirmations.get(cur, 0) >= 2)
+                ):
+                    # No embedding available, but either the turn boundary was
+                    # ambiguous or `cur` is already confirmed by >=2 other lines
+                    # of its own gender (never erase a speaker's sole segment).
+                    chosen = candidates[0]
+
+        if chosen != cur:
+            fixed += 1
+        updated.append({**seg, "speaker": chosen})
+
+    if fixed > 0:
+        print(
+            f"[diarize] Segment verification refined {fixed}/{len(segments)} segment(s).",
+            file=sys.stderr,
+            flush=True,
+        )
+    return updated

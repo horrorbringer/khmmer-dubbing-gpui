@@ -162,10 +162,30 @@ def extract_instrumental_from_video(
     model_dir: Path | None = None,
     separator_cls: Any = None,
 ) -> Path:
-    """Extract video audio and separate out vocals, writing instrumental WAV."""
+    """Extract video audio and separate out vocals, writing instrumental WAV.
+
+    When running with the real separator, also caches the isolated vocals stem
+    in the same single ONNX pass so actor voice/gender matching gets clean vocals
+    with zero extra separation overhead.
+    """
     with tempfile.TemporaryDirectory(prefix="khmer_src_stereo_") as tmp_dir:
         stereo_wav = Path(tmp_dir) / "source_stereo.wav"
         extract_stereo_audio(video_path, stereo_wav, sample_rate=44100)
+        if separator_cls is None:
+            try:
+                cached_vocals = get_cached_vocals_path(video_path)
+                if not cached_vocals.is_file() or cached_vocals.stat().st_size <= 44:
+                    separate_stems(
+                        input_audio_path=stereo_wav,
+                        instrumental_wav_path=output_wav_path,
+                        vocals_wav_path=cached_vocals,
+                        model_filename=model_filename,
+                        model_dir=model_dir,
+                    )
+                    if output_wav_path.is_file() and output_wav_path.stat().st_size > 44:
+                        return output_wav_path
+            except Exception:
+                pass
         return separate_instrumental(
             input_audio_path=stereo_wav,
             output_wav_path=output_wav_path,

@@ -1655,8 +1655,8 @@ _SHARED_VOICE_PROSODY_PRESETS: tuple[tuple[int, int], ...] = (
     (0, 0),
     (9, 4),
     (-9, -3),
-    (16, 6),
-    (-15, -5),
+    (11, 5),
+    (-10, -4),
 )
 
 
@@ -1761,10 +1761,16 @@ def synthesize_segments(
             or (speaker_voices or {}).get(speaker)
             or voice
         )
-        auto_pitch, auto_rate = shared_voice_offsets.get(speaker, (0, 0))
         line_plan = (delivery_plan or {}).get(idx) or {}
         if line_plan.get("voice") and not seg.get("voice"):
             seg_voice = str(line_plan["voice"])
+        # Do not inherit the original speaker's shared-voice prosody offset when
+        # a line was gender-swapped to a different voice (prevents distorting the
+        # swapped voice's pitch).
+        if line_plan.get("swapped") and not seg.get("voice"):
+            auto_pitch, auto_rate = (0, 0)
+        else:
+            auto_pitch, auto_rate = shared_voice_offsets.get(speaker, (0, 0))
         explicit_emotion = str(seg.get("emotion") or "").strip().lower()
         seg_emotion = explicit_emotion or str(line_plan.get("emotion") or "").strip().lower()
         emo_preset = None

@@ -53,6 +53,19 @@ def render_mix_preview(
 
     with tempfile.TemporaryDirectory(prefix="khmer_mix_preview_") as tmp_dir:
         tmp = Path(tmp_dir)
+        bg_audio_path: Path | None = None
+        if remove_vocals and bg_volume > 0.0 and has_audio_stream(resolved_video):
+            cached_bg = get_cached_instrumental_path(
+                resolved_video,
+                cache_dir=vocals_cache_dir,
+            )
+            if not cached_bg.is_file() or cached_bg.stat().st_size <= 44:
+                extract_instrumental_from_video(
+                    video_path=resolved_video,
+                    output_wav_path=cached_bg,
+                )
+            bg_audio_path = cached_bg
+
         dubbed_wav = tmp / "dubbed_audio.wav"
         reports = run_m3(
             translated_path=resolved_json,
@@ -68,19 +81,6 @@ def render_mix_preview(
         )
         if not reports or reports[0].get("status") != "ok":
             raise RuntimeError(f"TTS stage failed: {reports}")
-
-        bg_audio_path: Path | None = None
-        if remove_vocals and bg_volume > 0.0 and has_audio_stream(resolved_video):
-            cached_bg = get_cached_instrumental_path(
-                resolved_video,
-                cache_dir=vocals_cache_dir,
-            )
-            if not cached_bg.is_file() or cached_bg.stat().st_size <= 44:
-                extract_instrumental_from_video(
-                    video_path=resolved_video,
-                    output_wav_path=cached_bg,
-                )
-            bg_audio_path = cached_bg
 
         mix_dub_audio_preview(
             video_path=resolved_video,

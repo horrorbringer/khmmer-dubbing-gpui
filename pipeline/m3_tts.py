@@ -62,6 +62,16 @@ def run_m3(
             )
         return speaker_voices
 
+    explicit_speaker_set = {
+        str(k)
+        for k, v in (speaker_voices or {}).items()
+        if str(v or "").strip()
+    }
+    all_segment_speakers = {
+        str(seg.get("speaker") or "SPEAKER_00") for seg in segments
+    }
+    auto_speakers = all_segment_speakers - explicit_speaker_set
+
     def _delivery_plan_for(name: str) -> dict[int, dict[str, Any]] | None:
         if not match_delivery or source_audio is None or not Path(source_audio).is_file():
             return None
@@ -75,6 +85,7 @@ def run_m3(
                 voice,
                 backend=name,
                 clean_vocals=source_is_vocals,
+                auto_speakers=auto_speakers,
             )
         except Exception as exc:
             print(

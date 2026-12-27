@@ -32,14 +32,19 @@ SAMPLE_RATE = 16000
 # Pitch & vocal purity evidence -----------------------------------------------
 MIN_VOICED_FRAMES = 12          # YIN frames needed on clean vocals
 MIN_VOICED_FRAMES_MIX = 16      # stricter frame floor on raw BGM mix
-MIN_VOCAL_RATIO_MIX = 0.45      # vocal-band energy share required on raw mix
-CONFIDENT_MALE_MAX_HZ = 145.0   # median F0 below this -> confidently male
-CONFIDENT_FEMALE_MIN_HZ = 195.0 # median F0 above this -> confidently female
+MIN_VOCAL_RATIO_MIX = 0.42      # vocal-band energy share required on raw mix
+CONFIDENT_MALE_MAX_HZ = 148.0   # median F0 below this -> confidently male
+CONFIDENT_FEMALE_MIN_HZ = 192.0 # median F0 above this -> confidently female
+BORDERLINE_MALE_MAX_HZ = 162.0  # male when corroborated by spectral/embedding timbre
+BORDERLINE_FEMALE_MIN_HZ = 176.0 # female when corroborated by spectral/embedding timbre
 
 # Per-line gender swap guard rails -------------------------------------------
-SWAP_MIN_LINES = 2              # need at least this many mismatching lines
-SWAP_MIN_RATIO = 0.10           # ...and this share of the speaker's confident lines
-SWAP_MAX_RATIO = 0.50           # above this the voice was chosen deliberately
+SWAP_MIN_LINES = 2              # >=2 mismatching lines always swap (even on 200-line episodes)
+SWAP_MAX_RATIO = 0.50           # above this an explicit user voice choice is respected
+CAMEO_MIN_VOICED_FRAMES = 22    # single-line cameo swap requires strong voiced speech
+CAMEO_MALE_MAX_HZ = 135.0
+CAMEO_FEMALE_MIN_HZ = 205.0
+CAMEO_MIN_VOCAL_RATIO = 0.58
 
 # Native speaking-pace following (Edge TTS) -----------------------------------
 RATE_MIN_PCT = -10
@@ -249,22 +254,64 @@ def confident_gender(
     *,
     clean_vocals: bool = True,
 ) -> str | None:
-    """Classify a line as 'male'/'female' only when its vocal pitch evidence is strong."""
+    """Classify a line as 'male'/'female' when vocal pitch (+ optional timbre) is strong."""
     if not features:
         return None
     pitch = features.get("pitch_hz")
+    voiced = int(features.get("voiced_frames", 0))
     min_frames = MIN_VOICED_FRAMES if clean_vocals else MIN_VOICED_FRAMES_MIX
-    if pitch is None or int(features.get("voiced_frames", 0)) < min_frames:
+    if pitch is None or voiced < min_frames:
         return None
-    if not clean_vocals:
-        ratio = features.get("vocal_energy_ratio")
-        if ratio is not None and float(ratio) < MIN_VOCAL_RATIO_MIX:
-            return None
+    ratio = features.get("vocal_energy_ratio")
+    if not clean_vocals and ratio is not None and float(ratio) < MIN_VOCAL_RATIO_MIX:
+        return None
     if pitch <= CONFIDENT_MALE_MAX_HZ:
         return "male"
     if pitch >= CONFIDENT_FEMALE_MIN_HZ:
         return "female"
+
+    # Borderline pitch zone (148-192 Hz): resolve only when a self-trained
+    # speaker embedding gender direction or clean spectral formant timbre agrees.
+    emb_logit = features.get("emb_gender_logit")
+    if emb_logit is not None:
+        el = float(emb_logit)
+        if el <= -1.1 and pitch <= 182.0:
+            return "male"
+        if el >= 1.1 and pitch >= 156.0:
+            return "female"
+
+    timbre = features.get("timbre_gender_score")
+    if timbre is not None:
+        ts = float(timbre)
+        purity_ok = clean_vocals or (ratio is not None and float(ratio) >= 0.55)
+        if purity_ok:
+            if pitch <= BORDERLINE_MALE_MAX_HZ and ts <= -0.55:
+                return "male"
+            if pitch >= BORDERLINE_FEMALE_MIN_HZ and ts >= 0.55:
+                return "female"
     return None
+
+
+def _is_strong_single_cameo(
+    features: dict[str, Any] | None,
+    gender: str | None,
+    *,
+    clean_vocals: bool = True,
+) -> bool:
+    """Return True when a single line has unmistakable opposite-gender vocal evidence."""
+    if not features or gender not in ("male", "female"):
+        return False
+    pitch = features.get("pitch_hz")
+    voiced = int(features.get("voiced_frames", 0))
+    if pitch is None or voiced < CAMEO_MIN_VOICED_FRAMES:
+        return False
+    if not clean_vocals:
+        ratio = features.get("vocal_energy_ratio")
+        if ratio is not None and float(ratio) < CAMEO_MIN_VOCAL_RATIO:
+            return False
+    if gender == "male":
+        return float(pitch) <= CAMEO_MALE_MAX_HZ
+    return float(pitch) >= CAMEO_FEMALE_MIN_HZ
 
 
 # --------------------------------------------------------------------------- #
@@ -272,13 +319,19 @@ def confident_gender(
 # --------------------------------------------------------------------------- #
 
 
-def _vocal_band(x: np.ndarray, sample_rate: int) -> np.ndarray:
-    """Zero-phase 200-3800 Hz band-pass so BGM rumble/hiss doesn't skew loudness."""
+def _vocal_band(
+    x: np.ndarray,
+    sample_rate: int,
+    *,
+    low_hz: float = 180.0,
+    high_hz: float = 3800.0,
+) -> np.ndarray:
+    """Zero-phase vocal-band filter so BGM rumble/hiss doesn't skew loudness or purity."""
     if x.size < 64:
         return x
     spec = np.fft.rfft(x)
     freqs = np.fft.rfftfreq(x.size, d=1.0 / sample_rate)
-    spec[(freqs < 200.0) | (freqs > 3800.0)] = 0.0
+    spec[(freqs < low_hz) | (freqs > high_hz)] = 0.0
     return np.fft.irfft(spec, n=x.size).astype(np.float32, copy=False)
 
 
@@ -286,7 +339,7 @@ def _vocal_band_energy_ratio(
     full_signal: np.ndarray,
     vocal_signal: np.ndarray,
 ) -> float | None:
-    """Fraction of signal energy falling in the 200-3800 Hz speech band."""
+    """Fraction of signal energy falling in the 100-3800 Hz speech band."""
     total_e = float(np.mean(np.square(full_signal, dtype=np.float64)))
     if total_e < 1e-8:
         return None
@@ -327,12 +380,21 @@ def analyze_line_delivery(
     samples: np.ndarray,
     segments: list[dict[str, Any]],
     sample_rate: int = SAMPLE_RATE,
+    *,
+    clean_vocals: bool = True,
+    embed_fn: Any = None,
 ) -> dict[int, dict[str, Any]]:
-    """Measure pitch, vocal purity, loudness, and speech density per spoken line."""
-    from pipeline.diarize import _robust_pitch_from_track, _yin_f0_track
+    """Measure pitch, vocal purity, timbre, loudness, and speech density per spoken line."""
+    from pipeline.diarize import (
+        _normalize,
+        _robust_pitch_from_track,
+        _yin_f0_track,
+        estimate_spectral_gender_score,
+    )
 
     x_all = np.asarray(samples, dtype=np.float32)
     features: dict[int, dict[str, Any]] = {}
+    embeddings: dict[int, np.ndarray] = {}
     for idx, seg in enumerate(segments):
         if not str(seg.get("km_text", "")).strip():
             continue
@@ -360,9 +422,15 @@ def analyze_line_delivery(
                 float(12.0 * (np.percentile(log_f0, 90) - np.percentile(log_f0, 10))),
                 2,
             )
-        vocal_x = _vocal_band(x, sample_rate)
-        loud_db, duty = _active_loudness_and_duty(vocal_x, sample_rate)
-        vocal_ratio = _vocal_band_energy_ratio(x, vocal_x)
+        # Use 180-3800 Hz for pause-robust loudness and 100-3800 Hz for vocal
+        # purity so deep male fundamentals (100-180 Hz) are counted as vocals.
+        vocal_loud_x = _vocal_band(x, sample_rate, low_hz=180.0, high_hz=3800.0)
+        vocal_purity_x = _vocal_band(x, sample_rate, low_hz=100.0, high_hz=3800.0)
+        loud_db, duty = _active_loudness_and_duty(vocal_loud_x, sample_rate)
+        vocal_ratio = _vocal_band_energy_ratio(x, vocal_purity_x)
+        timbre_score = estimate_spectral_gender_score(
+            x, sample_rate=sample_rate, clean_vocals=clean_vocals
+        )
         features[idx] = {
             "pitch_hz": round(pitch, 1) if pitch is not None else None,
             "voiced_frames": int(track.size),
@@ -370,7 +438,47 @@ def analyze_line_delivery(
             "loudness_db": loud_db,
             "speech_duty": duty,
             "vocal_energy_ratio": round(vocal_ratio, 3) if vocal_ratio is not None else None,
+            "timbre_gender_score": timbre_score,
         }
+        if embed_fn is not None and x.size >= int(0.35 * sample_rate):
+            try:
+                raw_emb = embed_fn(x)
+                if raw_emb is not None:
+                    normed = _normalize(np.asarray(raw_emb, dtype=np.float32))
+                    if normed is not None:
+                        embeddings[idx] = normed
+            except Exception:
+                pass
+
+    # Self-calibrate a video-level embedding gender axis when both genders have
+    # unambiguous pitch anchors (resolves borderline 148-192 Hz lines accurately).
+    if len(embeddings) >= 4:
+        min_frames = MIN_VOICED_FRAMES if clean_vocals else MIN_VOICED_FRAMES_MIX
+        mal_embs: list[np.ndarray] = []
+        fem_embs: list[np.ndarray] = []
+        for idx, emb in embeddings.items():
+            feat = features[idx]
+            p = feat.get("pitch_hz")
+            v = int(feat.get("voiced_frames", 0))
+            vr = feat.get("vocal_energy_ratio")
+            if p is None or v < min_frames:
+                continue
+            if not clean_vocals and vr is not None and float(vr) < MIN_VOCAL_RATIO_MIX:
+                continue
+            if p <= 142.0:
+                mal_embs.append(emb)
+            elif 196.0 <= p < 420.0:
+                fem_embs.append(emb)
+        if len(mal_embs) >= 2 and len(fem_embs) >= 2:
+            mu_m = _normalize(np.mean(mal_embs, axis=0))
+            mu_f = _normalize(np.mean(fem_embs, axis=0))
+            if mu_m is not None and mu_f is not None and float(np.dot(mu_m, mu_f)) <= 0.85:
+                for idx, emb in embeddings.items():
+                    diff = float(np.dot(emb, mu_f) - np.dot(emb, mu_m))
+                    features[idx]["emb_gender_logit"] = round(
+                        float(np.clip(6.0 * diff, -3.5, 3.5)), 3
+                    )
+
     return features
 
 
@@ -545,6 +653,7 @@ def build_delivery_plan(
     default_voice: str,
     backend: str = "edge",
     clean_vocals: bool = True,
+    auto_speakers: set[str] | None = None,
 ) -> dict[int, dict[str, Any]]:
     """Build per-line voice/style/rate/gain adjustments that follow the original actor.
 
@@ -552,11 +661,14 @@ def build_delivery_plan(
     "gain_db": float, "style"?: str, "source_pitch_hz": float | None,
     "swapped": bool}}`` for lines that need any adjustment. User choices always
     win: explicit per-line ``voice``, ``rate``, ``pitch``, and ``style`` are
-    never overridden.
+    never overridden. Speakers listed in ``auto_speakers`` had no explicit user
+    voice override, so majority-gender mismatches (e.g. imported subtitles or
+    fallback default voices) are also corrected automatically.
     """
     is_edge = backend == "edge"
     is_gemini = backend == "gemini"
     supports_gender_swap = is_edge or is_gemini
+    auto_set = set(auto_speakers) if auto_speakers else set()
 
     lines: dict[int, dict[str, Any]] = {}
     for idx, feat in features.items():
@@ -575,13 +687,14 @@ def build_delivery_plan(
             "feat": feat,
         }
 
-    # 1. Per-line gender swap where a speaker label clearly holds two genders.
+    # 1. Per-line gender swap where a speaker label holds opposite-gender lines
+    #    (or an auto-assigned/default speaker has the wrong overall gender).
     swapped: set[int] = set()
     if supports_gender_swap:
         by_speaker: dict[str, list[int]] = {}
         for idx, info in lines.items():
             by_speaker.setdefault(info["speaker"], []).append(idx)
-        for spk_lines in by_speaker.values():
+        for spk, spk_lines in by_speaker.items():
             confident = [i for i in spk_lines if lines[i]["line_gender"] is not None]
             mismatched = [
                 i
@@ -590,11 +703,22 @@ def build_delivery_plan(
                 and not lines[i]["explicit_voice"]
                 and lines[i]["line_gender"] != lines[i]["voice_gender"]
             ]
-            if not confident or len(mismatched) < SWAP_MIN_LINES:
+            if not confident or not mismatched:
                 continue
             ratio = len(mismatched) / len(confident)
-            if not (SWAP_MIN_RATIO <= ratio <= SWAP_MAX_RATIO):
+            # If the user explicitly configured this speaker's voice (not in
+            # auto_speakers) and >50% of lines mismatch, assume the user chose
+            # the opposite-gender voice deliberately.
+            if spk not in auto_set and ratio > SWAP_MAX_RATIO:
                 continue
+            if len(mismatched) == 1:
+                only_idx = mismatched[0]
+                if not _is_strong_single_cameo(
+                    lines[only_idx]["feat"],
+                    lines[only_idx]["line_gender"],
+                    clean_vocals=clean_vocals,
+                ):
+                    continue
             for i in mismatched:
                 alt = opposite_gender_voice(lines[i]["voice"], backend=backend)
                 if alt:
@@ -750,12 +874,20 @@ def compute_delivery_plan_for_source(
     default_voice: str,
     backend: str = "edge",
     clean_vocals: bool = True,
+    auto_speakers: set[str] | None = None,
 ) -> dict[int, dict[str, Any]]:
     """Load a 16 kHz mono source WAV, analyse it and return the delivery plan."""
     from pipeline.audio import load_pcm16_mono_wav
+    from pipeline.diarize import try_load_local_embedder
 
     samples = load_pcm16_mono_wav(source_audio, expected_rate=SAMPLE_RATE)
-    features = analyze_line_delivery(samples, segments)
+    embed_fn = try_load_local_embedder()
+    features = analyze_line_delivery(
+        samples,
+        segments,
+        clean_vocals=clean_vocals,
+        embed_fn=embed_fn,
+    )
     plan = build_delivery_plan(
         segments,
         features,
@@ -763,6 +895,7 @@ def compute_delivery_plan_for_source(
         default_voice,
         backend=backend,
         clean_vocals=clean_vocals,
+        auto_speakers=auto_speakers,
     )
     print(summarize_delivery_plan(plan, len(features)), file=sys.stderr, flush=True)
     return plan

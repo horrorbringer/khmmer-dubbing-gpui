@@ -419,10 +419,52 @@ def _is_low_confidence_hallucination(
     if nsp is not None and nsp >= 0.92:
         return True
     if nsp is not None and alp is not None:
-        if nsp >= 0.82 and alp <= -0.80:
+        # Whisper computes no_speech_prob per 30s window, so dramatic speech over
+        # loud BGM routinely hits nsp 0.82-0.90 with strong logprob (-0.4 to -0.95).
+        if nsp >= 0.85 and alp <= -1.05:
             return True
         if nsp >= 0.50 and alp <= -1.35:
             return True
+    return False
+
+
+def _is_low_confidence_gap_segment(
+    text: str,
+    no_speech_prob: Any,
+    avg_logprob: Any,
+    compression_ratio: Any,
+) -> bool:
+    """Stricter quality gate for vad_filter=False gap-recovery segments."""
+    if _is_hallucinated_gap_text(text):
+        return True
+    try:
+        nsp = float(no_speech_prob) if no_speech_prob is not None else None
+    except (TypeError, ValueError):
+        nsp = None
+    try:
+        alp = float(avg_logprob) if avg_logprob is not None else None
+    except (TypeError, ValueError):
+        alp = None
+    try:
+        cr = float(compression_ratio) if compression_ratio is not None else None
+    except (TypeError, ValueError):
+        cr = None
+
+    if cr is not None and cr >= 2.4:
+        return True
+    if nsp is not None and nsp >= 0.92:
+        return True
+    # Reject BGM singing / garbled noise recovered from non-dialogue gaps.
+    if alp is not None and alp <= -1.30:
+        return True
+    if nsp is not None and alp is not None and nsp >= 0.50 and alp <= -1.05:
+        return True
+    # Reject uncertain single-character grunts/sighs (e.g. "嗯", "好", "噢", "6").
+    cleaned = _ASR_NORM_STRIP_RE.sub("", text or "")
+    if len(cleaned) <= 1 and (
+        (nsp is not None and nsp >= 0.40) or (alp is not None and alp <= -0.75)
+    ):
+        return True
     return False
 
 
@@ -860,10 +902,10 @@ def _create_whisper_model(
 
 
 DEFAULT_VAD_PARAMETERS: dict[str, Any] = {
-    "threshold": 0.30,
-    "min_speech_duration_ms": 150,
-    "min_silence_duration_ms": 450,
-    "speech_pad_ms": 180,
+    "threshold": 0.24,
+    "min_speech_duration_ms": 120,
+    "min_silence_duration_ms": 400,
+    "speech_pad_ms": 200,
 }
 
 _WHISPER_HALLUCINATION_PHRASES: tuple[str, ...] = (
@@ -875,13 +917,28 @@ _WHISPER_HALLUCINATION_PHRASES: tuple[str, ...] = (
     "captioned by",
     "transcribed by",
     "谢谢观看",
+    "謝謝觀看",
     "感谢观看",
+    "感謝觀看",
+    "谢谢收看",
+    "謝謝收看",
+    "谢谢大家观看",
+    "謝謝大家觀看",
+    "我们下次再见",
+    "我們下次再見",
+    "请不吝点赞",
+    "請不吝點讚",
     "请订阅",
+    "請訂閱",
     "字幕由",
+    "字幕组",
+    "字幕組",
     "中文字幕",
     "优优独播剧场",
     "amara.org",
     "字幕by",
+    "索兰娅",
+    "索蘭婭",
     "未经许可",
     "不得翻唱",
 )
@@ -916,23 +973,14 @@ def _peak_window_rms(audio: np.ndarray, sample_rate: int = 16000, window_sec: fl
     return float(np.sqrt(max(0.0, max_mean)))
 
 
-def find_audible_speech_gaps(
-    audio: np.ndarray,
+def _compute_uncovered_timeline_gaps(
     segments: list[dict[str, Any]],
-    duration: float,
-    sample_rate: int = 16000,
-    min_gap_sec: float = 3.0,
-    min_peak_rms: float = 0.025,
-    max_gaps: int = 4,
+    audio_duration: float,
+    min_gap_sec: float,
 ) -> list[tuple[float, float]]:
-    """Find uncovered timeline gaps that still contain audible audio energy."""
-    if audio.size == 0 or duration <= 0.0:
-        return []
-
-    audio_duration = min(duration, audio.size / float(sample_rate))
+    """Return chronological timeline gaps >= min_gap_sec not covered by segments."""
     if audio_duration < min_gap_sec:
         return []
-
     ordered = sorted(
         (
             (max(0.0, float(seg["start"])), min(audio_duration, float(seg["end"])))
@@ -941,7 +989,6 @@ def find_audible_speech_gaps(
         ),
         key=lambda item: item[0],
     )
-
     raw_gaps: list[tuple[float, float]] = []
     cursor = 0.0
     for seg_start, seg_end in ordered:
@@ -951,6 +998,33 @@ def find_audible_speech_gaps(
             cursor = seg_end
     if audio_duration - cursor >= min_gap_sec:
         raw_gaps.append((cursor, audio_duration))
+    return raw_gaps
+
+
+def find_audible_speech_gaps(
+    audio: np.ndarray,
+    segments: list[dict[str, Any]],
+    duration: float,
+    sample_rate: int = 16000,
+    min_gap_sec: float = 1.4,
+    min_peak_rms: float = 0.015,
+    max_gaps: int | None = None,
+) -> list[tuple[float, float]]:
+    """Find uncovered timeline gaps that still contain audible audio energy."""
+    if audio.size == 0 or duration <= 0.0:
+        return []
+
+    audio_duration = min(duration, audio.size / float(sample_rate))
+    raw_gaps = _compute_uncovered_timeline_gaps(segments, audio_duration, min_gap_sec)
+    if not raw_gaps:
+        return []
+
+    default_cap = (
+        min(14, max(6, int(audio_duration / 40.0)))
+        if device == "cpu"
+        else min(24, max(8, int(audio_duration / 25.0)))
+    )
+    limit = max(1, int(max_gaps)) if max_gaps is not None else default_cap
 
     scored_gaps: list[tuple[float, float, float]] = []
     for gap_start, gap_end in raw_gaps:
@@ -971,7 +1045,119 @@ def find_audible_speech_gaps(
 
     # Prioritize the loudest gaps if there are many, then return in chronological order.
     scored_gaps.sort(key=lambda item: item[0], reverse=True)
-    selected = [(s, e) for _, s, e in scored_gaps[:max_gaps]]
+    selected = [(s, e) for _, s, e in scored_gaps[:limit]]
+    selected.sort(key=lambda item: item[0])
+    return selected
+
+
+def _find_vad_speech_recovery_windows(
+    audio: np.ndarray,
+    segments: list[dict[str, Any]],
+    duration: float,
+    sample_rate: int = 16000,
+    min_gap_sec: float = 1.4,
+    min_speech_sec: float = 0.65,
+    min_peak_rms: float = 0.012,
+    max_gaps: int | None = None,
+    device: str = "cpu",
+) -> list[tuple[float, float]] | None:
+    """Locate uncovered human-speech islands using a single full-audio Silero VAD pass.
+
+    Returns ``None`` if Silero VAD is unavailable (caller falls back to RMS gaps).
+    Tightly trimming recovery windows around real VAD speech islands eliminates
+    wasted retries on BGM/explosions and avoids leading-silence Whisper drift.
+    """
+    if audio.size == 0 or duration <= 0.0:
+        return []
+    if sample_rate != 16000:
+        return None
+
+    audio_duration = min(duration, audio.size / float(sample_rate))
+    raw_gaps = _compute_uncovered_timeline_gaps(segments, audio_duration, min_gap_sec)
+    if not raw_gaps:
+        return []
+
+    try:
+        from faster_whisper import vad
+
+        ts = vad.get_speech_timestamps(
+            np.asarray(audio, dtype=np.float32),
+            vad.VadOptions(
+                threshold=0.20,
+                min_speech_duration_ms=120,
+                min_silence_duration_ms=350,
+                speech_pad_ms=200,
+            ),
+        )
+    except Exception:
+        return None
+
+    if not ts:
+        return []
+
+    vad_spans = [
+        (float(item["start"]) / float(sample_rate), float(item["end"]) / float(sample_rate))
+        for item in ts
+        if float(item["end"]) > float(item["start"])
+    ]
+    default_cap = (
+        min(14, max(6, int(audio_duration / 40.0)))
+        if device == "cpu"
+        else min(24, max(8, int(audio_duration / 25.0)))
+    )
+    limit = max(1, int(max_gaps)) if max_gaps is not None else default_cap
+
+    candidates: list[tuple[float, float, float]] = []
+    for gap_start, gap_end in raw_gaps:
+        # Collect Silero VAD speech pieces falling inside this uncovered gap.
+        clipped: list[tuple[float, float]] = []
+        for vs, ve in vad_spans:
+            if ve <= gap_start:
+                continue
+            if vs >= gap_end:
+                break
+            cs = max(gap_start, vs)
+            ce = min(gap_end, ve)
+            if ce - cs >= 0.30:
+                clipped.append((cs, ce))
+        if not clipped:
+            continue
+
+        # Merge nearby speech islands (pause <= 1.8s) into <=24s Whisper windows.
+        groups: list[tuple[float, float, float]] = []
+        cur_s, cur_e = clipped[0]
+        cur_speech = cur_e - cur_s
+        for cs, ce in clipped[1:]:
+            if cs - cur_e <= 1.8 and (ce - cur_s) <= 24.0:
+                cur_e = max(cur_e, ce)
+                cur_speech += ce - cs
+            else:
+                groups.append((cur_s, cur_e, cur_speech))
+                cur_s, cur_e, cur_speech = cs, ce, ce - cs
+        groups.append((cur_s, cur_e, cur_speech))
+
+        for gs, ge, speech_sec in groups:
+            if speech_sec < min_speech_sec:
+                continue
+            pad_s = max(gap_start, gs - 0.25)
+            pad_e = min(gap_end, ge + 0.25)
+            win_s = pad_s
+            while win_s < pad_e:
+                win_e = min(pad_e, win_s + 24.0)
+                if win_e - win_s >= 0.45:
+                    s_idx = max(0, int(round(win_s * sample_rate)))
+                    e_idx = min(audio.size, int(round(win_e * sample_rate)))
+                    if _peak_window_rms(audio[s_idx:e_idx], sample_rate=sample_rate) >= min_peak_rms:
+                        chunk_speech = min(speech_sec, win_e - win_s)
+                        candidates.append((chunk_speech, round(win_s, 3), round(win_e, 3)))
+                win_s = win_e
+
+    if not candidates:
+        return []
+
+    # Rank by detected speech duration (not BGM volume), then sort chronologically.
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    selected = [(s, e) for _, s, e in candidates[:limit]]
     selected.sort(key=lambda item: item[0])
     return selected
 
@@ -991,13 +1177,19 @@ def _extract_whisper_segments(
         text = str(getattr(seg, "text", "") or "").strip()
         if not text:
             continue
-        if _is_low_confidence_hallucination(
+        if filter_hallucinations:
+            if _is_low_confidence_gap_segment(
+                text,
+                getattr(seg, "no_speech_prob", None),
+                getattr(seg, "avg_logprob", None),
+                getattr(seg, "compression_ratio", None),
+            ):
+                continue
+        elif _is_low_confidence_hallucination(
             getattr(seg, "no_speech_prob", None),
             getattr(seg, "avg_logprob", None),
             getattr(seg, "compression_ratio", None),
         ):
-            continue
-        if filter_hallucinations and _is_hallucinated_gap_text(text):
             continue
         words = getattr(seg, "words", None) or []
         valid_words = [
@@ -1071,6 +1263,23 @@ def _has_vad_speech(
         return True
 
 
+def _overlaps_existing_segment(
+    seg_start: float,
+    seg_end: float,
+    existing: list[dict[str, Any]],
+    max_overlap_ratio: float = 0.40,
+) -> bool:
+    """Return True if a recovered segment substantially overlaps an existing Pass-1 line."""
+    dur = max(1e-6, seg_end - seg_start)
+    for item in existing:
+        es = float(item.get("start", 0.0))
+        ee = float(item.get("end", es))
+        ov = max(0.0, min(seg_end, ee) - max(seg_start, es))
+        if ov / dur > max_overlap_ratio:
+            return True
+    return False
+
+
 def _recover_missing_speech_gaps(
     model: Any,
     audio_input: np.ndarray,
@@ -1079,19 +1288,32 @@ def _recover_missing_speech_gaps(
     language: str | None,
     speaker_label: str,
     sample_rate: int = 16000,
+    device: str = "cpu",
 ) -> list[dict[str, Any]]:
-    """Re-transcribe audible gaps dropped by VAD using vad_filter=False."""
-    gaps = find_audible_speech_gaps(
+    """Re-transcribe uncovered speech islands dropped by Pass-1 VAD using vad_filter=False."""
+    vad_windows = _find_vad_speech_recovery_windows(
         audio=audio_input,
         segments=segments,
         duration=duration,
         sample_rate=sample_rate,
+        device=device,
+    )
+    used_vad_windows = vad_windows is not None
+    gaps = (
+        vad_windows
+        if vad_windows is not None
+        else find_audible_speech_gaps(
+            audio=audio_input,
+            segments=segments,
+            duration=duration,
+            sample_rate=sample_rate,
+        )
     )
     if not gaps:
         return segments
 
     print(
-        f"[asr] Checking {len(gaps)} audible gap(s) for missed speech...",
+        f"[asr] Checking {len(gaps)} uncovered speech gap(s) for missed dialogue...",
         file=sys.stderr,
         flush=True,
     )
@@ -1107,28 +1329,28 @@ def _recover_missing_speech_gaps(
         if e_idx <= s_idx:
             continue
         slice_audio = audio_input[s_idx:e_idx]
-        if not _has_vad_speech(slice_audio, sample_rate=sample_rate):
+        if not used_vad_windows and not _has_vad_speech(slice_audio, sample_rate=sample_rate):
             continue
         kwargs: dict[str, Any] = {
             "language": language,
             "vad_filter": False,
         }
         if "beam_size" in sig_params:
-            kwargs["beam_size"] = 1
+            kwargs["beam_size"] = 1 if device == "cpu" else 2
         if "word_timestamps" in sig_params:
-            kwargs["word_timestamps"] = False
+            kwargs["word_timestamps"] = True
         if "condition_on_previous_text" in sig_params:
             kwargs["condition_on_previous_text"] = False
         if "no_speech_threshold" in sig_params:
-            kwargs["no_speech_threshold"] = 0.75
+            kwargs["no_speech_threshold"] = 0.80
         if "compression_ratio_threshold" in sig_params:
-            kwargs["compression_ratio_threshold"] = 2.2
+            kwargs["compression_ratio_threshold"] = 2.4
         if "repetition_penalty" in sig_params:
-            kwargs["repetition_penalty"] = 1.1
+            kwargs["repetition_penalty"] = 1.05
         if "no_repeat_ngram_size" in sig_params:
             kwargs["no_repeat_ngram_size"] = 3
         if "temperature" in sig_params:
-            kwargs["temperature"] = 0.0
+            kwargs["temperature"] = [0.0, 0.2]
         try:
             gap_raw, _gap_info = model.transcribe(slice_audio, **kwargs)
             gap_list = list(gap_raw)
@@ -1142,13 +1364,25 @@ def _recover_missing_speech_gaps(
             max_end_sec=gap_end,
             filter_hallucinations=True,
         )
-        recovered.extend(gap_segs)
+        raw_count = len(gap_segs)
+        if raw_count == 0:
+            continue
+        gap_segs = dedupe_hallucinated_repetitions(gap_segs)
+        # If >=60% of a multi-segment gap collapsed as a repetition loop
+        # (e.g. BGM singing/chant hallucinations), discard the entire loop.
+        if raw_count >= 3 and len(gap_segs) <= raw_count * 0.4:
+            continue
+        for seg in gap_segs:
+            if not _overlaps_existing_segment(
+                float(seg["start"]), float(seg["end"]), segments
+            ):
+                recovered.append(seg)
 
     if not recovered:
         return segments
 
     print(
-        f"[asr] Recovered {len(recovered)} missed segment(s) from {len(gaps)} audio gap(s).",
+        f"[asr] Recovered {len(recovered)} missed segment(s) from {len(gaps)} speech gap(s).",
         file=sys.stderr,
         flush=True,
     )
@@ -1202,17 +1436,15 @@ def _run_whisper_transcribe(
         if "condition_on_previous_text" in sig_params:
             transcribe_kwargs["condition_on_previous_text"] = False
         if "no_speech_threshold" in sig_params:
-            transcribe_kwargs["no_speech_threshold"] = 0.75
-        if "hallucination_silence_threshold" in sig_params:
-            transcribe_kwargs["hallucination_silence_threshold"] = 2.0
+            transcribe_kwargs["no_speech_threshold"] = 0.80
         if "compression_ratio_threshold" in sig_params:
-            transcribe_kwargs["compression_ratio_threshold"] = 2.2
+            transcribe_kwargs["compression_ratio_threshold"] = 2.4
         if "repetition_penalty" in sig_params:
-            transcribe_kwargs["repetition_penalty"] = 1.1
+            transcribe_kwargs["repetition_penalty"] = 1.05
         if "no_repeat_ngram_size" in sig_params:
             transcribe_kwargs["no_repeat_ngram_size"] = 3
         if "temperature" in sig_params:
-            transcribe_kwargs["temperature"] = 0.0 if device == "cpu" else [0.0, 0.2, 0.4]
+            transcribe_kwargs["temperature"] = [0.0, 0.2] if device == "cpu" else [0.0, 0.2, 0.4]
     except (TypeError, ValueError):
         pass
 
@@ -1337,6 +1569,7 @@ def transcribe_audio(
             duration=duration,
             language=detected_language or language,
             speaker_label=speaker_label,
+            device=resolved_device,
         )
     segments = dedupe_hallucinated_repetitions(segments)
     print(

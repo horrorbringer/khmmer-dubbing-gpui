@@ -198,12 +198,12 @@ def run_m1(
 
     def _run_on_wav(wav_path: Path) -> dict[str, object]:
         diarize_wav: Path | None = None
-        if diarize and isolate_vocals:
+        if isolate_vocals:
             try:
                 from pipeline.vocals import extract_vocals_16k_from_video
 
                 print(
-                    "[m1] Isolating clean vocals for higher-accuracy speaker diarization...",
+                    "[m1] Isolating clean vocals for higher-accuracy transcription & diarization...",
                     file=sys.stderr,
                     flush=True,
                 )

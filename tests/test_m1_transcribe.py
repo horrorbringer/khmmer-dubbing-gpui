@@ -599,6 +599,7 @@ def test_transcribe_recovers_missing_speech_from_audible_gaps(
                 {
                     "vad_filter": vad_filter,
                     "vad_parameters": vad_parameters,
+                    "word_timestamps": word_timestamps,
                     "condition_on_previous_text": condition_on_previous_text,
                     "no_speech_threshold": no_speech_threshold,
                     "len": len(audio_data) if isinstance(audio_data, np.ndarray) else 0,
@@ -612,33 +613,43 @@ def test_transcribe_recovers_missing_speech_from_audible_gaps(
                 ]
                 info = SimpleNamespace(language="en", language_probability=0.95, duration=8.0)
                 return iter(segs), info
-            # Recovery pass on the 1.2s-5.8s slice returns real speech + a hallucination
+            # Recovery pass on the trimmed speech-island slice returns real speech + hallucinations
             segs = [
-                SimpleNamespace(start=0.8, end=2.3, text="Missed middle dialogue!"),
-                SimpleNamespace(start=2.4, end=3.1, text="Thank you for watching."),
+                SimpleNamespace(start=0.2, end=1.2, text="Missed middle dialogue!"),
+                SimpleNamespace(start=1.3, end=1.8, text="Thank you for watching."),
+                SimpleNamespace(start=1.8, end=2.1, text="嗯", no_speech_prob=0.56, avg_logprob=-0.8),
             ]
-            info = SimpleNamespace(language="en", language_probability=0.9, duration=4.6)
+            info = SimpleNamespace(language="en", language_probability=0.9, duration=2.0)
             return iter(segs), info
 
+    from faster_whisper import vad as fw_vad
+
+    monkeypatch.setattr(
+        fw_vad,
+        "get_speech_timestamps",
+        lambda *_args, **_kw: [{"start": int(2.0 * sr), "end": int(4.5 * sr)}],
+    )
     monkeypatch.setattr(transcribe, "_create_whisper_model", lambda **_kw: FakeGapModel())
 
     result = transcribe.transcribe_audio(wav_path, model_size="base")
     assert len(calls) == 2
     assert calls[0]["vad_filter"] is True
     assert calls[0]["condition_on_previous_text"] is False
-    assert calls[0]["no_speech_threshold"] == 0.75
+    assert calls[0]["no_speech_threshold"] == 0.80
     assert isinstance(calls[0]["vad_parameters"], dict)
-    assert calls[0]["vad_parameters"]["threshold"] == 0.30
+    assert calls[0]["vad_parameters"]["threshold"] == 0.24
     assert calls[1]["vad_filter"] is False
+    assert calls[1]["word_timestamps"] is True
 
-    # Recovered speech merged in chronological order, hallucination dropped
+    # Recovered speech merged in chronological order, hallucinations & uncertain grunts dropped
     assert [s["text"] for s in result["segments"]] == [
         "Opening line.",
         "Missed middle dialogue!",
         "Closing line.",
     ]
-    assert result["segments"][1]["start"] == 2.0
-    assert result["segments"][1]["end"] == 3.5
+    # Trimmed VAD window starts at 2.0 - 0.25 = 1.75s -> segment start 1.75 + 0.2 = 1.95s
+    assert result["segments"][1]["start"] == 1.95
+    assert result["segments"][1]["end"] == 2.95
 
 
 def test_align_segments_to_speech_onset_snaps_leading_trailing_silence(tmp_path: Path) -> None:
@@ -752,3 +763,69 @@ def test_extract_whisper_clamps_dtw_stretched_first_word_and_tightens_oversized_
     refined = transcribe.align_segments_to_speech_onset(raw_segments, wav_path, backend="local")
     assert refined[0]["start"] >= 17.5
     assert refined[0]["end"] <= 20.05
+
+
+def test_pass1_preserves_bgm_dialogue_windows_and_gap_filter_blocks_singing_and_loops() -> None:
+    # Dramatic dialogue over loud BGM routinely hits nsp 0.83-0.89 with solid logprob;
+    # Pass 1 must keep these instead of wiping out an entire 30s Whisper window.
+    assert transcribe._is_low_confidence_hallucination(0.83, -0.93, 1.21) is False
+    assert transcribe._is_low_confidence_hallucination(0.89, -0.46, 0.86) is False
+    # True low-confidence / silence / loop ghosts are still dropped.
+    assert transcribe._is_low_confidence_hallucination(0.85, -1.10, 1.10) is True
+    assert transcribe._is_low_confidence_hallucination(0.95, -0.50, 1.00) is True
+    assert transcribe._is_low_confidence_hallucination(0.20, -0.60, 2.80) is True
+
+    # Gap-recovery filter accepts genuine missed dialogue and blocks singing/grunts/phrases.
+    assert transcribe._is_low_confidence_gap_segment("能记下你昨天的物理笔记吗", 0.10, -0.26, 0.90) is False
+    assert transcribe._is_low_confidence_gap_segment("名辰宇 19岁 体魄8", 0.85, -0.41, 0.86) is False
+    assert transcribe._is_low_confidence_gap_segment("我才是你的女人", 0.04, -1.08, 1.00) is False
+    assert transcribe._is_low_confidence_gap_segment("我只要自行做就好", 0.21, -1.41, 0.69) is True
+    assert transcribe._is_low_confidence_gap_segment("嗯", 0.56, -0.77, 0.80) is True
+    assert transcribe._is_low_confidence_gap_segment("字幕by索兰娅", 0.10, -0.40, 0.90) is True
+    assert transcribe._is_low_confidence_gap_segment("好,我們下次再見", 0.38, -0.90, 0.90) is True
+
+
+def test_gap_recovery_discards_bgm_repetition_loops_and_overlapping_duplicates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sr = 16000
+    audio_input = np.zeros(sr * 12, dtype=np.float32)
+
+    monkeypatch.setattr(
+        transcribe,
+        "_find_vad_speech_recovery_windows",
+        lambda **_kw: [(2.0, 6.0), (7.0, 10.5)],
+    )
+
+    class FakeLoopModel:
+        def __init__(self) -> None:
+            self.idx = 0
+
+        def transcribe(self, _audio: object, **_kw: object):
+            self.idx += 1
+            if self.idx == 1:
+                # BGM chant loop: 4x identical phrase -> whole slice discarded
+                segs = [
+                    SimpleNamespace(start=0.1, end=0.9, text="把他家里带走", no_speech_prob=0.2, avg_logprob=-0.8),
+                    SimpleNamespace(start=1.0, end=1.8, text="把他家里带走", no_speech_prob=0.2, avg_logprob=-0.8),
+                    SimpleNamespace(start=1.9, end=2.7, text="把他家里带走", no_speech_prob=0.2, avg_logprob=-0.8),
+                    SimpleNamespace(start=2.8, end=3.6, text="把他家里带走", no_speech_prob=0.2, avg_logprob=-0.8),
+                ]
+            else:
+                # Real line + duplicate overlapping an existing Pass-1 segment at 10.2-11.5
+                segs = [
+                    SimpleNamespace(start=0.2, end=1.8, text="真是不知所措", no_speech_prob=0.1, avg_logprob=-0.5),
+                    SimpleNamespace(start=3.1, end=3.5, text="Already covered", no_speech_prob=0.1, avg_logprob=-0.5),
+                ]
+            return iter(segs), SimpleNamespace(language="zh", language_probability=0.95, duration=3.5)
+
+    existing = [
+        {"start": 0.2, "end": 1.6, "speaker": "SPEAKER_00", "text": "Opening"},
+        {"start": 10.1, "end": 11.5, "speaker": "SPEAKER_00", "text": "Already covered"},
+    ]
+    merged = transcribe._recover_missing_speech_gaps(
+        FakeLoopModel(), audio_input, existing, 12.0, "zh", "SPEAKER_00"
+    )
+    assert [s["text"] for s in merged] == ["Opening", "真是不知所措", "Already covered"]
+    assert merged[1]["start"] == 7.2
+    assert merged[1]["end"] == 8.8

@@ -414,3 +414,32 @@ def test_refine_segment_speakers_fixes_missed_turn_and_wrong_gender_line() -> No
         "SPEAKER_00",
         "SPEAKER_01",
     ]
+
+
+def test_refine_merges_same_gender_emotional_mood_split() -> None:
+    # Same female speaker in calm (245 Hz) vs excited (305 Hz) scenes with
+    # realistic emotional-shift cosine similarity (~0.50) should merge into one
+    # consistent speaker instead of switching between two voices mid-episode.
+    audio_sig = np.concatenate([_voice(245.0, 3.0), _voice(305.0, 3.0), _voice(110.0, 3.0)])
+    turns = [
+        {"start": 0.0, "end": 3.0, "speaker": "SPEAKER_00"},
+        {"start": 3.0, "end": 6.0, "speaker": "SPEAKER_01"},
+        {"start": 6.0, "end": 9.0, "speaker": "SPEAKER_02"},
+    ]
+
+    def _mood_embed(chunk: np.ndarray) -> np.ndarray:
+        p = diarize.estimate_pitch_hz(chunk) or 150.0
+        if p < 165.0:
+            return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        if p < 275.0:
+            # Calm female
+            return np.array([0.0, 0.85, 0.52, 0.0], dtype=np.float32)
+        # Excited same female: cos with calm female ~= 0.52 (>= 0.45 merge threshold)
+        return np.array([0.0, 0.62, 0.0, 0.78], dtype=np.float32)
+
+    refined = diarize.refine_speaker_turns(audio_sig, turns, embed_fn=_mood_embed)
+    assert [t["speaker"] for t in refined] == ["SPEAKER_00", "SPEAKER_00", "SPEAKER_01"]
+    assert diarize.speaker_genders_from_turns(refined) == {
+        "SPEAKER_00": "female",
+        "SPEAKER_01": "male",
+    }

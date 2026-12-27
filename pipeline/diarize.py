@@ -816,13 +816,13 @@ SPLIT_MAX_SIMILARITY = 0.60  # only split by gender when embeddings also differ
 JOIN_SIMILARITY = 0.45  # min cosine sim to move a unit into an existing speaker
 REASSIGN_MARGIN = 0.12  # cosine-sim margin required to re-assign a unit
 REASSIGN_UNCONDITIONAL_SIM = 0.76  # strong same-speaker match overrides noisy pitch
-MERGE_SIMILARITY = 0.58  # same-gender speakers above this centroid sim are merged
+MERGE_SIMILARITY = 0.45  # same-gender speakers above this centroid sim are merged (prevents mood splits)
 SAME_SPEAKER_SIMILARITY = 0.78  # unambiguous same-speaker centroid sim (overrides noisy pitch)
 OPPOSITE_GENDER_OVERRIDE_SIM = 0.86  # require near-identical embeddings to merge opposite genders
 MIN_SPEAKER_SECONDS = 1.0  # floor for folding tiny noise clusters
 CAMEO_MIN_SECONDS = 0.55  # preserve clear opposite-gender cameos >= 0.55s
 MAX_AUTO_SPEAKERS = 6  # cap auto-detected speakers to avoid 15+ ghost speakers
-MAX_AUTO_PER_GENDER = 4  # cap same-gender auto speakers (merges closest same-gender pairs)
+MAX_AUTO_PER_GENDER = 3  # cap same-gender auto speakers to prevent 1 actor fragmenting into 4 voices
 
 
 def _cos(a: np.ndarray, b: np.ndarray) -> float:
@@ -968,7 +968,9 @@ def refine_speaker_turns(
     )
     gender_logit = pitch_weights * pitch_logits
     if emb_logits is not None:
-        gender_logit = gender_logit + 0.9 * emb_logits
+        # Weight ERes2Net vocal-tract timbre above raw pitch so shouting male
+        # lines (high F0, male timbre) don't get falsely flipped to female.
+        gender_logit = 0.75 * gender_logit + 1.35 * emb_logits
     gender_logit = np.clip(gender_logit, -5.0, 5.0)
 
     labels = [u["label"] for u in units]
@@ -1060,8 +1062,16 @@ def refine_speaker_turns(
         if g_unit == 0 or g_cluster == 0 or g_unit == g_cluster:
             continue
         cur_c = stats[labels[i]]["centroid"]
-        if has_emb[i] and cur_c is not None and _cos(embs[i], cur_c) >= SPLIT_MAX_SIMILARITY:
+        cur_sim = _cos(embs[i], cur_c) if (has_emb[i] and cur_c is not None) else -1.0
+        if cur_sim >= SPLIT_MAX_SIMILARITY:
             continue
+        # If the self-trained timbre model contradicts the unit's pitch-driven
+        # gender flip (e.g., excited/shouting man hitting high F0), keep it.
+        if emb_logits is not None and has_emb[i]:
+            if g_unit == 1 and emb_logits[i] <= 0.25:
+                continue
+            if g_unit == -1 and emb_logits[i] >= -0.25:
+                continue
         best_label, best_sim = None, -1.0
         if has_emb[i]:
             for lab, st in stats.items():
@@ -1072,9 +1082,15 @@ def refine_speaker_turns(
                 sim = _cos(embs[i], st["centroid"])
                 if sim > best_sim:
                     best_label, best_sim = lab, sim
-        if best_label is not None and best_sim >= JOIN_SIMILARITY:
+        # Never rip a unit out of a cluster when its embedding actually matches
+        # its current cluster better than any opposite-gender cluster.
+        if has_emb[i] and cur_c is not None and cur_sim >= 0.30 and cur_sim >= best_sim:
+            continue
+        if best_label is not None and best_sim >= JOIN_SIMILARITY and best_sim > cur_sim + 0.04:
             labels[i] = best_label
-        else:
+        elif best_label is None or best_sim < JOIN_SIMILARITY:
+            if has_emb[i] and cur_c is not None and cur_sim >= 0.32:
+                continue
             key = (labels[i], g_unit)
             if key not in split_targets:
                 split_targets[key] = _new_label()
@@ -1628,6 +1644,113 @@ def refine_segment_speakers(
         if chosen != cur:
             fixed += 1
         updated.append({**seg, "speaker": chosen})
+
+    # Pass 2: Viterbi temporal-continuity smoothing when ERes2Net embeddings are
+    # available on >=50% of segments. Prevents mid-sentence A->B->A flip-flops
+    # across tiny clause gaps (0.02-0.35s) while letting genuine speaker turns
+    # switch cleanly whenever embeddings agree.
+    n_segs = len(updated)
+    emb_count = sum(1 for info in seg_info if info["emb"] is not None)
+    if n_segs >= 4 and emb_count >= max(3, n_segs // 2) and len(centroids) >= 2:
+        active_spks = [sp for sp in all_speakers if sp in centroids]
+        if len(active_spks) >= 2:
+            # Rebuild cleaner centroids excluding strong pitch/gender outliers.
+            clean_cents: dict[str, np.ndarray] = {}
+            for sp in active_spks:
+                sp_g = spk_genders.get(sp)
+                vecs = []
+                for idx_s, info in enumerate(seg_info):
+                    if updated[idx_s]["speaker"] != sp or info["emb"] is None:
+                        continue
+                    if info["dur"] < 0.40:
+                        continue
+                    p = info["pitch"]
+                    if sp_g == "male" and p is not None and p >= 195.0 and info["voiced_frames"] >= 16:
+                        continue
+                    if sp_g == "female" and p is not None and p <= 140.0 and info["voiced_frames"] >= 16:
+                        continue
+                    w = info["dur"] * (1.2 if info["best_ratio"] >= 0.60 else 0.45)
+                    vecs.append(w * info["emb"])
+                normed = _normalize(sum(vecs)) if vecs else None
+                clean_cents[sp] = normed if normed is not None else centroids[sp]
+
+            fem_c = [clean_cents[sp] for sp in active_spks if spk_genders.get(sp) == "female"]
+            mal_c = [clean_cents[sp] for sp in active_spks if spk_genders.get(sp) == "male"]
+            mu_f = _normalize(np.mean(fem_c, axis=0)) if fem_c else None
+            mu_m = _normalize(np.mean(mal_c, axis=0)) if mal_c else None
+            has_gaxis = (
+                mu_f is not None
+                and mu_m is not None
+                and _cos(mu_f, mu_m) <= 0.85
+            )
+
+            k_cnt = len(active_spks)
+            emit = np.zeros((n_segs, k_cnt), dtype=np.float64)
+            for idx_s, info in enumerate(seg_info):
+                emb = info["emb"]
+                p = info["pitch"]
+                cur_spk = updated[idx_s]["speaker"]
+                emb_g = (
+                    (_cos(emb, mu_f) - _cos(emb, mu_m))
+                    if (emb is not None and has_gaxis)
+                    else 0.0
+                )
+                for k_idx, sp in enumerate(active_spks):
+                    score = 0.0
+                    if emb is not None:
+                        score += 1.0 * _cos(emb, clean_cents[sp])
+                    if sp == cur_spk and not info["ambiguous"]:
+                        score += 0.14 * min(1.0, info["best_ratio"])
+                    sp_g = spk_genders.get(sp)
+                    if sp_g in ("male", "female"):
+                        if has_gaxis and emb is not None:
+                            score += 0.28 * (emb_g if sp_g == "female" else -emb_g)
+                        if p is not None and info["voiced_frames"] >= 12:
+                            if p <= 142.0 and (not has_gaxis or emb_g <= 0.10):
+                                score += 0.12 if sp_g == "male" else -0.12
+                            elif p >= 198.0 and (not has_gaxis or emb_g >= 0.05):
+                                w_f = 0.12 if (not has_gaxis or emb_g >= 0.15) else 0.03
+                                score += w_f if sp_g == "female" else -w_f
+                    emit[idx_s, k_idx] = score
+
+            dp = np.zeros((n_segs, k_cnt), dtype=np.float64)
+            back = np.zeros((n_segs, k_cnt), dtype=np.int32)
+            dp[0] = emit[0]
+            for idx_s in range(1, n_segs):
+                gap = max(
+                    0.0,
+                    float(updated[idx_s].get("start", 0.0))
+                    - float(updated[idx_s - 1].get("end", 0.0)),
+                )
+                if gap <= 0.15:
+                    stay = 0.14
+                elif gap <= 0.45:
+                    stay = 0.08
+                elif gap <= 1.00:
+                    stay = 0.03
+                else:
+                    stay = 0.0
+                for k_idx in range(k_cnt):
+                    cand = dp[idx_s - 1].copy()
+                    cand[k_idx] += stay
+                    best_prev = int(np.argmax(cand))
+                    dp[idx_s, k_idx] = cand[best_prev] + emit[idx_s, k_idx]
+                    back[idx_s, k_idx] = best_prev
+
+            path = [0] * n_segs
+            path[n_segs - 1] = int(np.argmax(dp[n_segs - 1]))
+            for idx_s in range(n_segs - 2, -1, -1):
+                path[idx_s] = int(back[idx_s + 1, path[idx_s + 1]])
+
+            decoded_spks = [active_spks[k_idx] for k_idx in path]
+            # Preserve speakers that had >=2 clean lines so Viterbi never wipes a cameo.
+            prior_multi = {sp for sp, c in spk_seg_counts.items() if c >= 2}
+            decoded_set = set(decoded_spks)
+            if prior_multi.issubset(decoded_set) or len(decoded_set) >= len(active_spks) - 1:
+                for idx_s, sp in enumerate(decoded_spks):
+                    if updated[idx_s]["speaker"] != sp:
+                        updated[idx_s] = {**updated[idx_s], "speaker": sp}
+                        fixed += 1
 
     if fixed > 0:
         print(

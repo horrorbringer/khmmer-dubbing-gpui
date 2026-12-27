@@ -265,14 +265,21 @@ def confident_gender(
     ratio = features.get("vocal_energy_ratio")
     if not clean_vocals and ratio is not None and float(ratio) < MIN_VOCAL_RATIO_MIX:
         return None
+
+    emb_logit = features.get("emb_gender_logit")
     if pitch <= CONFIDENT_MALE_MAX_HZ:
+        # Guard against bass-contaminated female lines when ERes2Net timbre says female.
+        if emb_logit is not None and float(emb_logit) >= 0.45:
+            return None
         return "male"
     if pitch >= CONFIDENT_FEMALE_MIN_HZ:
+        # Guard against shouting/excited male lines (high F0, male timbre).
+        if emb_logit is not None and float(emb_logit) <= -0.35:
+            return None
         return "female"
 
     # Borderline pitch zone (148-192 Hz): resolve only when a self-trained
     # speaker embedding gender direction or clean spectral formant timbre agrees.
-    emb_logit = features.get("emb_gender_logit")
     if emb_logit is not None:
         el = float(emb_logit)
         if el <= -1.1 and pitch <= 182.0:
@@ -589,28 +596,39 @@ def _infer_edge_emotion(
     pitch_range_st: float = 0.0,
     text: str = "",
     clean_vocals: bool = True,
+    vocal_energy_ratio: float | None = None,
 ) -> str | None:
     """Detect clear dramatic moments for subtle Edge TTS tone + micro-pitch shaping.
 
     Returns None for normal conversational lines so everyday dialogue stays 100%
-    steady with zero pitch wobble.
+    steady with zero pitch wobble. On raw BGM mixes, requires high vocal purity
+    and wider loudness margins so BGM swells never trigger erratic EQ/pitch shifts.
     """
     ld = loud_delta_db if loud_delta_db is not None else 0.0
     ps = pitch_delta_st if pitch_delta_st is not None else 0.0
     has_exclaim = "!" in text or "！" in text
     has_question = "?" in text or "？" in text
 
-    # Require slightly stronger acoustic evidence when analysing an unseparated BGM mix.
-    loud_margin = 0.0 if clean_vocals else 1.5
+    if not clean_vocals and vocal_energy_ratio is not None and vocal_energy_ratio < 0.72:
+        return None
+
+    # Require stronger acoustic evidence when analysing an unseparated BGM mix.
+    # Avoid firing 'excited'/'serious' from normal tonal-language pitch swings
+    # (e.g. Mandarin tones) so character voice timbre stays steady across lines.
+    loud_margin = 0.0 if clean_vocals else 2.5
     if ld <= -(4.5 + loud_margin):
         return "whisper"
     if ld >= (4.0 + loud_margin) and (ps >= 1.5 or has_exclaim):
         return "angry"
     if ld <= -(2.8 + loud_margin) and ps <= -1.2:
         return "sad"
-    if ps >= 2.0 and (has_exclaim or has_question or pitch_range_st >= 3.5):
+    if (
+        ps >= (2.2 if clean_vocals else 3.5)
+        and ld >= (1.8 + loud_margin * 0.5)
+        and (has_exclaim or has_question or pitch_range_st >= 5.0)
+    ):
         return "excited"
-    if ps <= -2.0 and ld <= -(0.8 + loud_margin * 0.5):
+    if ps <= -(2.5 if clean_vocals else 3.5) and ld <= -(1.8 + loud_margin * 0.6):
         return "serious"
     return None
 
@@ -694,6 +712,7 @@ def build_delivery_plan(
         by_speaker: dict[str, list[int]] = {}
         for idx, info in lines.items():
             by_speaker.setdefault(info["speaker"], []).append(idx)
+        is_diarized = len(by_speaker) >= 2
         for spk, spk_lines in by_speaker.items():
             confident = [i for i in spk_lines if lines[i]["line_gender"] is not None]
             mismatched = [
@@ -711,20 +730,99 @@ def build_delivery_plan(
             # the opposite-gender voice deliberately.
             if spk not in auto_set and ratio > SWAP_MAX_RATIO:
                 continue
-            if len(mismatched) == 1:
-                only_idx = mismatched[0]
+            mismatched_set = set(mismatched)
+            filtered_mismatched: list[int] = []
+            for i in mismatched:
+                el = lines[i]["feat"].get("emb_gender_logit")
+                lg = lines[i]["line_gender"]
+                # On already-diarized multi-speaker tracks where ERes2Net timbre
+                # is available, require timbre agreement (>=0.50 in the swapped
+                # gender direction) so a shouting male hitting 300+ Hz with
+                # neutral/male timbre never gets falsely swapped to female.
+                if is_diarized and ratio <= SWAP_MAX_RATIO and el is not None:
+                    el_f = float(el)
+                    if lg == "female" and el_f < 0.50:
+                        continue
+                    if lg == "male" and el_f > -0.50:
+                        continue
+                # Avoid flipping an isolated clause tightly sandwiched inside a
+                # same-speaker sentence whose neighbors confirm the original gender.
+                if is_diarized and ratio <= SWAP_MAX_RATIO:
+                    seg_i = segments[i]
+                    s_i = float(seg_i.get("start", 0.0))
+                    e_i = float(seg_i.get("end", s_i))
+                    prev_confirms = (
+                        i - 1 in lines
+                        and lines[i - 1]["speaker"] == spk
+                        and i - 1 not in mismatched_set
+                        and lines[i - 1]["line_gender"] == lines[i]["voice_gender"]
+                        and 0.0 <= (s_i - float(segments[i - 1].get("end", 0.0))) <= 0.35
+                    )
+                    next_confirms = (
+                        i + 1 in lines
+                        and lines[i + 1]["speaker"] == spk
+                        and i + 1 not in mismatched_set
+                        and lines[i + 1]["line_gender"] == lines[i]["voice_gender"]
+                        and 0.0 <= (float(segments[i + 1].get("start", 0.0)) - e_i) <= 0.35
+                    )
+                    if prev_confirms and next_confirms:
+                        strong_timbre = el is not None and (
+                            (lg == "female" and float(el) >= 1.2)
+                            or (lg == "male" and float(el) <= -1.2)
+                        )
+                        if not strong_timbre:
+                            continue
+                filtered_mismatched.append(i)
+
+            if not filtered_mismatched:
+                continue
+            if len(filtered_mismatched) == 1:
+                only_idx = filtered_mismatched[0]
                 if not _is_strong_single_cameo(
                     lines[only_idx]["feat"],
                     lines[only_idx]["line_gender"],
                     clean_vocals=clean_vocals,
                 ):
                     continue
-            for i in mismatched:
+            for i in filtered_mismatched:
                 alt = opposite_gender_voice(lines[i]["voice"], backend=backend)
                 if alt:
                     lines[i]["voice"] = alt
                     lines[i]["voice_gender"] = lines[i]["line_gender"]
                     swapped.add(i)
+
+            # Sentence continuity fill: if a neutral-pitch clause (e.g. 170 Hz)
+            # is tightly bridged (<=0.45s) on BOTH sides by lines of the same
+            # speaker that swapped to the same opposite gender—and its timbre
+            # does not contradict that gender—keep the whole sentence steady in
+            # one voice instead of flip-flopping F->M->F mid-monologue.
+            if swapped:
+                for i in spk_lines:
+                    if i in swapped or lines[i]["explicit_voice"] or lines[i]["line_gender"] is not None:
+                        continue
+                    if (i - 1) in swapped and (i + 1) in swapped:
+                        g_prev = lines[i - 1]["voice_gender"]
+                        g_next = lines[i + 1]["voice_gender"]
+                        gap_prev = float(segments[i].get("start", 0.0)) - float(segments[i - 1].get("end", 0.0))
+                        gap_next = float(segments[i + 1].get("start", 0.0)) - float(segments[i].get("end", 0.0))
+                        el = lines[i]["feat"].get("emb_gender_logit")
+                        timbre_ok = el is None or (
+                            (g_prev == "female" and float(el) >= -0.15)
+                            or (g_prev == "male" and float(el) <= 0.15)
+                        )
+                        if (
+                            g_prev == g_next
+                            and g_prev is not None
+                            and g_prev != lines[i]["voice_gender"]
+                            and timbre_ok
+                            and 0.0 <= gap_prev <= 0.45
+                            and 0.0 <= gap_next <= 0.45
+                        ):
+                            alt = opposite_gender_voice(lines[i]["voice"], backend=backend)
+                            if alt:
+                                lines[i]["voice"] = alt
+                                lines[i]["voice_gender"] = g_prev
+                                swapped.add(i)
 
     # 2. Baselines per (speaker, effective voice gender) and per speaker loudness/density.
     pitch_pool: dict[tuple[str, str | None], list[float]] = {}
@@ -809,6 +907,7 @@ def build_delivery_plan(
                     pitch_range_st=float(feat.get("pitch_range_st") or 0.0),
                     text=text_for_cues,
                     clean_vocals=clean_vocals,
+                    vocal_energy_ratio=feat.get("vocal_energy_ratio"),
                 )
                 if emotion and seg.get("pitch") is None:
                     preset = EDGE_EMOTION_PRESETS[emotion]

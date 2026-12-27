@@ -51,7 +51,7 @@ def _emit_event(
         print(f"Dubbed video ready: {payload['output_video']}", flush=True)
 
 
-ASR_CACHE_VERSION = "v11_bass_shelf_tight_sync"
+ASR_CACHE_VERSION = "v12_consistent_viterbi_diarize"
 
 
 def _get_asr_cache_path(

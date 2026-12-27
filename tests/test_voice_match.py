@@ -507,3 +507,50 @@ def test_plan_resolves_borderline_pitch_via_embeddings_and_skips_shared_pitch_on
         ("km-KH-PisethNeural", 14, 9),
         ("km-KH-SreymomNeural", 5, 5),
     ]
+
+
+def test_consistency_blocks_shouting_male_flip_and_fills_mid_sentence_clauses() -> None:
+    # 1. Shouting male hitting 205 Hz with male ERes2Net timbre (-0.60) must NOT flip to female.
+    assert (
+        confident_gender(
+            {
+                "pitch_hz": 205.0,
+                "voiced_frames": 30,
+                "vocal_energy_ratio": 0.9,
+                "emb_gender_logit": -0.60,
+            },
+            clean_vocals=False,
+        )
+        is None
+    )
+
+    # 2. Continuous female monologue misassigned to a male speaker where clause #3
+    # dips to neutral 171 Hz (gap=0.20s on both sides): sentence continuity fill
+    # keeps the entire monologue in one consistent female voice instead of F->M->F.
+    segments = [
+        {"start": 0.0, "end": 1.5, "speaker": "SPEAKER_01", "km_text": "m1"},
+        {"start": 1.6, "end": 3.0, "speaker": "SPEAKER_01", "km_text": "m2"},
+        {"start": 4.0, "end": 5.0, "speaker": "SPEAKER_01", "km_text": "f1"},
+        {"start": 5.2, "end": 6.2, "speaker": "SPEAKER_01", "km_text": "f2_mid"},
+        {"start": 6.4, "end": 7.4, "speaker": "SPEAKER_01", "km_text": "f3"},
+        {"start": 9.0, "end": 10.5, "speaker": "SPEAKER_00", "km_text": "other_f"},
+    ]
+    features = {
+        0: {"pitch_hz": 112.0, "voiced_frames": 30, "vocal_energy_ratio": 0.9, "emb_gender_logit": -1.8},
+        1: {"pitch_hz": 115.0, "voiced_frames": 30, "vocal_energy_ratio": 0.9, "emb_gender_logit": -1.6},
+        2: {"pitch_hz": 210.0, "voiced_frames": 30, "vocal_energy_ratio": 0.9, "emb_gender_logit": 1.2},
+        3: {"pitch_hz": 171.0, "voiced_frames": 25, "vocal_energy_ratio": 0.9, "emb_gender_logit": 0.15},
+        4: {"pitch_hz": 215.0, "voiced_frames": 30, "vocal_energy_ratio": 0.9, "emb_gender_logit": 1.1},
+        5: {"pitch_hz": 230.0, "voiced_frames": 30, "vocal_energy_ratio": 0.9, "emb_gender_logit": 1.8},
+    }
+    plan = build_delivery_plan(
+        segments,
+        features,
+        {"SPEAKER_00": "km-KH-SreymomNeural", "SPEAKER_01": "km-KH-PisethNeural"},
+        "km-KH-SreymomNeural",
+        clean_vocals=False,
+        auto_speakers={"SPEAKER_00", "SPEAKER_01"},
+    )
+    swapped = sorted(i for i, p in plan.items() if p.get("swapped"))
+    assert swapped == [2, 3, 4]
+    assert all(plan[i]["voice"] == "km-KH-SreymomNeural" for i in swapped)

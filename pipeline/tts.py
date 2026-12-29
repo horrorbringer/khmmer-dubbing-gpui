@@ -113,17 +113,17 @@ _GENDER_ROUTING_PROFILES: dict[str, dict[str, Any]] = {
         "ranks": {},
     },
 }
-# Natural default prosody lift for Edge's base Khmer voices so plain Sreymom/Piseth
-# sound livelier and warmer instead of stiff newsreader 0Hz/0%.
+# Keep base Edge Khmer voices at pure native neural pitch/rate (0Hz, 0%) so
+# Microsoft's server-side PSOLA pitch-shifter never adds synthetic buzz.
 EDGE_BASE_VOICE_TUNING: dict[str, tuple[int, int]] = {
-    "km-KH-SreymomNeural": (5, 5),
-    "km-KH-PisethNeural": (5, 5),
+    "km-KH-SreymomNeural": (0, 0),
+    "km-KH-PisethNeural": (0, 0),
 }
-# Curated natural-sounding Edge TTS presets (mild pitch/rate deltas only so
-# voices stay clear and avoid robotic/chipmunk artifacts).
+# Curated natural-sounding Edge TTS presets (gentle pitch/rate deltas only so
+# voices stay crystal clear without vocoder/chipmunk artifacts).
 EDGE_VOICE_PRESETS: dict[str, tuple[str, int, int]] = {
-    "km-KH-SreymomNeural:bright": ("km-KH-SreymomNeural", 10, 4),
-    "km-KH-PisethNeural:energetic": ("km-KH-PisethNeural", 10, 5),
+    "km-KH-SreymomNeural:bright": ("km-KH-SreymomNeural", 4, 4),
+    "km-KH-PisethNeural:energetic": ("km-KH-PisethNeural", 4, 5),
 }
 # Fallback mapping so older saved sessions referencing retired presets still
 # resolve cleanly to the nearest natural voice.
@@ -1105,7 +1105,7 @@ def _build_cache_paths(
         return None
     cache_dir.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {
-        "v": 6,
+        "v": 7,
         "text": spoken_text,
         "backend": backend,
         "voice": voice,
@@ -1140,7 +1140,7 @@ def _build_raw_cache_path(
     raw_dir = cache_dir / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {
-        "v": 3,
+        "v": 4,
         "text": spoken_text,
         "backend": backend,
         "voice": voice,
@@ -1306,12 +1306,11 @@ def _synthesize_fitted_segment(
             comfortable_slot = (fit_source_duration / base_tempo) / 1.08
             effective_slot = min(max_slot, max(slot_duration, comfortable_slot))
 
-        # Native Edge Neural speaking-rate adaptation: for extreme overflows
-        # (>1.45x, where even formant-preserving rubberband would sound rushed),
-        # re-synthesize ONCE with Edge TTS's native neural prosody rate so fast
-        # dialogue sounds like a natural Khmer voice actor. Track the measured
-        # native speedup so subsequent FFmpeg atempo stays capped to a clear,
-        # intelligible combined speed instead of stacking to garbled speech.
+        # Native Edge Neural speaking-rate adaptation: whenever a line needs
+        # >1.18x speed-up to fit its slot, re-synthesize ONCE with Edge TTS's
+        # native neural speaking rate so fast dialogue stays naturally crisp
+        # instead of relying on heavy DSP time-stretching. Track the measured
+        # native speedup so subsequent FFmpeg atempo stays bounded.
         native_speed_factor = 1.0
         if (
             backend == "edge"
@@ -1653,10 +1652,10 @@ def preview_segments_batch(
 
 _SHARED_VOICE_PROSODY_PRESETS: tuple[tuple[int, int], ...] = (
     (0, 0),
-    (9, 4),
-    (-9, -3),
-    (11, 5),
-    (-10, -4),
+    (4, 3),
+    (-4, -2),
+    (6, 4),
+    (-5, -3),
 )
 
 

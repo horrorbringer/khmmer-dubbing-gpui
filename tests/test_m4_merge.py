@@ -44,15 +44,18 @@ def test_build_merge_cmd_replace_and_duck_modes() -> None:
     )
     assert "-filter_complex" not in replace_cmd
     assert "copy" in replace_cmd
-    # Automatic studio vocal polish chain is applied by default.
+    # Automatic transparent studio vocal polish chain is applied by default.
     assert "-af" in replace_cmd
     af_expr = replace_cmd[replace_cmd.index("-af") + 1]
-    assert "highpass=f=80" in af_expr
-    assert "equalizer=f=1050:t=q:w=1.4:g=-1.8" in af_expr
-    assert "equalizer=f=3100:t=q:w=1.5:g=-1.1" in af_expr
-    assert "treble=g=1.9:f=6000" in af_expr
+    assert "highpass=f=85" in af_expr
+    assert "lowpass=f=10500" in af_expr
+    assert "equalizer=f=950:t=q:w=1.5:g=-1.2" in af_expr
+    assert "equalizer=f=2900:t=q:w=1.4:g=-0.8" in af_expr
+    assert "equalizer=f=4500:t=q:w=1.6:g=0.8" in af_expr
     assert "acompressor=" in af_expr
     assert "alimiter=" in af_expr
+    assert "-ar" in replace_cmd
+    assert replace_cmd[replace_cmd.index("-ar") + 1] == "48000"
 
     duck_cmd = merge.build_merge_cmd(
         Path("in.mp4"),
@@ -168,7 +171,7 @@ def test_build_merge_cmd_uses_external_bg_audio() -> None:
         bg_audio_path=Path("instrumental.wav"),
     )
     assert "instrumental.wav" in cmd
-    assert "[2:a:0]volume=0.250[bg];" in " ".join(cmd)
+    assert "[2:a:0]aresample=48000,volume=0.250[bg];" in " ".join(cmd)
 
 
 def test_build_merge_cmd_dub_gain_normalize_and_subtitle_style() -> None:
@@ -227,6 +230,25 @@ def test_m4_cli_real_ffmpeg_normalize_and_burn_style(tmp_path: Path) -> None:
     )
     assert code == 0
     assert out_mp4.is_file() and out_mp4.stat().st_size > 0
+    # Verify normalized output stays locked to 48 kHz AAC (never 96 kHz from loudnorm 192 kHz).
+    probe = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=sample_rate",
+            "-of",
+            "csv=p=0",
+            str(out_mp4),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert probe.stdout.strip() == "48000"
 
 
 def test_merge_real_ffmpeg_blur_and_solid_cover_region(tmp_path: Path) -> None:
@@ -276,7 +298,7 @@ def test_build_merge_cmd_enforces_pts_and_bg_clock_sync() -> None:
     assert "-avoid_negative_ts" in replace_cmd
     assert replace_cmd[replace_cmd.index("-avoid_negative_ts") + 1] == "make_zero"
     af_expr = replace_cmd[replace_cmd.index("-af") + 1]
-    assert "aresample=async=1:first_pts=0" in af_expr
+    assert "aresample=48000:async=1:first_pts=0" in af_expr
 
     mix_cmd = merge.build_merge_cmd(
         Path("in.mp4"),
@@ -287,5 +309,7 @@ def test_build_merge_cmd_enforces_pts_and_bg_clock_sync() -> None:
         video_has_audio=True,
     )
     fc_expr = mix_cmd[mix_cmd.index("-filter_complex") + 1]
-    assert "[0:a:0]aresample=async=1:first_pts=0,volume=0.200[bg];" in fc_expr
-    assert "aresample=async=1:first_pts=0,asplit=2[fg1][fg2];" in fc_expr
+    assert "[0:a:0]aresample=48000:async=1:first_pts=0,volume=0.200" in fc_expr
+    assert "equalizer=f=1200:t=q:w=0.8:g=-4.5" in fc_expr
+    assert "aresample=48000:async=1:first_pts=0,asplit=2[fg1][fg2];" in fc_expr
+    assert "alimiter=limit=0.95:attack=5:release=50[aout]" in fc_expr

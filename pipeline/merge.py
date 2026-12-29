@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import math
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -50,18 +53,89 @@ def escape_subtitles_filter_path(subtitle_path: Path) -> str:
     )
 
 
-# Automatic studio vocal chain tuned for Khmer neural TTS (cuts Edge MP3 nasal/harsh
-# mids around 1 kHz & 3.1 kHz, adds clean low-mid warmth and smooth high-end air so
-# dubbed speech sounds fuller and more pleasant over video audio).
+# Transparent studio vocal chain tuned for 24 kHz Khmer neural TTS:
+# - highpass 85 Hz removes low rumble; lowpass 10.5 kHz removes fizzy 48 kbps Edge MP3
+#   top-end quantization swish without dulling consonant clarity;
+# - gentle low-mid warmth (+0.8 dB @ 180 Hz), subtle nasal/harsh mid tame (-1.2 dB @ 950 Hz,
+#   -0.8 dB @ 2.9 kHz), and clean speech presence (+0.8 dB @ 4.5 kHz);
+# - light smooth leveling compressor + clean true-peak ceiling.
 STUDIO_VOCAL_POLISH_FILTERS: tuple[str, ...] = (
-    "highpass=f=80",
-    "equalizer=f=190:t=q:w=1.1:g=2.0",
-    "equalizer=f=1050:t=q:w=1.4:g=-1.8",
-    "equalizer=f=3100:t=q:w=1.5:g=-1.1",
-    "treble=g=1.9:f=6000:t=s:w=0.7",
-    "acompressor=threshold=-16dB:ratio=1.8:attack=12:release=160:makeup=1.5dB",
+    "highpass=f=85",
+    "lowpass=f=10500",
+    "equalizer=f=180:t=q:w=1.2:g=0.8",
+    "equalizer=f=950:t=q:w=1.5:g=-1.2",
+    "equalizer=f=2900:t=q:w=1.4:g=-0.8",
+    "equalizer=f=4500:t=q:w=1.6:g=0.8",
+    "acompressor=threshold=-18dB:ratio=1.6:attack=15:release=180:makeup=1.2dB",
     "alimiter=limit=0.95:attack=5:release=50",
 )
+
+_LOUDNORM_JSON_RE = re.compile(r"\{[^{}]*\"input_i\"[^{}]*\}", re.DOTALL)
+
+
+def _measure_loudnorm_stats(
+    wav_path: Path,
+    pre_filters: tuple[str, ...] = STUDIO_VOCAL_POLISH_FILTERS,
+) -> dict[str, str] | None:
+    """Run a fast pass-1 EBU R128 loudness measurement so pass-2 loudnorm uses linear=true.
+
+    Two-pass linear loudnorm applies a single constant gain across the whole track
+    instead of single-pass dynamic AGC pumping across silence gaps between lines.
+    """
+    if not wav_path.is_file() or wav_path.stat().st_size <= 44:
+        return None
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        return None
+    af = ",".join([*pre_filters, "loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json"])
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg,
+                "-hide_banner",
+                "-nostats",
+                "-i",
+                str(wav_path),
+                "-af",
+                af,
+                "-f",
+                "null",
+                "-",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    match = _LOUDNORM_JSON_RE.search(proc.stderr or "")
+    if not match:
+        return None
+    try:
+        data = json.loads(match.group(0))
+        input_i = float(data["input_i"])
+        input_tp = float(data["input_tp"])
+        input_lra = float(data["input_lra"])
+        input_thresh = float(data["input_thresh"])
+        target_offset = float(data["target_offset"])
+    except Exception:
+        return None
+    if not all(
+        math.isfinite(v) for v in (input_i, input_tp, input_lra, input_thresh, target_offset)
+    ):
+        return None
+    if input_i <= -65.0 or input_i >= 0.0:
+        return None
+    return {
+        "input_i": f"{input_i:.2f}",
+        "input_tp": f"{input_tp:.2f}",
+        "input_lra": f"{input_lra:.2f}",
+        "input_thresh": f"{input_thresh:.2f}",
+        "target_offset": f"{target_offset:.2f}",
+    }
 
 
 def polish_vocal_wav(
@@ -108,6 +182,7 @@ def _build_dub_audio_filters(
     dub_volume: float = 1.0,
     normalize_dub: bool = False,
     studio_polish: bool = True,
+    loudnorm_stats: dict[str, str] | None = None,
 ) -> list[str]:
     """Build foreground dub vocal polish, loudness, and gain filters."""
     if not 0.1 <= dub_volume <= 3.0:
@@ -116,7 +191,18 @@ def _build_dub_audio_filters(
     if studio_polish:
         filters.extend(STUDIO_VOCAL_POLISH_FILTERS)
     if normalize_dub:
-        filters.append("loudnorm=I=-16:TP=-1.5:LRA=11")
+        if loudnorm_stats:
+            filters.append(
+                "loudnorm=I=-16:TP=-1.5:LRA=11"
+                f":measured_I={loudnorm_stats['input_i']}"
+                f":measured_TP={loudnorm_stats['input_tp']}"
+                f":measured_LRA={loudnorm_stats['input_lra']}"
+                f":measured_thresh={loudnorm_stats['input_thresh']}"
+                f":offset={loudnorm_stats['target_offset']}"
+                ":linear=true"
+            )
+        else:
+            filters.append("loudnorm=I=-16:TP=-1.5:LRA=11")
     if abs(dub_volume - 1.0) > 1e-3:
         filters.append(f"volume={dub_volume:.3f}")
     return filters
@@ -127,30 +213,43 @@ def _build_mix_filter_complex(
     bg_volume: float,
     duck: bool,
     fg_filters: list[str],
+    target_sample_rate: int = 48000,
 ) -> str:
     """Build shared FFmpeg filter_complex graph for dub + background mixing.
 
     Original video audio (0:a:0) is normalized with ``aresample=async=1:first_pts=0``
     to match the exact sample clock used by ``extract_audio`` during ASR, keeping
-    dubbed speech and original background audio sample-locked.
+    dubbed speech and original background audio sample-locked. Both buses are
+    locked to ``target_sample_rate`` so ``loudnorm``'s internal 192 kHz oversampling
+    never leaks 96 kHz AAC into the output container.
     """
     fg_chain = ",".join(fg_filters) if fg_filters else "anull"
-    bg_chain = (
-        f"aresample=async=1:first_pts=0,volume={bg_volume:.3f}"
+    # When mixing over raw unseparated video audio (0:a:0), gently carve the
+    # speech-intelligibility mid-band on the background bus so original actors'
+    # voices step back cleanly instead of clashing with the Khmer dub.
+    raw_bg_pocket = (
+        ",equalizer=f=1200:t=q:w=0.8:g=-4.5,equalizer=f=2800:t=q:w=1.0:g=-3.5"
         if bg_input == "0:a:0"
-        else f"volume={bg_volume:.3f}"
+        else ""
     )
+    bg_chain = (
+        f"aresample={target_sample_rate}:async=1:first_pts=0,volume={bg_volume:.3f}{raw_bg_pocket}"
+        if bg_input == "0:a:0"
+        else f"aresample={target_sample_rate},volume={bg_volume:.3f}"
+    )
+    fg_sync = f"aresample={target_sample_rate}:async=1:first_pts=0"
+    post_mix = "alimiter=limit=0.95:attack=5:release=50"
     if duck:
         return (
             f"[{bg_input}]{bg_chain}[bg];"
-            f"[1:a:0]{fg_chain},aresample=async=1:first_pts=0,asplit=2[fg1][fg2];"
-            "[bg][fg1]sidechaincompress=threshold=0.02:ratio=6:attack=40:release=250[ducked];"
-            "[ducked][fg2]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]"
+            f"[1:a:0]{fg_chain},{fg_sync},asplit=2[fg1][fg2];"
+            "[bg][fg1]sidechaincompress=threshold=0.015:ratio=10:attack=10:release=450:knee=4[ducked];"
+            f"[ducked][fg2]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,{post_mix}[aout]"
         )
     return (
         f"[{bg_input}]{bg_chain}[bg];"
-        f"[1:a:0]{fg_chain},aresample=async=1:first_pts=0[fg];"
-        "[bg][fg]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]"
+        f"[1:a:0]{fg_chain},{fg_sync}[fg];"
+        f"[bg][fg]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,{post_mix}[aout]"
     )
 
 
@@ -165,6 +264,7 @@ def build_audio_mix_cmd(
     dub_volume: float = 1.0,
     normalize_dub: bool = False,
     sample_rate: int = 24000,
+    loudnorm_stats: dict[str, str] | None = None,
 ) -> list[str]:
     """Build FFmpeg command to render an audio-only dub mix preview WAV."""
     if not 0.0 <= bg_volume <= 2.0:
@@ -173,6 +273,7 @@ def build_audio_mix_cmd(
     fg_filters = _build_dub_audio_filters(
         dub_volume=dub_volume,
         normalize_dub=normalize_dub,
+        loudnorm_stats=loudnorm_stats,
     )
     use_external_bg = bg_volume > 0.0 and bg_audio_path is not None
     base = [
@@ -198,12 +299,18 @@ def build_audio_mix_cmd(
     ]
 
     if bg_volume == 0.0 or (not video_has_audio and not use_external_bg):
-        replace_filters = [*fg_filters, "aresample=async=1:first_pts=0"]
+        replace_filters = [
+            *fg_filters,
+            f"aresample={sample_rate}:async=1:first_pts=0",
+            "alimiter=limit=0.95:attack=5:release=50",
+        ]
         audio_filter_args = ["-af", ",".join(replace_filters)]
         return [*base, "-map", "1:a:0", *audio_filter_args, *pcm_args]
 
     bg_input = "2:a:0" if use_external_bg else "0:a:0"
-    filter_complex = _build_mix_filter_complex(bg_input, bg_volume, duck, fg_filters)
+    filter_complex = _build_mix_filter_complex(
+        bg_input, bg_volume, duck, fg_filters, target_sample_rate=sample_rate
+    )
     return [*base, "-filter_complex", filter_complex, "-map", "[aout]", *pcm_args]
 
 
@@ -297,6 +404,7 @@ def build_merge_cmd(
     subtitle_box: bool = False,
     subtitle_position: str = "bottom",
     blur_region: dict[str, Any] | None = None,
+    loudnorm_stats: dict[str, str] | None = None,
 ) -> list[str]:
     """Build the FFmpeg command to mux or mix dubbed audio into the source video."""
     if not 0.0 <= bg_volume <= 2.0:
@@ -307,6 +415,7 @@ def build_merge_cmd(
     fg_filters = _build_dub_audio_filters(
         dub_volume=dub_volume,
         normalize_dub=normalize_dub,
+        loudnorm_stats=loudnorm_stats,
     )
     use_external_bg = bg_volume > 0.0 and bg_audio_path is not None
     base = [
@@ -362,6 +471,20 @@ def build_merge_cmd(
         "yuv420p",
     ]
 
+    aac_audio_args = [
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-ar",
+        "48000",
+    ]
+    replace_filters = [
+        *fg_filters,
+        "aresample=48000:async=1:first_pts=0",
+        "alimiter=limit=0.95:attack=5:release=50",
+    ]
+
     if normalized_blur is not None:
         v_nodes = build_blur_region_filter_nodes("[0:v:0]", "[vmasked]", normalized_blur)
         if sub_filter is not None:
@@ -371,7 +494,6 @@ def build_merge_cmd(
             v_map = "[vmasked]"
 
         if bg_volume == 0.0 or (not video_has_audio and not use_external_bg):
-            replace_filters = [*fg_filters, "aresample=async=1:first_pts=0"]
             audio_filter_args = ["-af", ",".join(replace_filters)]
             return [
                 *base,
@@ -383,10 +505,7 @@ def build_merge_cmd(
                 "1:a:0",
                 *audio_filter_args,
                 *reencode_video_args,
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
+                *aac_audio_args,
                 "-avoid_negative_ts",
                 "make_zero",
                 "-movflags",
@@ -395,7 +514,9 @@ def build_merge_cmd(
             ]
 
         bg_input = "2:a:0" if use_external_bg else "0:a:0"
-        audio_fc = _build_mix_filter_complex(bg_input, bg_volume, duck, fg_filters)
+        audio_fc = _build_mix_filter_complex(
+            bg_input, bg_volume, duck, fg_filters, target_sample_rate=48000
+        )
         return [
             *base,
             "-filter_complex",
@@ -405,10 +526,7 @@ def build_merge_cmd(
             "-map",
             "[aout]",
             *reencode_video_args,
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
+            *aac_audio_args,
             "-avoid_negative_ts",
             "make_zero",
             "-movflags",
@@ -422,7 +540,6 @@ def build_merge_cmd(
         video_args = ["-c:v", "copy"]
 
     if bg_volume == 0.0 or (not video_has_audio and not use_external_bg):
-        replace_filters = [*fg_filters, "aresample=async=1:first_pts=0"]
         audio_filter_args = ["-af", ",".join(replace_filters)]
         return [
             *base,
@@ -432,10 +549,7 @@ def build_merge_cmd(
             "1:a:0",
             *audio_filter_args,
             *video_args,
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
+            *aac_audio_args,
             "-avoid_negative_ts",
             "make_zero",
             "-movflags",
@@ -444,7 +558,9 @@ def build_merge_cmd(
         ]
 
     bg_input = "2:a:0" if use_external_bg else "0:a:0"
-    filter_complex = _build_mix_filter_complex(bg_input, bg_volume, duck, fg_filters)
+    filter_complex = _build_mix_filter_complex(
+        bg_input, bg_volume, duck, fg_filters, target_sample_rate=48000
+    )
 
     return [
         *base,
@@ -455,10 +571,7 @@ def build_merge_cmd(
         "-map",
         "[aout]",
         *video_args,
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
+        *aac_audio_args,
         "-avoid_negative_ts",
         "make_zero",
         "-movflags",
@@ -499,6 +612,9 @@ def merge_dubbed_audio(
             raise FileNotFoundError(f"Subtitle file not found: {subtitle_path}")
 
     video_has_audio = has_audio_stream(video_path) if bg_volume > 0.0 else False
+    loudnorm_stats = (
+        _measure_loudnorm_stats(dubbed_audio_path) if normalize_dub else None
+    )
     output_video_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = build_merge_cmd(
         video_path=video_path,
@@ -518,6 +634,7 @@ def merge_dubbed_audio(
         subtitle_box=subtitle_box,
         subtitle_position=subtitle_position,
         blur_region=blur_region,
+        loudnorm_stats=loudnorm_stats,
     )
     run_ffmpeg(cmd, f"merging '{dubbed_audio_path.name}' into '{video_path.name}'")
 
@@ -547,6 +664,9 @@ def mix_dub_audio_preview(
         raise FileNotFoundError(f"Background audio file not found: {bg_audio_path}")
 
     video_has_audio = has_audio_stream(video_path) if bg_volume > 0.0 else False
+    loudnorm_stats = (
+        _measure_loudnorm_stats(dubbed_audio_path) if normalize_dub else None
+    )
     output_wav_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = build_audio_mix_cmd(
         video_path=video_path,
@@ -558,6 +678,7 @@ def mix_dub_audio_preview(
         bg_audio_path=bg_audio_path,
         dub_volume=dub_volume,
         normalize_dub=normalize_dub,
+        loudnorm_stats=loudnorm_stats,
     )
     run_ffmpeg(cmd, f"rendering audio mix preview for '{video_path.name}'")
     return output_wav_path

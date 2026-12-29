@@ -500,12 +500,12 @@ def test_plan_resolves_borderline_pitch_via_embeddings_and_skips_shared_pitch_on
             }
         },
     )
-    # SPEAKER_01 normally gets +9Hz/+4% shared offset on Piseth (14Hz, 9%),
-    # but swapped line #2 gets clean base Sreymom (+5Hz, +5%), NOT (+14Hz, +9%)!
+    # SPEAKER_01 normally gets +4Hz/+3% shared offset on Piseth,
+    # but swapped line #2 gets clean native Sreymom (0Hz, 0%), NOT (+4Hz, +3%)!
     assert seen == [
-        ("km-KH-PisethNeural", 5, 5),
-        ("km-KH-PisethNeural", 14, 9),
-        ("km-KH-SreymomNeural", 5, 5),
+        ("km-KH-PisethNeural", 0, 0),
+        ("km-KH-PisethNeural", 4, 3),
+        ("km-KH-SreymomNeural", 0, 0),
     ]
 
 

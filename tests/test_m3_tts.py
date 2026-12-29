@@ -315,7 +315,7 @@ def test_synthesize_segments_and_preview_pass_rate_and_pitch(tmp_path: Path) -> 
         segments_dir=tmp_path / "segs",
         synthesizer_fn=fake_synth,
     )
-    assert seen == [(20, 1), (-5, 11)]
+    assert seen == [(15, -4), (-10, 6)]
 
 
 def test_synthesize_segments_cache_hits_and_drift_protection(tmp_path: Path) -> None:
@@ -569,13 +569,13 @@ def test_synthesize_segments_differentiates_shared_edge_voices(
         },
         synthesizer_fn=fake_synth,
     )
-    # SPEAKER_00 & SPEAKER_02 share Piseth -> SPEAKER_02 gets distinct auto prosody unless manually overridden
-    # Base Edge Khmer voices include the natural (+5Hz, +5%) tuning lift.
+    # SPEAKER_00 & SPEAKER_02 share Piseth -> SPEAKER_02 gets subtle auto prosody unless manually overridden.
+    # Base Edge Khmer voices stay at pure native (0Hz, 0%) to avoid PSOLA pitch buzz.
     assert seen == [
-        ("km-KH-PisethNeural", 5, 5),
-        ("km-KH-SreymomNeural", 5, 5),
-        ("km-KH-PisethNeural", 14, 9),
-        ("km-KH-PisethNeural", -7, 10),
+        ("km-KH-PisethNeural", 0, 0),
+        ("km-KH-SreymomNeural", 0, 0),
+        ("km-KH-PisethNeural", 4, 3),
+        ("km-KH-PisethNeural", -12, 5),
     ]
 
 
@@ -598,12 +598,12 @@ def test_edge_voice_presets_resolve_base_voice_and_prosody(tmp_path: Path) -> No
 
     assert tts.resolve_edge_voice_preset("km-KH-PisethNeural:energetic") == (
         "km-KH-PisethNeural",
-        10,
+        4,
         5,
     )
     assert tts.resolve_edge_voice_preset(
         "km-KH-SreymomNeural:bright", pitch_hz=3, rate_pct=-2
-    ) == ("km-KH-SreymomNeural", 13, 2)
+    ) == ("km-KH-SreymomNeural", 7, 2)
 
     segments = [
         {
@@ -631,8 +631,8 @@ def test_edge_voice_presets_resolve_base_voice_and_prosody(tmp_path: Path) -> No
         synthesizer_fn=fake_synth,
     )
     assert seen == [
-        ("km-KH-SreymomNeural", 10, 4),
-        ("km-KH-PisethNeural", 12, 4),
+        ("km-KH-SreymomNeural", 4, 4),
+        ("km-KH-PisethNeural", 6, 4),
     ]
 
 
@@ -659,33 +659,33 @@ def test_all_edge_voice_presets_are_distinct_and_natural() -> None:
         assert tts._format_edge_delta(pitch_hz, "Hz") == f"{pitch_hz:+d}Hz"
         assert tts._format_edge_delta(rate_pct, "%") == f"{rate_pct:+d}%"
 
-    # Retired preset IDs still resolve cleanly to tuned base voices for older saved sessions.
+    # Retired preset IDs still resolve cleanly to pure native base voices for older saved sessions.
     assert tts.resolve_edge_voice_preset("km-KH-PisethNeural:narrator") == (
         "km-KH-PisethNeural",
-        5,
-        5,
+        0,
+        0,
     )
     assert tts.resolve_edge_voice_preset("km-KH-SreymomNeural:soft") == (
         "km-KH-SreymomNeural",
-        5,
-        5,
+        0,
+        0,
     )
     assert tts.resolve_edge_voice_preset("km-KH-PisethNeural:deep") == (
         "km-KH-PisethNeural",
-        5,
-        5,
+        0,
+        0,
     )
     assert tts.resolve_edge_voice_preset("km-KH-SreymomNeural:cheerful") == (
         "km-KH-SreymomNeural",
-        10,
+        4,
         4,
     )
 
-    # Plain base Khmer voices apply natural (+5Hz, +5%) tuning on top of explicit offsets.
+    # Plain base Khmer voices pass through explicit offsets directly without forced pitch buzz.
     assert tts.resolve_edge_voice_preset("km-KH-PisethNeural", 3, -2) == (
         "km-KH-PisethNeural",
-        8,
         3,
+        -2,
     )
     # Non-Khmer / unknown Edge voice IDs pass through untouched.
     assert tts.resolve_edge_voice_preset("en-US-AriaNeural", 3, -2) == (
@@ -836,23 +836,20 @@ def test_khmer_tts_normalization_strips_cjk_brackets_and_repeated_punct() -> Non
     assert normalize_khmer_tts_text("«ល្អណាស់»!!!") == "ល្អណាស់!"
 
 
-def test_rubberband_tempo_filter_preserves_formants_when_available() -> None:
+def test_tempo_filter_uses_clean_wsola_atempo_without_rubberband_ringing() -> None:
     expr = audio._build_tempo_filter(1.25)
-    if audio._has_rubberband_filter():
-        assert "rubberband=tempo=1.2500" in expr
-        assert "formant=preserved" in expr
-    else:
-        assert "atempo=1.2500" in expr
+    assert expr == "atempo=1.2500"
+    assert "rubberband" not in expr
 
 
 def test_edge_voice_preset_clamps_stacked_pitch_and_rate() -> None:
-    # Preset (+10Hz, +4%) + shared speaker offset (+16Hz, +6%) should clamp pitch to +16Hz.
+    # Preset (+4Hz, +4%) + shared speaker offset (+16Hz, +6%) should clamp pitch to +16Hz.
     assert tts.resolve_edge_voice_preset(
         "km-KH-SreymomNeural:bright", pitch_hz=16, rate_pct=6
     ) == ("km-KH-SreymomNeural", 16, 10)
     assert tts.resolve_edge_voice_preset(
         "km-KH-PisethNeural:energetic", pitch_hz=0, rate_pct=50
-    ) == ("km-KH-PisethNeural", 10, 50)
+    ) == ("km-KH-PisethNeural", 4, 50)
     assert tts.resolve_edge_voice_preset(
         "km-KH-PisethNeural", pitch_hz=-30, rate_pct=-40
     ) == ("km-KH-PisethNeural", -16, -25)
@@ -982,9 +979,9 @@ def test_edge_base_voice_tuning_applied_once_never_doubled(
         cache_dir=tmp_path / "cache",
     )
     assert calls == [
-        ("km-KH-SreymomNeural", 5, 5),
-        ("km-KH-PisethNeural", 5, 5),
-        ("km-KH-SreymomNeural", 10, 4),
+        ("km-KH-SreymomNeural", 0, 0),
+        ("km-KH-PisethNeural", 0, 0),
+        ("km-KH-SreymomNeural", 4, 4),
     ]
 
 
@@ -1018,10 +1015,10 @@ def test_edge_emotion_presets_apply_in_render_and_preview(tmp_path: Path) -> Non
         voice="km-KH-PisethNeural",
         synthesizer_fn=fake_synth,
     )
-    # Base (+5Hz, +5%) + angry (+3Hz, +10%) = (+8Hz, +15%); + whisper (-2Hz, -8%) = (+3Hz, -3%)
+    # Pure base (0Hz, 0%) + angry (+3Hz, +10%) = (+3Hz, +10%); + whisper (-2Hz, -8%) = (-2Hz, -8%)
     assert seen == [
-        ("km-KH-PisethNeural", 8, 15),
-        ("km-KH-PisethNeural", 3, -3),
+        ("km-KH-PisethNeural", 3, 10),
+        ("km-KH-PisethNeural", -2, -8),
     ]
     assert report["segments"][0]["emotion"] == "angry"
     assert report["segments"][0]["gain_db"] > 0.0
@@ -1039,6 +1036,6 @@ def test_edge_emotion_presets_apply_in_render_and_preview(tmp_path: Path) -> Non
         emotion="whisper",
         synthesizer_fn=fake_synth,
     )
-    assert seen == [("km-KH-SreymomNeural", 3, -3)]
+    assert seen == [("km-KH-SreymomNeural", -2, -8)]
     assert prev["emotion"] == "whisper"
     assert prev_wav.is_file() and prev_wav.stat().st_size > 44

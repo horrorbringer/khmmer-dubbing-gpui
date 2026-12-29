@@ -114,12 +114,11 @@ def _has_rubberband_filter() -> bool:
 
 
 def _build_tempo_filter(tempo: float) -> str:
-    """Build highest-quality available FFmpeg tempo filter (formant-preserving rubberband > atempo)."""
-    if 0.5 <= tempo <= 2.0 and _has_rubberband_filter():
-        return (
-            f"rubberband=tempo={tempo:.4f}:formant=preserved:"
-            "pitchq=quality:transients=crisp"
-        )
+    """Build clean time-domain WSOLA tempo filter for speech.
+
+    FFmpeg's ``atempo`` (WSOLA) avoids the hollow/metallic phase-vocoder ringing
+    that ``librubberband`` introduces on 24 kHz mono MP3-decoded neural TTS.
+    """
     return _build_atempo_filter(tempo)
 
 

@@ -47,15 +47,15 @@ CAMEO_FEMALE_MIN_HZ = 205.0
 CAMEO_MIN_VOCAL_RATIO = 0.58
 
 # Native speaking-pace following (Edge TTS) -----------------------------------
-RATE_MIN_PCT = -10
-RATE_MAX_PCT = 12
-RATE_DEADBAND_PCT = 3
+RATE_MIN_PCT = -7
+RATE_MAX_PCT = 8
+RATE_DEADBAND_PCT = 4
 
 # Energy following ------------------------------------------------------------
-GAIN_FOLLOW = 0.45
-GAIN_MAX_DB = 3.5
-GAIN_MIN_DB = -5.0
-GAIN_DEADBAND_DB = 0.75
+GAIN_FOLLOW = 0.35
+GAIN_MAX_DB = 2.4
+GAIN_MIN_DB = -3.4
+GAIN_DEADBAND_DB = 0.90
 
 # Edge TTS per-line emotion presets:
 # (pitch_hz_delta, rate_pct_delta, gain_db, optional FFmpeg tone-shaping filter).

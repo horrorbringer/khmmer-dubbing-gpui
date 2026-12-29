@@ -48,10 +48,11 @@ def test_build_merge_cmd_replace_and_duck_modes() -> None:
     assert "-af" in replace_cmd
     af_expr = replace_cmd[replace_cmd.index("-af") + 1]
     assert "highpass=f=85" in af_expr
-    assert "lowpass=f=10500" in af_expr
-    assert "equalizer=f=950:t=q:w=1.5:g=-1.2" in af_expr
-    assert "equalizer=f=2900:t=q:w=1.4:g=-0.8" in af_expr
-    assert "equalizer=f=4500:t=q:w=1.6:g=0.8" in af_expr
+    assert "lowpass=f=10000" in af_expr
+    assert "equalizer=f=950:t=q:w=1.4:g=-1.2" in af_expr
+    assert "equalizer=f=2900:t=q:w=1.4:g=-1.0" in af_expr
+    assert "equalizer=f=4500:t=q:w=1.6:g=0.6" in af_expr
+    assert "deesser=" in af_expr
     assert "acompressor=" in af_expr
     assert "alimiter=" in af_expr
     assert "-ar" in replace_cmd

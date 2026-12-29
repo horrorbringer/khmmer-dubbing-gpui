@@ -164,8 +164,8 @@ def get_wav_duration(wav_path: Path) -> float:
 
 def trim_wav_silence(
     wav_path: Path,
-    threshold_db: float = -48.0,
-    pad_ms: float = 25.0,
+    threshold_db: float = -52.0,
+    pad_ms: float = 24.0,
 ) -> Path:
     """Trim leading and trailing digital silence from a mono 16-bit PCM WAV."""
     with wave.open(str(wav_path), "rb") as wf:
@@ -189,8 +189,8 @@ def trim_wav_silence(
     if start == 0 and end == arr.size:
         return wav_path
 
-    # Apply a tiny 4 ms raised-cosine ramp so trimmed segment previews never pop.
-    micro_fade = max(0, int(round(0.004 * sample_rate)))
+    # Apply a smooth 8 ms raised-cosine ramp so trimmed breaths never cut abruptly.
+    micro_fade = max(0, int(round(0.008 * sample_rate)))
     trimmed = _apply_edge_fades(arr[start:end], micro_fade)
     return write_pcm16_mono_wav(trimmed, wav_path, sample_rate=sample_rate)
 
@@ -198,9 +198,9 @@ def trim_wav_silence(
 def compress_internal_silences(
     wav_path: Path,
     target_duration: float,
-    threshold_db: float = -44.0,
-    min_silence_ms: float = 140.0,
-    keep_silence_ms: float = 65.0,
+    threshold_db: float = -46.0,
+    min_silence_ms: float = 165.0,
+    keep_silence_ms: float = 95.0,
 ) -> float:
     """Shorten overly long internal pauses inside a TTS clip before applying atempo.
 
@@ -263,7 +263,7 @@ def compress_internal_silences(
         return cur_dur
 
     trim_ratio = min(1.0, float(excess_frames) / float(total_reducible))
-    xfade = max(8, int(round(0.006 * sample_rate)))  # 6 ms click-free splice
+    xfade = max(12, int(round(0.014 * sample_rate)))  # 14 ms velvety crossfade splice
 
     chunks: list[np.ndarray] = []
     cursor = 0
@@ -352,20 +352,28 @@ def _remove_dc_offset(samples: np.ndarray) -> np.ndarray:
     return samples
 
 
-def _apply_edge_fades(samples: np.ndarray, fade_samples: int) -> np.ndarray:
+def _apply_edge_fades(
+    samples: np.ndarray,
+    fade_samples: int,
+    fade_out_samples: int | None = None,
+) -> np.ndarray:
     """Apply smooth raised-cosine (half-Hann) fade-in/out ramps to prevent boundary clicks."""
     if fade_samples <= 0 or samples.size < 4:
         return samples
-    ramp_len = min(fade_samples, samples.size // 4)
-    if ramp_len <= 0:
+    in_len = min(fade_samples, samples.size // 4)
+    out_req = fade_samples if fade_out_samples is None else max(0, fade_out_samples)
+    out_len = min(out_req, samples.size // 3)
+    if in_len <= 0 and out_len <= 0:
         return samples
 
     faded = _remove_dc_offset(samples).astype(np.float32, copy=True)
-    # Raised-cosine S-curve has zero slope at both ends for click-free edges.
-    t = np.linspace(0.0, np.pi, ramp_len, endpoint=True, dtype=np.float32)
-    ramp = 0.5 * (1.0 - np.cos(t))
-    faded[:ramp_len] *= ramp
-    faded[-ramp_len:] *= ramp[::-1]
+    # Raised-cosine S-curve has zero slope at both ends for silky, click-free transitions.
+    if in_len > 0:
+        t_in = np.linspace(0.0, np.pi, in_len, endpoint=True, dtype=np.float32)
+        faded[:in_len] *= 0.5 * (1.0 - np.cos(t_in))
+    if out_len > 0:
+        t_out = np.linspace(0.0, np.pi, out_len, endpoint=True, dtype=np.float32)
+        faded[-out_len:] *= (0.5 * (1.0 - np.cos(t_out)))[::-1]
     return np.clip(np.rint(faded), -32768, 32767).astype(np.int16)
 
 
@@ -374,19 +382,20 @@ def assemble_timeline_wav(
     output_wav_path: Path,
     total_duration: float = 0.0,
     sample_rate: int = 24000,
-    fade_ms: float = 8.0,
+    fade_ms: float = 16.0,
 ) -> Path:
     """Place standardized mono PCM WAV segments onto a single silent timeline.
 
-    Uses raised-cosine edge fades and float32 additive blending (with a brief
-    micro-crossfade on colliding/back-to-back segments) so dubbed speech never
-    clicks, pops, or hard-clips between lines.
+    Uses smooth raised-cosine edge fades (slightly longer natural decay tail)
+    and float32 additive blending with gentle micro-crossfades on back-to-back
+    segments so dubbed speech flows smoothly without clicks or abrupt cutoffs.
     """
     placed: list[tuple[int, np.ndarray]] = []
     cursor_sample = 0
     max_end_sample = max(0, int(round(total_duration * sample_rate)))
-    fade_samples = max(0, int(round((fade_ms / 1000.0) * sample_rate)))
-    crossfade_samples = fade_samples // 2
+    fade_in_samples = max(0, int(round((fade_ms * 0.75 / 1000.0) * sample_rate)))
+    fade_out_samples = max(0, int(round((fade_ms * 1.40 / 1000.0) * sample_rate)))
+    crossfade_samples = max(0, int(round((fade_ms * 0.55 / 1000.0) * sample_rate)))
 
     for start_sec, seg_path in segment_entries:
         with wave.open(str(seg_path), "rb") as wf:
@@ -399,7 +408,11 @@ def assemble_timeline_wav(
                     f"Segment '{seg_path.name}' must be {sample_rate} Hz mono 16-bit PCM."
                 )
             raw = wf.readframes(wf.getnframes())
-        arr = _apply_edge_fades(np.frombuffer(raw, dtype=np.int16), fade_samples)
+        arr = _apply_edge_fades(
+            np.frombuffer(raw, dtype=np.int16),
+            fade_in_samples,
+            fade_out_samples=fade_out_samples,
+        )
         desired_start = max(0, int(round(start_sec * sample_rate)))
         if cursor_sample > 0 and desired_start <= cursor_sample:
             # Blend colliding/back-to-back lines smoothly over a brief micro-crossfade.

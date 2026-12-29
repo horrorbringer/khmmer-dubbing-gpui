@@ -230,8 +230,8 @@ def test_synthesize_segments_fit_gaps_uses_trailing_silence(tmp_path: Path) -> N
         synthesizer_fn=fake_synth,
     )
     first = report["segments"][0]
-    assert first["effective_slot"] > 1.6
-    assert first["tempo"] <= 1.10
+    assert first["effective_slot"] >= 2.35
+    assert first["tempo"] == 1.0
     assert first["overflow_sec"] == 0.0
 
 

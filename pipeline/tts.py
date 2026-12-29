@@ -747,8 +747,8 @@ def _compute_gap_aware_max_slot(
     start_sec: float,
     end_sec: float,
     total_duration: float,
-    min_pause: float = 0.12,
-    max_borrow_sec: float = 0.62,
+    min_pause: float = 0.14,
+    max_borrow_sec: float = 1.15,
 ) -> float:
     """Compute max available slot duration by borrowing bounded trailing silence safely."""
     next_spoken_start = _find_next_spoken_start(segments, index, start_sec, end_sec)
@@ -756,9 +756,9 @@ def _compute_gap_aware_max_slot(
     if next_spoken_start is not None:
         raw_available_end = max(end_sec, next_spoken_start - min_pause)
         gap_borrow = max(0.0, raw_available_end - end_sec)
-        # Borrow at most 65% of the silence gap (capped at max_borrow_sec) so dubbed
-        # speech finishes close to on-screen mouth closure and leaves a crisp breath.
-        available_end = end_sec + min(max(0.0, max_borrow_sec), gap_borrow * 0.65)
+        # Borrow up to 80% of the trailing silence (capped at max_borrow_sec) so
+        # lines finish at pure 1.0x natural speaking pace while preserving a breath.
+        available_end = end_sec + min(max(0.0, max_borrow_sec), gap_borrow * 0.80)
     elif total_duration > end_sec:
         available_end = min(
             max(end_sec, total_duration - 0.05),
@@ -1105,7 +1105,7 @@ def _build_cache_paths(
         return None
     cache_dir.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {
-        "v": 7,
+        "v": 8,
         "text": spoken_text,
         "backend": backend,
         "voice": voice,
@@ -1281,7 +1281,7 @@ def _synthesize_fitted_segment(
                     )
                 except Exception:
                     pass
-        trim_wav_silence(raw_seg_wav, pad_ms=10.0)
+        trim_wav_silence(raw_seg_wav, pad_ms=22.0)
         raw_duration = get_wav_duration(raw_seg_wav)
         max_slot = max(slot_duration, max_slot_duration or slot_duration)
 
@@ -1289,22 +1289,28 @@ def _synthesize_fitted_segment(
         if backend != "edge" and rate_pct != 0:
             base_tempo = max(0.65, min(1.6, 1.0 + (rate_pct / 100.0)))
 
-        # First gently compress overly long internal TTS pauses (e.g., at Khmer
-        # punctuation) so speech fits the video slot with less artificial speed-up.
+        # First borrow available trailing silence so lines that fit in the gap
+        # play at smooth, untouched 1.00x pace without slicing internal breaths
+        # or forcing unnecessary atempo speed-up.
         fit_source_duration = raw_duration
-        if slot_duration > 0.0 and (fit_source_duration / base_tempo) > slot_duration * 1.03:
-            fit_source_duration = compress_internal_silences(
-                raw_seg_wav,
-                target_duration=slot_duration * base_tempo,
-            )
-
         effective_slot = slot_duration
         if (
             max_slot > slot_duration
-            and (fit_source_duration / base_tempo) > slot_duration * 1.05
+            and (fit_source_duration / base_tempo) > slot_duration * 1.03
         ):
-            comfortable_slot = (fit_source_duration / base_tempo) / 1.08
-            effective_slot = min(max_slot, max(slot_duration, comfortable_slot))
+            natural_slot = fit_source_duration / base_tempo
+            effective_slot = min(max_slot, max(slot_duration, natural_slot))
+
+        # Only compress overly long internal pauses if the line still overflows
+        # even after borrowing available trailing silence.
+        if (
+            effective_slot > 0.0
+            and (fit_source_duration / base_tempo) > effective_slot * 1.04
+        ):
+            fit_source_duration = compress_internal_silences(
+                raw_seg_wav,
+                target_duration=effective_slot * base_tempo,
+            )
 
         # Native Edge Neural speaking-rate adaptation: whenever a line needs
         # >1.18x speed-up to fit its slot, re-synthesize ONCE with Edge TTS's
@@ -1361,27 +1367,21 @@ def _synthesize_fitted_segment(
                                 except Exception:
                                     pass
                         if _is_usable_cached_wav(fast_raw_wav, sample_rate):
-                            trim_wav_silence(fast_raw_wav, pad_ms=10.0)
+                            trim_wav_silence(fast_raw_wav, pad_ms=20.0)
                             fast_dur = get_wav_duration(fast_raw_wav)
-                            if slot_duration > 0.0 and fast_dur > slot_duration * 1.03:
+                            fast_slot = slot_duration
+                            if max_slot > slot_duration and fast_dur > slot_duration * 1.03:
+                                fast_slot = min(max_slot, max(slot_duration, fast_dur))
+                            if fast_slot > 0.0 and fast_dur > fast_slot * 1.04:
                                 fast_dur = compress_internal_silences(
                                     fast_raw_wav,
-                                    target_duration=slot_duration,
+                                    target_duration=fast_slot,
                                 )
                             if 0.1 < fast_dur < fit_source_duration * 0.96:
                                 native_speed_factor = fit_source_duration / fast_dur
                                 shutil.copy2(fast_raw_wav, raw_seg_wav)
                                 fit_source_duration = fast_dur
-                                # Recompute comfortable gap borrow for the faster native clip
-                                effective_slot = slot_duration
-                                if (
-                                    max_slot > slot_duration
-                                    and fit_source_duration > slot_duration * 1.05
-                                ):
-                                    effective_slot = min(
-                                        max_slot,
-                                        max(slot_duration, fit_source_duration / 1.06),
-                                    )
+                                effective_slot = fast_slot
                     except Exception:
                         pass
 
@@ -1437,8 +1437,8 @@ def _synthesize_fitted_segment(
                 sample_rate=sample_rate,
                 tempo=applied_tempo,
             )
-            # Remove WSOLA/atempo trailing padding so clip stays tightly inside slot
-            trim_wav_silence(out_wav, pad_ms=8.0)
+            # Remove WSOLA/atempo trailing padding while preserving a smooth decay tail
+            trim_wav_silence(out_wav, pad_ms=16.0)
             # Guard against WSOLA frame-rounding overshoot past hard_slot_limit
             if (
                 prevent_drift
@@ -1461,7 +1461,7 @@ def _synthesize_fitted_segment(
                                 sample_rate=sample_rate,
                                 tempo=nudge,
                             )
-                            trim_wav_silence(tmp_nudge, pad_ms=6.0)
+                            trim_wav_silence(tmp_nudge, pad_ms=12.0)
                             shutil.copy2(tmp_nudge, out_wav)
                             applied_tempo = round(applied_tempo * nudge, 3)
                         except Exception:
@@ -2011,7 +2011,7 @@ def synthesize_segments(
                                 sample_rate=sample_rate,
                                 tempo=needed,
                             )
-                            trim_wav_silence(tmp_tight, pad_ms=8.0)
+                            trim_wav_silence(tmp_tight, pad_ms=14.0)
                             tmp_tight.replace(seg_wav)
                             final_seg_duration = get_wav_duration(seg_wav)
                             applied_tempo = round(applied_tempo * needed, 3)

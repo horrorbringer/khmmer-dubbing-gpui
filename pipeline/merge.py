@@ -53,20 +53,22 @@ def escape_subtitles_filter_path(subtitle_path: Path) -> str:
     )
 
 
-# Transparent studio vocal chain tuned for 24 kHz Khmer neural TTS:
-# - highpass 85 Hz removes low rumble; lowpass 10.5 kHz removes fizzy 48 kbps Edge MP3
-#   top-end quantization swish without dulling consonant clarity;
-# - gentle low-mid warmth (+0.8 dB @ 180 Hz), subtle nasal/harsh mid tame (-1.2 dB @ 950 Hz,
-#   -0.8 dB @ 2.9 kHz), and clean speech presence (+0.8 dB @ 4.5 kHz);
-# - light smooth leveling compressor + clean true-peak ceiling.
+# Silky, transparent studio vocal chain tuned for 24 kHz Khmer neural TTS:
+# - highpass 85 Hz removes low rumble; lowpass 10 kHz removes fizzy 48 kbps Edge MP3
+#   top-end quantization swish for a smooth, rounded high end;
+# - warm vocal body (+0.9 dB @ 220 Hz), subtle nasal/glare tame (-1.2 dB @ 950 Hz,
+#   -1.0 dB @ 2.9 kHz), gentle presence (+0.6 dB @ 4.5 kHz), and light de-essing
+#   to round off sharp Khmer sibilants (ស/ឆ/ច);
+# - soft-knee slow-release compressor + clean true-peak ceiling.
 STUDIO_VOCAL_POLISH_FILTERS: tuple[str, ...] = (
     "highpass=f=85",
-    "lowpass=f=10500",
-    "equalizer=f=180:t=q:w=1.2:g=0.8",
-    "equalizer=f=950:t=q:w=1.5:g=-1.2",
-    "equalizer=f=2900:t=q:w=1.4:g=-0.8",
-    "equalizer=f=4500:t=q:w=1.6:g=0.8",
-    "acompressor=threshold=-18dB:ratio=1.6:attack=15:release=180:makeup=1.2dB",
+    "lowpass=f=10000",
+    "equalizer=f=220:t=q:w=1.2:g=0.9",
+    "equalizer=f=950:t=q:w=1.4:g=-1.2",
+    "equalizer=f=2900:t=q:w=1.4:g=-1.0",
+    "equalizer=f=4500:t=q:w=1.6:g=0.6",
+    "deesser=i=0.25:m=0.5:f=0.5:s=o",
+    "acompressor=threshold=-18dB:ratio=1.5:attack=22:release=240:knee=4:makeup=1.0dB",
     "alimiter=limit=0.95:attack=5:release=50",
 )
 
@@ -243,7 +245,7 @@ def _build_mix_filter_complex(
         return (
             f"[{bg_input}]{bg_chain}[bg];"
             f"[1:a:0]{fg_chain},{fg_sync},asplit=2[fg1][fg2];"
-            "[bg][fg1]sidechaincompress=threshold=0.015:ratio=10:attack=10:release=450:knee=4[ducked];"
+            "[bg][fg1]sidechaincompress=threshold=0.018:ratio=5:attack=25:release=650:knee=6[ducked];"
             f"[ducked][fg2]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,{post_mix}[aout]"
         )
     return (

@@ -165,7 +165,7 @@ pub fn build_pipeline_args(options: &DubbingOptions) -> Vec<String> {
         args.push("--no-asr-cache".to_string());
     }
     if let Some(sub_fmt) = &options.subtitle_format {
-        if sub_fmt == "srt" || sub_fmt == "vtt" {
+        if matches!(sub_fmt.as_str(), "srt" | "vtt" | "ass") {
             args.push("--export-subtitles".to_string());
             args.push(sub_fmt.clone());
         }

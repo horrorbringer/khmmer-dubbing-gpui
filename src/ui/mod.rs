@@ -2607,6 +2607,8 @@ impl StudioApp {
                     match res {
                         Ok(out) => {
                             app.finished_video = out.clone();
+                            app.monitor_mode = MonitorMode::Dubbed;
+                            app.load_monitor_media(&out);
                             app.status_label =
                                 format!("Quick-burned subtitles: {}", get_base_name(&out));
                         }
@@ -3636,7 +3638,7 @@ impl StudioApp {
             None
         };
         let dual = self.dual_subtitles;
-        let font_size = self.subtitle_font_size.max(22);
+        let font_size = self.subtitle_font_size;
         let sub_box = self.subtitle_style == SubtitleStyle::Karaoke || self.subtitle_box;
         let style = if self.subtitle_style == SubtitleStyle::Classic {
             "capcut".to_string()

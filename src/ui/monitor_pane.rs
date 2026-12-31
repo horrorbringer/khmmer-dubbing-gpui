@@ -833,10 +833,11 @@ impl StudioApp {
             let local_vy = (vy - sy).max(0.0);
 
             let cfg = &self.subtitle_config;
-            let scale_y = (vh / 420.0).clamp(0.45, 1.5);
-            let km_font = ((self.subtitle_font_size as f32) * scale_y).clamp(11.0, 42.0);
-            let src_font = (km_font * (cfg.source_scale as f32)).max(9.5);
-            let margin_px = ((self.subtitle_margin_v as f32) * (vh / 720.0)).clamp(6.0, vh * 0.45);
+            // Exact 1:1 WYSIWYG em-size ratio (font_size / 420.0 of video height) matching libass burn-in
+            let km_font = ((self.subtitle_font_size as f32) * (vh / 420.0))
+                .clamp(6.0, (vh * 0.28).max(24.0));
+            let src_font = (km_font * (cfg.source_scale as f32)).max(6.0);
+            let margin_px = ((self.subtitle_margin_v as f32) * (vh / 720.0)).clamp(4.0, vh * 0.45);
 
             // Resolve speaker color when per_speaker_colors is active
             let spk_color_u32 = if cfg.per_speaker_colors {
@@ -921,6 +922,7 @@ impl StudioApp {
                         .bg(bg_col)
                         .border_1()
                         .border_color(border_col)
+                        .font_family(cfg.font_name.clone())
                         .text_size(px(km_font))
                         .font_weight(if cfg.bold {
                             FontWeight::BOLD
@@ -946,6 +948,7 @@ impl StudioApp {
                         } else {
                             neutral_overlay(0.62)
                         })
+                        .font_family(cfg.font_name.clone())
                         .text_size(px(src_font))
                         .text_color(rgb(0xe5e7eb)),
                 )

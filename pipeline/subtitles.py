@@ -242,6 +242,43 @@ def probe_subtitle_streams(video_path: Path) -> list[dict[str, Any]]:
     return streams
 
 
+def probe_video_dimensions(video_path: Path) -> tuple[int, int]:
+    """Return `(width, height)` of the primary video stream via ffprobe (fallback 1920x1080)."""
+    resolved = video_path.resolve()
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe or not resolved.is_file():
+        return (1920, 1080)
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "csv=s=x:p=0",
+                str(resolved),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode == 0:
+            raw = proc.stdout.strip().splitlines()[0].strip() if proc.stdout.strip() else ""
+            if "x" in raw:
+                w_str, h_str = raw.split("x", 1)
+                w, h = int(w_str), int(h_str)
+                if w > 0 and h > 0:
+                    return (w, h)
+    except Exception:
+        pass
+    return (1920, 1080)
+
+
 def extract_subtitle_stream(
     video_path: Path,
     stream_index: int,
@@ -799,9 +836,12 @@ def build_ass_subtitle_text(
     align_row = {"bottom": 1, "middle": 4, "custom": 4, "top": 7}[cfg["position"]]
     alignment = align_row + align_col
 
-    scaled_font = max(24, int(round(cfg["font_size"] * (play_res_y / 420.0))))
-    scaled_margin_v = max(12, int(round(cfg["margin_v"] * (play_res_y / 720.0))))
-    source_font = max(16, int(round(scaled_font * cfg["source_scale"])))
+    # libass scales ASS Fontsize against OS/2 WinAscent+WinDescent (~1.488× em for Kantumruy Pro),
+    # whereas GPUI/CSS sizes text by 1 em. Compensate by 1.488 so burned captions match Monitor 1:1.
+    libass_em_scale = 1.488
+    scaled_font = max(12, int(round(cfg["font_size"] * (play_res_y / 420.0) * libass_em_scale)))
+    scaled_margin_v = max(8, int(round(cfg["margin_v"] * (play_res_y / 720.0))))
+    source_font = max(10, int(round(scaled_font * cfg["source_scale"])))
 
     is_karaoke_anim = cfg["animation"] == "karaoke"
     if is_karaoke_anim:
@@ -1086,6 +1126,7 @@ def main(argv: list[str] | None = None) -> int:
                 if args.output is not None
                 else args.burn_video.resolve().with_name(f"{args.burn_video.stem}_subbed.mp4")
             )
+            vid_w, vid_h = probe_video_dimensions(args.burn_video)
             with tempfile.TemporaryDirectory(prefix="khmer_quick_burn_") as tmp:
                 ass_path = export_subtitles(
                     translated_json_path=args.input_json,
@@ -1093,6 +1134,8 @@ def main(argv: list[str] | None = None) -> int:
                     fmt="ass",
                     dual=args.dual,
                     style=args.style,
+                    play_res_x=vid_w,
+                    play_res_y=vid_h,
                     subtitle_config=sub_cfg,
                 )
                 srt_path = (

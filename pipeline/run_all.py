@@ -17,7 +17,7 @@ from pipeline.m3_tts import run_m3
 from pipeline.m4_merge import run_m4
 from pipeline.merge import has_audio_stream
 from pipeline.qc import collect_render_qc
-from pipeline.subtitles import export_subtitles
+from pipeline.subtitles import export_subtitles, probe_video_dimensions
 from pipeline.transcribe import ASR_BACKENDS, resolve_asr_model
 from pipeline.translate import BACKENDS as TRANSLATE_BACKENDS
 from pipeline.tts import (
@@ -301,6 +301,7 @@ def _run_render(
     exported_sub_path: Path | None = None
     resolved_output.parent.mkdir(parents=True, exist_ok=True)
     normalized_sub_style = (subtitle_style or "classic").strip().lower()
+    vid_w, vid_h = probe_video_dimensions(resolved_video)
     if export_subtitles_fmt in {"srt", "vtt", "ass"}:
         exported_sub_path = export_subtitles(
             translated_json_path=translated_json,
@@ -312,6 +313,8 @@ def _run_render(
             margin_v=subtitle_margin_v,
             position=subtitle_position,
             box=subtitle_box,
+            play_res_x=vid_w,
+            play_res_y=vid_h,
             subtitle_config=subtitle_config,
         )
 
@@ -331,6 +334,8 @@ def _run_render(
                 margin_v=subtitle_margin_v,
                 position=subtitle_position,
                 box=subtitle_box,
+                play_res_x=vid_w,
+                play_res_y=vid_h,
                 subtitle_config=subtitle_config,
             )
         elif burn_sub_path is None:

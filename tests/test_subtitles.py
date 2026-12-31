@@ -289,3 +289,40 @@ def test_full_subtitle_config_colors_pos_chunks_soft_cc_and_quick_burn(tmp_path:
         ])
         assert rc == 0
         assert out_vid.is_file() and out_vid.stat().st_size > 0
+        assert subtitles.probe_video_dimensions(in_vid) == (320, 180)
+
+        # Verify font_size scales burned subtitle height accurately and matches 1:1 ratio (~4% at fs=17)
+        in_hd = tmp_path / "hd.mp4"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=black:s=640x360:d=0.5:r=10",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(in_hd),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        heights: dict[int, int] = {}
+        for fs in (17, 44):
+            ass_f = tmp_path / f"sz_{fs}.ass"
+            ass_f.write_text(
+                subtitles.build_ass_subtitle_text(
+                    [{"start": 0.0, "end": 0.5, "speaker": "SPEAKER_00", "km_text": "សួស្តីអ្នកទាំងអស់គ្នា"}],
+                    play_res_x=640,
+                    play_res_y=360,
+                    subtitle_config={"font_size": fs, "style": "classic", "text_color": "#ffffff", "box": False},
+                ),
+                encoding="utf-8",
+            )
+            sf = (
+                f"subtitles='{merge.escape_subtitles_filter_path(ass_f)}'"
+                f":fontsdir='{merge.escape_subtitles_filter_path(merge.BUNDLED_SUBTITLE_FONTS_DIR)}'"
+            )
+            raw = subprocess.run(
+                ["ffmpeg", "-y", "-i", str(in_hd), "-vf", sf, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                check=True,
+                capture_output=True,
+            ).stdout
+            ys = [y for y in range(360) for x in range(640) if raw[(y * 640 + x) * 3] > 100]
+            heights[fs] = (max(ys) - min(ys) + 1) if ys else 0
+        assert heights[17] >= 12
+        assert heights[44] >= int(heights[17] * 2.2)

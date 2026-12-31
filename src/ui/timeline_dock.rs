@@ -375,6 +375,30 @@ impl StudioApp {
                     }
                 }
             }
+            TimelineDragKind::BlurOpacitySlider { idx } => {
+                let b = self.blur_opacity_slider_bounds;
+                let w = f32::from(b.size.width).max(1.0);
+                let rel = ((f32::from(ev.position.x - b.origin.x)) / w).clamp(0.0, 1.0) as f64;
+                let next = ((0.05 + rel * 0.95) * 100.0).round().clamp(5.0, 100.0) / 100.0;
+                if let Some(region) = self.blur_regions.get_mut(idx) {
+                    if (region.opacity - next).abs() > 0.001 {
+                        region.opacity = next;
+                        cx.notify();
+                    }
+                }
+            }
+            TimelineDragKind::BlurFeatherSlider { idx } => {
+                let b = self.blur_feather_slider_bounds;
+                let w = f32::from(b.size.width).max(1.0);
+                let rel = ((f32::from(ev.position.x - b.origin.x)) / w).clamp(0.0, 1.0) as f64;
+                let next = (rel * 40.0).round().clamp(0.0, 40.0) as u32;
+                if let Some(region) = self.blur_regions.get_mut(idx) {
+                    if region.feather != next {
+                        region.feather = next;
+                        cx.notify();
+                    }
+                }
+            }
             TimelineDragKind::BlurAngleSlider { idx } => {
                 let b = self.blur_angle_slider_bounds;
                 let w = f32::from(b.size.width).max(1.0);
@@ -1877,16 +1901,7 @@ impl StudioApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if !this.running {
                                     this.insert_blur_region(
-                                        Some(BlurRegion {
-                                            enabled: true,
-                                            x,
-                                            y,
-                                            w,
-                                            h,
-                                            angle: 0.0,
-                                            mode: BlurMode::Blur,
-                                            strength: 16,
-                                        }),
+                                        Some(BlurRegion::from_rect(x, y, w, h)),
                                         cx,
                                     );
                                 }
@@ -1907,15 +1922,15 @@ impl StudioApp {
                     for (idx, r) in self.blur_regions.iter().copied().enumerate() {
                         let is_sel = active_idx == Some(idx);
                         let mode_lbl = match r.mode {
-                            BlurMode::Blur => format!("Blur {}", r.strength),
                             BlurMode::Solid => "Solid".to_string(),
+                            other => format!("{} {}", other.label(), r.strength),
                         };
-                        let angle_lbl = if r.angle.abs() >= 0.05 {
-                            format!(" · {:+.0}°", r.angle)
+                        let opacity_pct_i = (r.opacity * 100.0).round() as u32;
+                        let meta_lbl = if r.angle.abs() >= 0.05 {
+                            format!("{opacity_pct_i}% · {:+.0}°", r.angle)
                         } else {
-                            String::new()
+                            format!("{opacity_pct_i}%")
                         };
-                        let size_lbl = format!("{:.0}×{:.0}%", r.w * 100.0, r.h * 100.0);
 
                         list = list.child(
                             div()
@@ -2003,7 +2018,7 @@ impl StudioApp {
                                                     p.text_dim
                                                 })
                                                 .whitespace_nowrap()
-                                                .child(format!("#{} {}{}", idx + 1, mode_lbl, angle_lbl)),
+                                                .child(format!("#{} {}", idx + 1, mode_lbl)),
                                         )
                                         .child(
                                             div()
@@ -2011,7 +2026,7 @@ impl StudioApp {
                                                 .text_size(px(9.5))
                                                 .text_color(p.text_dim)
                                                 .whitespace_nowrap()
-                                                .child(size_lbl),
+                                                .child(meta_lbl),
                                         ),
                                 )
                                 .child(
@@ -2109,9 +2124,74 @@ impl StudioApp {
 
                         let strength_pct =
                             ((r.strength.clamp(4, 36) - 4) as f32 / 32.0).clamp(0.0, 1.0);
+                        let opacity_pct =
+                            (((r.opacity.clamp(0.05, 1.0) - 0.05) / 0.95) as f32).clamp(0.0, 1.0);
+                        let feather_pct = ((r.feather.min(40)) as f32 / 40.0).clamp(0.0, 1.0);
                         let angle_pct =
                             (((r.angle.clamp(-180.0, 180.0) + 180.0) / 360.0) as f32)
                                 .clamp(0.0, 1.0);
+
+                        // 4-way Style selector (Gaussian | Mosaic | Box | Solid)
+                        let mut mode_row = div()
+                            .w_full()
+                            .p(px(2.0))
+                            .rounded(px(7.0))
+                            .bg(p.bg_segmented)
+                            .border_1()
+                            .border_color(p.border)
+                            .grid()
+                            .grid_cols(4)
+                            .gap(px(2.0));
+                        for mode_opt in BlurMode::ALL {
+                            mode_row = mode_row.child(
+                                studio_segment_item(
+                                    SharedString::from(format!("blur-mode-{}", mode_opt.label())),
+                                    mode_opt.label(),
+                                    r.mode == mode_opt,
+                                    self.running,
+                                    p,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.running {
+                                        if let Some(m) = this.blur_regions.get_mut(sel_idx) {
+                                            m.mode = mode_opt;
+                                            cx.notify();
+                                        }
+                                    }
+                                })),
+                            );
+                        }
+
+                        // 3-way Shape selector (Rect | Rounded | Ellipse)
+                        let mut shape_row = div()
+                            .w_full()
+                            .p(px(2.0))
+                            .rounded(px(7.0))
+                            .bg(p.bg_segmented)
+                            .border_1()
+                            .border_color(p.border)
+                            .grid()
+                            .grid_cols(3)
+                            .gap(px(2.0));
+                        for shape_opt in BlurShape::ALL {
+                            shape_row = shape_row.child(
+                                studio_segment_item(
+                                    SharedString::from(format!("blur-shape-{}", shape_opt.label())),
+                                    shape_opt.label(),
+                                    r.shape == shape_opt,
+                                    self.running,
+                                    p,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.running {
+                                        if let Some(m) = this.blur_regions.get_mut(sel_idx) {
+                                            m.shape = shape_opt;
+                                            cx.notify();
+                                        }
+                                    }
+                                })),
+                            );
+                        }
 
                         let mut detail = div()
                             .p(px(8.0))
@@ -2122,60 +2202,61 @@ impl StudioApp {
                             .flex()
                             .flex_col()
                             .gap(px(8.0))
-                            // Mode toggle (Gaussian Blur | Solid Bar)
-                            .child(
-                                div()
-                                    .w_full()
-                                    .p(px(2.0))
-                                    .rounded(px(7.0))
-                                    .bg(p.bg_segmented)
-                                    .border_1()
-                                    .border_color(p.border)
-                                    .grid()
-                                    .grid_cols(2)
-                                    .gap(px(2.0))
-                                    .child(
-                                        studio_segment_item(
-                                            "blur-mode-blur",
-                                            "Gaussian Blur",
-                                            r.mode == BlurMode::Blur,
-                                            self.running,
-                                            p,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if !this.running {
-                                                if let Some(m) = this.blur_regions.get_mut(sel_idx)
-                                                {
-                                                    m.mode = BlurMode::Blur;
-                                                    cx.notify();
-                                                }
-                                            }
-                                        })),
-                                    )
-                                    .child(
-                                        studio_segment_item(
-                                            "blur-mode-solid",
-                                            "Solid Bar",
-                                            r.mode == BlurMode::Solid,
-                                            self.running,
-                                            p,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if !this.running {
-                                                if let Some(m) = this.blur_regions.get_mut(sel_idx)
-                                                {
-                                                    m.mode = BlurMode::Solid;
-                                                    cx.notify();
-                                                }
-                                            }
-                                        })),
-                                    ),
-                            )
-                            // Presets
-                            .child(presets_row);
+                            .child(mode_row)
+                            .child(shape_row);
 
-                        // Blur Strength slider (Blur mode only)
-                        if r.mode == BlurMode::Blur {
+                        // Solid Cover color swatches (only in Solid mode)
+                        if r.mode == BlurMode::Solid {
+                            let mut swatches = div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(p.text_muted)
+                                        .child("Fill Color"),
+                                );
+                            let mut palette_row = div().flex().items_center().gap(px(5.0));
+                            for &(cname, chex) in BLUR_SOLID_COLORS {
+                                let is_cur = r.color.0 == chex;
+                                palette_row = palette_row.child(with_tooltip(
+                                    div()
+                                        .id(SharedString::from(format!("blur-col-{chex:06x}")))
+                                        .size(px(18.0))
+                                        .rounded(px(999.0))
+                                        .bg(rgb(chex))
+                                        .border_2()
+                                        .border_color(if is_cur {
+                                            p.primary
+                                        } else {
+                                            p.border_bright
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.running {
+                                                if let Some(m) = this.blur_regions.get_mut(sel_idx)
+                                                {
+                                                    m.color = BlurColor(chex);
+                                                    cx.notify();
+                                                }
+                                            }
+                                        })),
+                                    cname,
+                                ));
+                            }
+                            swatches = swatches.child(palette_row);
+                            detail = detail.child(swatches);
+                        }
+
+                        // Strength / Pixel Size slider (Gaussian, Mosaic, Box modes)
+                        if r.mode != BlurMode::Solid {
+                            let str_label = match r.mode {
+                                BlurMode::Mosaic => "Pixel Size",
+                                BlurMode::Box => "Box Radius",
+                                _ => "Blur Strength",
+                            };
                             detail = detail.child(
                                 div()
                                     .flex()
@@ -2190,7 +2271,7 @@ impl StudioApp {
                                                 div()
                                                     .text_size(px(11.0))
                                                     .text_color(p.text_muted)
-                                                    .child("Blur Strength"),
+                                                    .child(str_label),
                                             )
                                             .child(
                                                 div()
@@ -2290,6 +2371,242 @@ impl StudioApp {
                                     ),
                             );
                         }
+
+                        // Opacity slider (5%–100%, applies to ALL styles)
+                        detail = detail.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(p.text_muted)
+                                                .child("Opacity"),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(MONO_FONT_FAMILY)
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.text_main)
+                                                .child(format!(
+                                                    "{}%",
+                                                    (r.opacity * 100.0).round() as u32
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("blur-opacity-slider")
+                                        .h(px(16.0))
+                                        .w_full()
+                                        .px(px(6.0))
+                                        .flex()
+                                        .items_center()
+                                        .when(!self.running, |d| d.cursor_pointer())
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                if this.running {
+                                                    return;
+                                                }
+                                                let b = this.blur_opacity_slider_bounds;
+                                                let w = f32::from(b.size.width).max(1.0);
+                                                let rel = ((f32::from(
+                                                    ev.position.x - b.origin.x,
+                                                )) / w)
+                                                    .clamp(0.0, 1.0)
+                                                    as f64;
+                                                let next = ((0.05 + rel * 0.95) * 100.0)
+                                                    .round()
+                                                    .clamp(5.0, 100.0)
+                                                    / 100.0;
+                                                if let Some(m) = this.blur_regions.get_mut(sel_idx)
+                                                {
+                                                    m.opacity = next;
+                                                }
+                                                this.timeline_drag = Some(
+                                                    TimelineDragKind::BlurOpacitySlider {
+                                                        idx: sel_idx,
+                                                    },
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .w_full()
+                                                .h(px(4.0))
+                                                .rounded(px(999.0))
+                                                .bg(p.border_bright)
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(relative(opacity_pct))
+                                                        .rounded(px(999.0))
+                                                        .bg(p.primary),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(-4.0))
+                                                        .left(relative(opacity_pct))
+                                                        .ml(px(-6.0))
+                                                        .size(px(12.0))
+                                                        .rounded(px(999.0))
+                                                        .bg(p.text_main)
+                                                        .border_1()
+                                                        .border_color(p.bg_root),
+                                                )
+                                                .child(
+                                                    canvas(
+                                                        {
+                                                            let entity = cx.entity().downgrade();
+                                                            move |bounds, _window, cx| {
+                                                                if let Some(app) = entity.upgrade()
+                                                                {
+                                                                    app.update(cx, |this, _| {
+                                                                        this.blur_opacity_slider_bounds = bounds;
+                                                                    });
+                                                                }
+                                                            }
+                                                        },
+                                                        |_, _, _, _| {},
+                                                    )
+                                                    .absolute()
+                                                    .inset_0(),
+                                                ),
+                                        ),
+                                ),
+                        );
+
+                        // Edge Feather slider (0–40 px soft edge blending)
+                        detail = detail.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(p.text_muted)
+                                                .child("Edge Feather"),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(MONO_FONT_FAMILY)
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if r.feather > 0 {
+                                                    p.primary
+                                                } else {
+                                                    p.text_main
+                                                })
+                                                .child(if r.feather == 0 {
+                                                    "Hard".to_string()
+                                                } else {
+                                                    format!("{} px", r.feather)
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("blur-feather-slider")
+                                        .h(px(16.0))
+                                        .w_full()
+                                        .px(px(6.0))
+                                        .flex()
+                                        .items_center()
+                                        .when(!self.running, |d| d.cursor_pointer())
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                if this.running {
+                                                    return;
+                                                }
+                                                let b = this.blur_feather_slider_bounds;
+                                                let w = f32::from(b.size.width).max(1.0);
+                                                let rel = ((f32::from(
+                                                    ev.position.x - b.origin.x,
+                                                )) / w)
+                                                    .clamp(0.0, 1.0)
+                                                    as f64;
+                                                let next = (rel * 40.0).round().clamp(0.0, 40.0)
+                                                    as u32;
+                                                if let Some(m) = this.blur_regions.get_mut(sel_idx)
+                                                {
+                                                    m.feather = next;
+                                                }
+                                                this.timeline_drag = Some(
+                                                    TimelineDragKind::BlurFeatherSlider {
+                                                        idx: sel_idx,
+                                                    },
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .w_full()
+                                                .h(px(4.0))
+                                                .rounded(px(999.0))
+                                                .bg(p.border_bright)
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(relative(feather_pct))
+                                                        .rounded(px(999.0))
+                                                        .bg(p.primary),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(-4.0))
+                                                        .left(relative(feather_pct))
+                                                        .ml(px(-6.0))
+                                                        .size(px(12.0))
+                                                        .rounded(px(999.0))
+                                                        .bg(p.text_main)
+                                                        .border_1()
+                                                        .border_color(p.bg_root),
+                                                )
+                                                .child(
+                                                    canvas(
+                                                        {
+                                                            let entity = cx.entity().downgrade();
+                                                            move |bounds, _window, cx| {
+                                                                if let Some(app) = entity.upgrade()
+                                                                {
+                                                                    app.update(cx, |this, _| {
+                                                                        this.blur_feather_slider_bounds = bounds;
+                                                                    });
+                                                                }
+                                                            }
+                                                        },
+                                                        |_, _, _, _| {},
+                                                    )
+                                                    .absolute()
+                                                    .inset_0(),
+                                                ),
+                                        ),
+                                ),
+                        );
+
+                        // Presets row
+                        detail = detail.child(presets_row);
 
                         // Rotation slider (-180°..+180°) + quick step buttons
                         detail = detail
@@ -2530,11 +2847,169 @@ impl StudioApp {
                                             ),
                                     ),
                             )
+                            // Invert Mask toggle (blur everything outside shape instead of inside)
+                            .child(inspector_toggle_row(
+                                "Invert Mask",
+                                "Blur outside shape (spotlight focus)",
+                                studio_toggle("tog-blur-invert", r.invert, self.running, p)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.running {
+                                            if let Some(m) = this.blur_regions.get_mut(sel_idx) {
+                                                m.invert = !m.invert;
+                                                cx.notify();
+                                            }
+                                        }
+                                    })),
+                                p,
+                            ))
+                            // Active Time Range (Optional In / Out window at playhead)
+                            .child({
+                                let has_time_window =
+                                    r.start_time.is_some() || r.end_time.is_some();
+                                let time_summary = match (r.start_time, r.end_time) {
+                                    (Some(s), Some(e)) => format!(
+                                        "{} → {}",
+                                        format_timecode_padded(s),
+                                        format_timecode_padded(e)
+                                    ),
+                                    (Some(s), None) => {
+                                        format!("{} → End", format_timecode_padded(s))
+                                    }
+                                    (None, Some(e)) => {
+                                        format!("0:00.0 → {}", format_timecode_padded(e))
+                                    }
+                                    (None, None) => "Full Video".to_string(),
+                                };
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(p.text_muted)
+                                                    .child("Active Time"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(MONO_FONT_FAMILY)
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if has_time_window {
+                                                        p.primary
+                                                    } else {
+                                                        p.text_dim
+                                                    })
+                                                    .child(time_summary),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .grid()
+                                            .grid_cols(3)
+                                            .gap(px(4.0))
+                                            .child(
+                                                studio_btn(
+                                                    "blur-time-in",
+                                                    "Set In",
+                                                    if r.start_time.is_some() {
+                                                        PillVariant::PrimaryGhost
+                                                    } else {
+                                                        PillVariant::Default
+                                                    },
+                                                    self.running,
+                                                    p,
+                                                )
+                                                .h(px(22.0))
+                                                .justify_center()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if !this.running {
+                                                        let t = (this.current_time.max(0.0) * 100.0)
+                                                            .round()
+                                                            / 100.0;
+                                                        if let Some(m) =
+                                                            this.blur_regions.get_mut(sel_idx)
+                                                        {
+                                                            m.start_time = Some(t);
+                                                            if m.end_time
+                                                                .map(|e| e <= t)
+                                                                .unwrap_or(false)
+                                                            {
+                                                                m.end_time = None;
+                                                            }
+                                                            cx.notify();
+                                                        }
+                                                    }
+                                                })),
+                                            )
+                                            .child(
+                                                studio_btn(
+                                                    "blur-time-out",
+                                                    "Set Out",
+                                                    if r.end_time.is_some() {
+                                                        PillVariant::PrimaryGhost
+                                                    } else {
+                                                        PillVariant::Default
+                                                    },
+                                                    self.running,
+                                                    p,
+                                                )
+                                                .h(px(22.0))
+                                                .justify_center()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if !this.running {
+                                                        let t = (this.current_time.max(0.0) * 100.0)
+                                                            .round()
+                                                            / 100.0;
+                                                        if let Some(m) =
+                                                            this.blur_regions.get_mut(sel_idx)
+                                                        {
+                                                            m.end_time = Some(t);
+                                                            if m.start_time
+                                                                .map(|s| s >= t)
+                                                                .unwrap_or(false)
+                                                            {
+                                                                m.start_time = None;
+                                                            }
+                                                            cx.notify();
+                                                        }
+                                                    }
+                                                })),
+                                            )
+                                            .child(
+                                                studio_btn(
+                                                    "blur-time-all",
+                                                    "Full",
+                                                    PillVariant::Subtle,
+                                                    self.running || !has_time_window,
+                                                    p,
+                                                )
+                                                .h(px(22.0))
+                                                .justify_center()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if !this.running {
+                                                        if let Some(m) =
+                                                            this.blur_regions.get_mut(sel_idx)
+                                                        {
+                                                            m.start_time = None;
+                                                            m.end_time = None;
+                                                            cx.notify();
+                                                        }
+                                                    }
+                                                })),
+                                            ),
+                                    )
+                            })
                             .child(
                                 div()
                                     .text_size(px(10.0))
                                     .text_color(p.text_dim)
-                                    .child("Drag mask on video to move · corners/edges resize (Shift: aspect) · top knob rotates (Shift: 15°, Alt: free)."),
+                                    .child("Drag mask on video to move · corners/edges resize (Shift: aspect) · top knob rotates (double-click: 0°)."),
                             );
 
                         section = section.child(detail);

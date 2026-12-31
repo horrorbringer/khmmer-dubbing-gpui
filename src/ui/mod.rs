@@ -146,6 +146,12 @@ pub enum TimelineDragKind {
     BlurStrengthSlider {
         idx: usize,
     },
+    BlurOpacitySlider {
+        idx: usize,
+    },
+    BlurFeatherSlider {
+        idx: usize,
+    },
     BlurAngleSlider {
         idx: usize,
     },
@@ -349,6 +355,8 @@ pub struct StudioApp {
     pub bg_slider_bounds: Bounds<Pixels>,
     pub dub_slider_bounds: Bounds<Pixels>,
     pub blur_strength_slider_bounds: Bounds<Pixels>,
+    pub blur_opacity_slider_bounds: Bounds<Pixels>,
+    pub blur_feather_slider_bounds: Bounds<Pixels>,
     pub blur_angle_slider_bounds: Bounds<Pixels>,
     pub timeline_scroll_handle: ScrollHandle,
 
@@ -738,6 +746,8 @@ impl StudioApp {
             bg_slider_bounds: Bounds::default(),
             dub_slider_bounds: Bounds::default(),
             blur_strength_slider_bounds: Bounds::default(),
+            blur_opacity_slider_bounds: Bounds::default(),
+            blur_feather_slider_bounds: Bounds::default(),
             blur_angle_slider_bounds: Bounds::default(),
             timeline_scroll_handle: ScrollHandle::new(),
             script_rev: 1,

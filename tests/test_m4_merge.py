@@ -291,7 +291,7 @@ def test_merge_real_ffmpeg_blur_and_solid_cover_region(tmp_path: Path) -> None:
     )
     assert out_solid.is_file() and out_solid.stat().st_size > 0
 
-    # Rotated blur + multiple masks together (angled watermark + bottom subtitle bar)
+    # Rotated elliptical mosaic + opacity + feather + invert + time window + rounded solid + box blur
     out_rot_multi = tmp_path / "out_rot_multi.mp4"
     merge.merge_dubbed_audio(
         video_path=video,
@@ -299,8 +299,46 @@ def test_merge_real_ffmpeg_blur_and_solid_cover_region(tmp_path: Path) -> None:
         output_video_path=out_rot_multi,
         bg_volume=0.0,
         blur_region=[
-            {"enabled": True, "x": 0.25, "y": 0.20, "w": 0.35, "h": 0.18, "angle": 25.0, "mode": "blur", "strength": 18},
-            {"enabled": True, "x": 0.05, "y": 0.78, "w": 0.90, "h": 0.16, "angle": -10.0, "mode": "solid"},
+            {
+                "enabled": True,
+                "x": 0.25,
+                "y": 0.20,
+                "w": 0.35,
+                "h": 0.18,
+                "angle": 25.0,
+                "mode": "mosaic",
+                "shape": "ellipse",
+                "strength": 14,
+                "opacity": 0.75,
+                "feather": 6,
+                "invert": True,
+                "start_time": 0.1,
+                "end_time": 0.8,
+            },
+            {
+                "enabled": True,
+                "x": 0.05,
+                "y": 0.78,
+                "w": 0.90,
+                "h": 0.16,
+                "angle": -10.0,
+                "mode": "solid",
+                "shape": "rounded",
+                "opacity": 0.65,
+                "color": "#0f172a",
+            },
+            {
+                "enabled": True,
+                "x": 0.68,
+                "y": 0.05,
+                "w": 0.26,
+                "h": 0.16,
+                "mode": "box",
+                "shape": "rect",
+                "strength": 12,
+                "opacity": 0.85,
+                "feather": 4,
+            },
         ],
     )
     assert out_rot_multi.is_file() and out_rot_multi.stat().st_size > 0

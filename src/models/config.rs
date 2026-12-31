@@ -486,6 +486,8 @@ impl SubtitlePosition {
 #[serde(rename_all = "lowercase")]
 pub enum BlurMode {
     Blur,
+    Mosaic,
+    Box,
     Solid,
 }
 
@@ -494,6 +496,102 @@ impl Default for BlurMode {
         Self::Blur
     }
 }
+
+impl BlurMode {
+    pub const ALL: [Self; 4] = [Self::Blur, Self::Mosaic, Self::Box, Self::Solid];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Blur => "Gaussian",
+            Self::Mosaic => "Mosaic",
+            Self::Box => "Box",
+            Self::Solid => "Solid",
+        }
+    }
+
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            Self::Blur => "BLUR",
+            Self::Mosaic => "MOSAIC",
+            Self::Box => "BOX",
+            Self::Solid => "SOLID",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BlurShape {
+    Rect,
+    Rounded,
+    Ellipse,
+}
+
+impl Default for BlurShape {
+    fn default() -> Self {
+        Self::Rect
+    }
+}
+
+impl BlurShape {
+    pub const ALL: [Self; 3] = [Self::Rect, Self::Rounded, Self::Ellipse];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rect => "Rect",
+            Self::Rounded => "Rounded",
+            Self::Ellipse => "Ellipse",
+        }
+    }
+}
+
+/// Copyable RGB hex color (`#RRGGBB`) used by `BlurMode::Solid`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlurColor(pub u32);
+
+impl Default for BlurColor {
+    fn default() -> Self {
+        Self(0x000000)
+    }
+}
+
+impl BlurColor {
+    pub fn to_hex(self) -> String {
+        format!("#{:06x}", self.0 & 0x00ff_ffff)
+    }
+
+    pub fn from_hex(s: &str) -> Self {
+        let trimmed = s.trim().trim_start_matches('#');
+        if trimmed.len() == 6 {
+            if let Ok(v) = u32::from_str_radix(trimmed, 16) {
+                return Self(v & 0x00ff_ffff);
+            }
+        }
+        Self::default()
+    }
+}
+
+impl Serialize for BlurColor {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for BlurColor {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Ok(Self::from_hex(&s))
+    }
+}
+
+pub const BLUR_SOLID_COLORS: &[(&str, u32)] = &[
+    ("Black", 0x000000),
+    ("Charcoal", 0x18181b),
+    ("Navy", 0x0f172a),
+    ("White", 0xffffff),
+    ("Crimson", 0xdc2626),
+    ("Amber", 0xeab308),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlurResizeHandle {
@@ -554,10 +652,35 @@ pub struct BlurRegion {
     pub mode: BlurMode,
     #[serde(default = "default_blur_strength")]
     pub strength: u32,
+    /// Mask opacity in `0.05..=1.0` (1.0 = full strength / solid).
+    #[serde(default = "default_blur_opacity")]
+    pub opacity: f64,
+    /// Mask shape (`rect`, `rounded`, `ellipse`).
+    #[serde(default)]
+    pub shape: BlurShape,
+    /// Soft edge feather radius in pixels (`0..=40`).
+    #[serde(default)]
+    pub feather: u32,
+    /// Blur everything OUTSIDE the mask shape instead of inside.
+    #[serde(default)]
+    pub invert: bool,
+    /// Solid fill color (`#RRGGBB`, used in `BlurMode::Solid`).
+    #[serde(default)]
+    pub color: BlurColor,
+    /// Optional start time in seconds (`None` = active from 0.0s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<f64>,
+    /// Optional end time in seconds (`None` = active until end of video).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<f64>,
 }
 
 fn default_blur_strength() -> u32 {
     16
+}
+
+fn default_blur_opacity() -> f64 {
+    1.0
 }
 
 impl Default for BlurRegion {
@@ -571,6 +694,13 @@ impl Default for BlurRegion {
             angle: 0.0,
             mode: BlurMode::Blur,
             strength: 16,
+            opacity: 1.0,
+            shape: BlurShape::Rect,
+            feather: 0,
+            invert: false,
+            color: BlurColor::default(),
+            start_time: None,
+            end_time: None,
         }
     }
 }
@@ -587,7 +717,42 @@ impl BlurRegion {
             angle: 0.0,
             mode: BlurMode::Blur,
             strength: 16,
+            opacity: 1.0,
+            shape: BlurShape::Rect,
+            feather: 0,
+            invert: false,
+            color: BlurColor::default(),
+            start_time: None,
+            end_time: None,
         }
+    }
+
+    pub fn from_rect(x: f64, y: f64, w: f64, h: f64) -> Self {
+        Self {
+            enabled: true,
+            x,
+            y,
+            w,
+            h,
+            ..Self::centered_default()
+        }
+    }
+
+    pub fn is_active_at(&self, time_sec: f64) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if let Some(s) = self.start_time {
+            if time_sec + 0.01 < s {
+                return false;
+            }
+        }
+        if let Some(e) = self.end_time {
+            if time_sec - 0.01 > e {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn center(&self) -> (f64, f64) {
@@ -714,7 +879,73 @@ pub fn blur_region_opposite_anchor_px(
     )
 }
 
-/// Exact point-in-rotated-rectangle test in screen pixel space.
+/// Compute screen-pixel outline polygon for `r.shape` (`Rect`, `Rounded`, or `Ellipse`)
+/// rotated by `r.angle`, expanded outward by `inflate_px` (useful for soft feather preview rings).
+pub fn blur_region_shape_points_px(
+    r: &BlurRegion,
+    vx: f32,
+    vy: f32,
+    vw: f32,
+    vh: f32,
+    inflate_px: f32,
+) -> Vec<(f32, f32)> {
+    let (cx_n, cy_n) = r.center();
+    let cx = vx + (cx_n as f32) * vw;
+    let cy = vy + (cy_n as f32) * vh;
+    let hw = ((r.w as f32) * vw * 0.5 + inflate_px).max(1.0);
+    let hh = ((r.h as f32) * vh * 0.5 + inflate_px).max(1.0);
+    let (ux, uy) = r.rotated_axes();
+    let to_screen = |lx: f32, ly: f32| -> (f32, f32) {
+        (
+            cx + lx * ux.0 + ly * uy.0,
+            cy + lx * ux.1 + ly * uy.1,
+        )
+    };
+
+    match r.shape {
+        BlurShape::Rect => vec![
+            to_screen(-hw, -hh),
+            to_screen(hw, -hh),
+            to_screen(hw, hh),
+            to_screen(-hw, hh),
+        ],
+        BlurShape::Ellipse => {
+            const STEPS: usize = 40;
+            let mut pts = Vec::with_capacity(STEPS);
+            for i in 0..STEPS {
+                let theta = (i as f32) * std::f32::consts::TAU / (STEPS as f32);
+                let (s, c) = theta.sin_cos();
+                pts.push(to_screen(hw * c, hh * s));
+            }
+            pts
+        }
+        BlurShape::Rounded => {
+            // Matches FFmpeg rounded-rect radius `min(W, H) * 0.22` == `min(hw, hh) * 0.44`
+            let rad = hw.min(hh) * 0.44;
+            let ix = (hw - rad).max(0.0);
+            let iy = (hh - rad).max(0.0);
+            const ARC_STEPS: usize = 6;
+            let corners = [
+                (ix, -iy, -std::f32::consts::FRAC_PI_2, 0.0_f32),
+                (ix, iy, 0.0_f32, std::f32::consts::FRAC_PI_2),
+                (-ix, iy, std::f32::consts::FRAC_PI_2, std::f32::consts::PI),
+                (-ix, -iy, std::f32::consts::PI, 1.5 * std::f32::consts::PI),
+            ];
+            let mut pts = Vec::with_capacity(corners.len() * (ARC_STEPS + 1));
+            for (acx, acy, a0, a1) in corners {
+                for step in 0..=ARC_STEPS {
+                    let t = (step as f32) / (ARC_STEPS as f32);
+                    let ang = a0 + (a1 - a0) * t;
+                    let (s, c) = ang.sin_cos();
+                    pts.push(to_screen(acx + rad * c, acy + rad * s));
+                }
+            }
+            pts
+        }
+    }
+}
+
+/// Exact point-in-rotated-shape test in screen pixel space (`Rect`, `Rounded`, or `Ellipse`).
 pub fn point_in_blur_region(
     px: f32,
     py: f32,
@@ -732,12 +963,28 @@ pub fn point_in_blur_region(
     let cy = vy + (cy_n as f32) * vh;
     let hw = (r.w as f32) * vw * 0.5;
     let hh = (r.h as f32) * vh * 0.5;
+    if hw <= 0.5 || hh <= 0.5 {
+        return false;
+    }
     let (ux, uy) = r.rotated_axes();
     let dx = px - cx;
     let dy = py - cy;
     let lx = dx * ux.0 + dy * ux.1;
     let ly = dx * uy.0 + dy * uy.1;
-    lx.abs() <= hw && ly.abs() <= hh
+    match r.shape {
+        BlurShape::Rect => lx.abs() <= hw && ly.abs() <= hh,
+        BlurShape::Ellipse => {
+            let nx = lx / hw;
+            let ny = ly / hh;
+            nx * nx + ny * ny <= 1.0
+        }
+        BlurShape::Rounded => {
+            let rad = hw.min(hh) * 0.44;
+            let qx = (lx.abs() - (hw - rad)).max(0.0);
+            let qy = (ly.abs() - (hh - rad)).max(0.0);
+            qx * qx + qy * qy <= rad * rad + 1e-3
+        }
+    }
 }
 
 /// Wrap any angle in degrees into `[-180.0, 180.0]`.
@@ -1192,19 +1439,46 @@ mod tests {
         // 1000x1000 video rect, 200x100 box centered at (500, 500) rotated 90° clockwise ->
         // visually becomes 100 wide x 200 tall!
         let r = BlurRegion {
-            enabled: true,
-            x: 0.4,
-            y: 0.45,
-            w: 0.2,
-            h: 0.1,
             angle: 90.0,
-            mode: BlurMode::Blur,
-            strength: 16,
+            ..BlurRegion::from_rect(0.4, 0.45, 0.2, 0.1)
         };
         // Point (500, 590) is 90px below center -> inside rotated 200px tall box!
         assert!(point_in_blur_region(500.0, 590.0, &r, 0.0, 0.0, 1000.0, 1000.0));
         // Point (590, 500) is 90px right of center -> outside rotated 100px wide box!
         assert!(!point_in_blur_region(590.0, 500.0, &r, 0.0, 0.0, 1000.0, 1000.0));
+
+        // Ellipse shape excludes far corner of bounding box, includes center & axis points
+        let ell = BlurRegion {
+            shape: BlurShape::Ellipse,
+            ..BlurRegion::from_rect(0.4, 0.4, 0.2, 0.2)
+        };
+        assert!(point_in_blur_region(500.0, 500.0, &ell, 0.0, 0.0, 1000.0, 1000.0));
+        assert!(!point_in_blur_region(405.0, 405.0, &ell, 0.0, 0.0, 1000.0, 1000.0));
+        assert_eq!(blur_region_shape_points_px(&ell, 0.0, 0.0, 1000.0, 1000.0, 0.0).len(), 40);
+
+        // Color & legacy JSON round-trip with defaults
+        let legacy: BlurRegion = serde_json::from_str(
+            r#"{"enabled":true,"x":0.1,"y":0.2,"w":0.3,"h":0.4,"mode":"blur","strength":16}"#,
+        )
+        .expect("legacy blur json should parse");
+        assert!((legacy.opacity - 1.0).abs() < 0.001);
+        assert_eq!(legacy.shape, BlurShape::Rect);
+        assert_eq!(legacy.feather, 0);
+        assert!(!legacy.invert);
+        assert_eq!(legacy.color, BlurColor(0x000000));
+        assert_eq!(BlurColor(0x0f172a).to_hex(), "#0f172a");
+        assert_eq!(BlurColor::from_hex("#0F172A"), BlurColor(0x0f172a));
+
+        // Active time range gating
+        let timed = BlurRegion {
+            start_time: Some(5.0),
+            end_time: Some(10.0),
+            ..BlurRegion::centered_default()
+        };
+        assert!(!timed.is_active_at(4.5));
+        assert!(timed.is_active_at(5.0));
+        assert!(timed.is_active_at(7.5));
+        assert!(!timed.is_active_at(10.5));
 
         // Dragging local Right handle (which points DOWN at 90° CW) down by +100px
         // should keep local Left midpoint (500, 400) pinned and grow w from 0.2 -> 0.3!

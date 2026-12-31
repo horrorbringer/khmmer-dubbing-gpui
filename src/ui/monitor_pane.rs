@@ -5,8 +5,8 @@ use gpui_kit::*;
 use crate::backend;
 use crate::models::{
     blur_region_corners_px, blur_region_handles_px, blur_region_opposite_anchor_px,
-    compute_video_content_rect, format_timecode_padded, point_in_blur_region, BlurMode, BlurRegion,
-    SubtitlePosition, SubtitleStyle,
+    blur_region_shape_points_px, compute_video_content_rect, format_timecode_padded,
+    point_in_blur_region, BlurMode, BlurRegion, BlurShape, SubtitlePosition, SubtitleStyle,
 };
 use crate::theme::{
     color_with_alpha, neutral_overlay, StudioPalette, StudioTokens, MONO_FONT_FAMILY,
@@ -635,16 +635,7 @@ impl StudioApp {
                     if this.blur_draw_mode && vw > 1.0 && vh > 1.0 {
                         let nx = ((mx - vx) / vw).clamp(0.0, 1.0) as f64;
                         let ny = ((my - vy) / vh).clamp(0.0, 1.0) as f64;
-                        let region = BlurRegion {
-                            enabled: true,
-                            x: nx,
-                            y: ny,
-                            w: 0.01,
-                            h: 0.01,
-                            angle: 0.0,
-                            mode: BlurMode::Blur,
-                            strength: 16,
-                        };
+                        let region = BlurRegion::from_rect(nx, ny, 0.01, 0.01);
                         this.blur_regions.push(region);
                         let idx = this.blur_regions.len() - 1;
                         this.selected_blur_idx = Some(idx);
@@ -733,9 +724,11 @@ impl StudioApp {
                     }
 
                     // 3. Hit-test inside any enabled blur mask (topmost first) -> select & drag move
+                    let now_t = this.current_time;
                     for idx in (0..this.blur_regions.len()).rev() {
                         let r = this.blur_regions[idx];
-                        if r.enabled && point_in_blur_region(mx, my, &r, vx, vy, vw, vh) {
+                        let visible = r.is_active_at(now_t) || this.selected_blur_idx == Some(idx);
+                        if r.enabled && visible && point_in_blur_region(mx, my, &r, vx, vy, vw, vh) {
                             this.selected_blur_idx = Some(idx);
                             this.tools_tab = crate::ui::ToolsTab::Video;
                             this.timeline_drag = Some(TimelineDragKind::BlurMove {
@@ -865,6 +858,7 @@ impl StudioApp {
         let nat_size = self.video_natural_size;
         let center_snap = self.blur_center_snap;
         let draw_mode_active = self.blur_draw_mode;
+        let current_t = self.current_time;
         let primary_color = p.primary;
 
         stage = stage.child(
@@ -941,97 +935,276 @@ impl StudioApp {
                     for idx in draw_order {
                         let r = blur_regions_snap[idx];
                         let is_selected = Some(idx) == selected_blur_idx;
+                        let in_time = r.is_active_at(current_t);
+                        if !in_time && !is_selected {
+                            continue;
+                        }
+
+                        let eff_op = (r.opacity as f32).clamp(0.05, 1.0)
+                            * if in_time { 1.0 } else { 0.24 };
+
+                        let shape_pts_raw = blur_region_shape_points_px(&r, vx, vy, vw, vh, 0.0);
+                        let shape_pts: Vec<Point<Pixels>> = shape_pts_raw
+                            .iter()
+                            .map(|&(px_x, px_y)| point(px(px_x), px(px_y)))
+                            .collect();
                         let corners = blur_region_corners_px(&r, vx, vy, vw, vh);
-                        let pts = [
+                        let rect_pts = [
                             point(px(corners[0].0), px(corners[0].1)),
                             point(px(corners[1].0), px(corners[1].1)),
                             point(px(corners[2].0), px(corners[2].1)),
                             point(px(corners[3].0), px(corners[3].1)),
                         ];
 
-                        // 1. Mask interior fill
-                        let mut fill_pb = PathBuilder::fill();
-                        fill_pb.add_polygon(&pts, true);
-                        if let Ok(path) = fill_pb.build() {
-                            let fill_col = match r.mode {
-                                BlurMode::Blur => color_with_alpha(0x0b1220, 0.44),
-                                BlurMode::Solid => color_with_alpha(0x000000, 0.92),
-                            };
-                            window.paint_path(path, fill_col);
+                        // Optional soft outer feather preview rings
+                        if r.feather > 0 && !r.invert {
+                            let feather_px = (r.feather as f32 * 0.65).min(24.0);
+                            for (scale, ring_alpha) in [(1.0_f32, 0.14_f32), (0.5_f32, 0.22_f32)] {
+                                let ring_pts: Vec<Point<Pixels>> = blur_region_shape_points_px(
+                                    &r,
+                                    vx,
+                                    vy,
+                                    vw,
+                                    vh,
+                                    feather_px * scale,
+                                )
+                                .into_iter()
+                                .map(|(x, y)| point(px(x), px(y)))
+                                .collect();
+                                let mut ring_pb = PathBuilder::fill();
+                                ring_pb.add_polygon(&ring_pts, true);
+                                if let Ok(path) = ring_pb.build() {
+                                    let tint = if r.mode == BlurMode::Solid {
+                                        r.color.0
+                                    } else {
+                                        0x0b1220
+                                    };
+                                    window.paint_path(
+                                        path,
+                                        color_with_alpha(tint, ring_alpha * eff_op),
+                                    );
+                                }
+                            }
                         }
 
-                        // 2. Frosted diagonal sheen + clipped lattice inside Blur mode
-                        if r.mode == BlurMode::Blur {
-                            let mut sheen_pb = PathBuilder::fill();
-                            sheen_pb.add_polygon(&pts, true);
-                            if let Ok(path) = sheen_pb.build() {
-                                window.paint_path(path, color_with_alpha(0xffffff, 0.12));
+                        if r.invert {
+                            // Inverted mask: highlight the video border (outside gets blurred) and keep inside clear
+                            let mut inv_frame = PathBuilder::stroke(px(3.0))
+                                .dash_array(&[px(8.0), px(4.0)]);
+                            inv_frame.add_polygon(
+                                &[
+                                    point(px(vx + 2.0), px(vy + 2.0)),
+                                    point(px(vx + vw - 2.0), px(vy + 2.0)),
+                                    point(px(vx + vw - 2.0), px(vy + vh - 2.0)),
+                                    point(px(vx + 2.0), px(vy + vh - 2.0)),
+                                ],
+                                true,
+                            );
+                            if let Ok(path) = inv_frame.build() {
+                                window.paint_path(
+                                    path,
+                                    color_with_alpha(0x38bdf8, 0.55 * eff_op),
+                                );
+                            }
+                            let mut inner_tint = PathBuilder::fill();
+                            inner_tint.add_polygon(&shape_pts, true);
+                            if let Ok(path) = inner_tint.build() {
+                                window.paint_path(
+                                    path,
+                                    color_with_alpha(0x38bdf8, 0.08 * eff_op),
+                                );
+                            }
+                        } else {
+                            // 1. Interior fill scaled by live Opacity & Style
+                            let mut fill_pb = PathBuilder::fill();
+                            fill_pb.add_polygon(&shape_pts, true);
+                            if let Ok(path) = fill_pb.build() {
+                                let fill_col = match r.mode {
+                                    BlurMode::Blur => color_with_alpha(0x0b1220, 0.44 * eff_op),
+                                    BlurMode::Box => color_with_alpha(0x111827, 0.58 * eff_op),
+                                    BlurMode::Mosaic => color_with_alpha(0x0f172a, 0.36 * eff_op),
+                                    BlurMode::Solid => color_with_alpha(r.color.0, eff_op),
+                                };
+                                window.paint_path(path, fill_col);
                             }
 
+                            // 2. Style-specific texture overlay inside the rotated shape
                             let (cx_n, cy_n) = r.center();
                             let cx_p = vx + (cx_n as f32) * vw;
                             let cy_p = vy + (cy_n as f32) * vh;
                             let hw = (r.w as f32) * vw * 0.5;
                             let hh = (r.h as f32) * vh * 0.5;
                             let (ux, uy) = r.rotated_axes();
-                            let span = hw + hh;
-                            if hw > 6.0 && hh > 6.0 && span > 12.0 {
-                                let step = (span / 10.0).clamp(10.0, 22.0);
-                                let mut hatch = PathBuilder::stroke(px(1.0));
-                                let mut c = -span + step;
-                                let mut drew_any = false;
-                                while c < span - 1.0 {
-                                    let lx0 = (-hw).max(c - hh);
-                                    let lx1 = hw.min(c + hh);
-                                    if lx1 > lx0 + 1.5 {
-                                        let ly0 = c - lx0;
-                                        let ly1 = c - lx1;
-                                        let ax = cx_p + lx0 * ux.0 + ly0 * uy.0;
-                                        let ay = cy_p + lx0 * ux.1 + ly0 * uy.1;
-                                        let bx = cx_p + lx1 * ux.0 + ly1 * uy.0;
-                                        let by = cy_p + lx1 * ux.1 + ly1 * uy.1;
-                                        hatch.move_to(point(px(ax), px(ay)));
-                                        hatch.line_to(point(px(bx), px(by)));
-                                        drew_any = true;
+
+                            match r.mode {
+                                BlurMode::Blur | BlurMode::Box => {
+                                    let sheen_alpha = if r.mode == BlurMode::Box {
+                                        0.18 * eff_op
+                                    } else {
+                                        0.13 * eff_op
+                                    };
+                                    let mut sheen_pb = PathBuilder::fill();
+                                    sheen_pb.add_polygon(&shape_pts, true);
+                                    if let Ok(path) = sheen_pb.build() {
+                                        window.paint_path(
+                                            path,
+                                            color_with_alpha(0xffffff, sheen_alpha),
+                                        );
                                     }
-                                    c += step;
-                                }
-                                if drew_any {
-                                    if let Ok(path) = hatch.build() {
-                                        window.paint_path(path, color_with_alpha(0xffffff, 0.14));
+
+                                    // Clipped diagonal frosted lines (cleanly clipped to Rect/Rounded/Ellipse)
+                                    let span = hw + hh;
+                                    if hw > 6.0 && hh > 6.0 && span > 12.0 {
+                                        let step = (span / 10.0).clamp(10.0, 22.0);
+                                        let mut hatch = PathBuilder::stroke(px(1.0));
+                                        let mut c = -span + step;
+                                        let mut drew_any = false;
+                                        while c < span - 1.0 {
+                                            let lx0 = (-hw).max(c - hh);
+                                            let lx1 = hw.min(c + hh);
+                                            if lx1 > lx0 + 1.5 {
+                                                // For Ellipse, solve exact intersection with (lx/hw)^2 + ((c-lx)/hh)^2 <= 1
+                                                let (s0, s1) = if r.shape == BlurShape::Ellipse {
+                                                    let a_q =
+                                                        1.0 / (hw * hw) + 1.0 / (hh * hh);
+                                                    let b_q = -2.0 * c / (hh * hh);
+                                                    let c_q = (c * c) / (hh * hh) - 1.0;
+                                                    let disc = b_q * b_q - 4.0 * a_q * c_q;
+                                                    if disc <= 0.0 {
+                                                        (0.0, 0.0)
+                                                    } else {
+                                                        let sq = disc.sqrt();
+                                                        (
+                                                            ((-b_q - sq) / (2.0 * a_q)).max(lx0),
+                                                            ((-b_q + sq) / (2.0 * a_q)).min(lx1),
+                                                        )
+                                                    }
+                                                } else {
+                                                    (lx0, lx1)
+                                                };
+                                                if s1 > s0 + 1.5 {
+                                                    let ly0 = c - s0;
+                                                    let ly1 = c - s1;
+                                                    let ax = cx_p + s0 * ux.0 + ly0 * uy.0;
+                                                    let ay = cy_p + s0 * ux.1 + ly0 * uy.1;
+                                                    let bx = cx_p + s1 * ux.0 + ly1 * uy.0;
+                                                    let by = cy_p + s1 * ux.1 + ly1 * uy.1;
+                                                    hatch.move_to(point(px(ax), px(ay)));
+                                                    hatch.line_to(point(px(bx), px(by)));
+                                                    drew_any = true;
+                                                }
+                                            }
+                                            c += step;
+                                        }
+                                        if drew_any {
+                                            if let Ok(path) = hatch.build() {
+                                                window.paint_path(
+                                                    path,
+                                                    color_with_alpha(0xffffff, 0.16 * eff_op),
+                                                );
+                                            }
+                                        }
                                     }
                                 }
+                                BlurMode::Mosaic => {
+                                    // Crisp rotated mosaic pixel-block checkerboard preview
+                                    let min_cell = ((hw * 2.0).max(hh * 2.0) / 14.0).max(7.0);
+                                    let cell = (r.strength as f32 * 0.85).max(min_cell).min(30.0);
+                                    let cols = ((hw * 2.0) / cell).ceil() as i32;
+                                    let rows = ((hh * 2.0) / cell).ceil() as i32;
+                                    for gy in 0..rows.min(18) {
+                                        for gx in 0..cols.min(18) {
+                                            if (gx + gy) % 2 != 0 {
+                                                continue;
+                                            }
+                                            let x0 = -hw + (gx as f32) * cell;
+                                            let y0 = -hh + (gy as f32) * cell;
+                                            let x1 = (x0 + cell).min(hw);
+                                            let y1 = (y0 + cell).min(hh);
+                                            let mx_l = (x0 + x1) * 0.5;
+                                            let my_l = (y0 + y1) * 0.5;
+                                            let inside = match r.shape {
+                                                BlurShape::Rect => true,
+                                                BlurShape::Ellipse => {
+                                                    (mx_l / hw).powi(2) + (my_l / hh).powi(2)
+                                                        <= 0.96
+                                                }
+                                                BlurShape::Rounded => {
+                                                    let rad = hw.min(hh) * 0.44;
+                                                    let qx = (mx_l.abs() - (hw - rad)).max(0.0);
+                                                    let qy = (my_l.abs() - (hh - rad)).max(0.0);
+                                                    qx * qx + qy * qy <= rad * rad
+                                                }
+                                            };
+                                            if !inside {
+                                                continue;
+                                            }
+                                            let tp = |lx: f32, ly: f32| {
+                                                point(
+                                                    px(cx_p + lx * ux.0 + ly * uy.0),
+                                                    px(cy_p + lx * ux.1 + ly * uy.1),
+                                                )
+                                            };
+                                            let mut tile = PathBuilder::fill();
+                                            tile.add_polygon(
+                                                &[tp(x0, y0), tp(x1, y0), tp(x1, y1), tp(x0, y1)],
+                                                true,
+                                            );
+                                            if let Ok(path) = tile.build() {
+                                                window.paint_path(
+                                                    path,
+                                                    color_with_alpha(0xffffff, 0.22 * eff_op),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                BlurMode::Solid => {}
                             }
                         }
 
-                        // 3. Outer contrast halo + crisp polygon border
-                        let mut halo_pb = PathBuilder::stroke(px(if is_selected { 3.0 } else { 2.2 }));
-                        halo_pb.add_polygon(&pts, true);
+                        // 3. Outer contrast halo + crisp shape border
+                        let mut halo_pb =
+                            PathBuilder::stroke(px(if is_selected { 3.0 } else { 2.2 }));
+                        halo_pb.add_polygon(&shape_pts, true);
                         if let Ok(path) = halo_pb.build() {
                             window.paint_path(path, color_with_alpha(0x000000, 0.55));
                         }
 
-                        let mut border_pb = if is_selected {
+                        let mut border_pb = if is_selected && in_time {
                             PathBuilder::stroke(px(1.75))
                         } else {
                             PathBuilder::stroke(px(1.4)).dash_array(&[px(5.0), px(3.0)])
                         };
-                        border_pb.add_polygon(&pts, true);
+                        border_pb.add_polygon(&shape_pts, true);
                         if let Ok(path) = border_pb.build() {
                             let border_col = if is_selected {
-                                primary_color
+                                if in_time {
+                                    primary_color
+                                } else {
+                                    color_with_alpha(0x94a3b8, 0.85)
+                                }
                             } else {
                                 color_with_alpha(0xfab283, 0.90)
                             };
                             window.paint_path(path, border_col);
                         }
 
-                        // 4. Selected transform gizmo: rotation stem + knob + 8 resize handles
+                        // 4. Selected transform gizmo: subtle bounding box (for non-rect) + rotation knob + 8 handles
                         if is_selected {
+                            if r.shape != BlurShape::Rect {
+                                let mut bbox_pb = PathBuilder::stroke(px(1.0))
+                                    .dash_array(&[px(3.0), px(3.0)]);
+                                bbox_pb.add_polygon(&rect_pts, true);
+                                if let Ok(path) = bbox_pb.build() {
+                                    window.paint_path(path, color_with_alpha(0x60a5fa, 0.65));
+                                }
+                            }
+
                             let (handles, stem_base, rot_knob) =
                                 blur_region_handles_px(&r, vx, vy, vw, vh, sy);
 
-                            // Rotation stem line (dark shadow + primary stroke)
+                            // Rotation stem line
                             let mut stem_shadow = PathBuilder::stroke(px(3.0));
                             stem_shadow.move_to(point(px(stem_base.0), px(stem_base.1)));
                             stem_shadow.line_to(point(px(rot_knob.0), px(rot_knob.1)));
@@ -1045,7 +1218,7 @@ impl StudioApp {
                                 window.paint_path(path, primary_color);
                             }
 
-                            // Rotation knob (13px circular Cobalt knob with crisp white border + center dot)
+                            // Rotation knob
                             let r_rad = 6.5_f32;
                             window.paint_quad(PaintQuad {
                                 bounds: Bounds::new(
@@ -1070,7 +1243,7 @@ impl StudioApp {
                                 border_style: BorderStyle::Solid,
                             });
 
-                            // 8 Resize handles: corners = 9px white rounded-square, edges = 7.5px white circle
+                            // 8 Resize handles
                             for (h, hx, hy) in handles {
                                 let (half, radius, bw) = if h.is_corner() {
                                     (4.5_f32, 2.0_f32, 1.75_f32)
@@ -1097,7 +1270,7 @@ impl StudioApp {
             .inset_0(),
         );
 
-        // Live floating HUD pill near the selected blur mask (shows mode, strength, live angle & size)
+        // Live floating HUD pill near the selected blur mask
         if show_masks {
             if let Some(sel_idx) = self.selected_blur_idx {
                 if let Some(r) = self.blur_regions.get(sel_idx).copied().filter(|r| r.enabled) {
@@ -1113,7 +1286,7 @@ impl StudioApp {
                         let max_y = corners.iter().map(|c| c.1).fold(f32::NEG_INFINITY, f32::max);
                         let min_y = corners.iter().map(|c| c.1).fold(f32::INFINITY, f32::min);
 
-                        let local_x = (min_x - sx).clamp(6.0, (sw - 170.0).max(6.0));
+                        let local_x = (min_x - sx).clamp(6.0, (sw - 190.0).max(6.0));
                         let prefer_below = max_y - sy + 8.0;
                         let local_y = if prefer_below + 22.0 < sh {
                             prefer_below
@@ -1124,6 +1297,19 @@ impl StudioApp {
                         let hud_text = match &self.timeline_drag {
                             Some(TimelineDragKind::BlurRotate { .. }) => {
                                 format!("{:+.1}°  (Shift: 15° snap)", r.angle)
+                            }
+                            Some(TimelineDragKind::BlurOpacitySlider { .. }) => {
+                                format!("OPACITY {}%", (r.opacity * 100.0).round() as u32)
+                            }
+                            Some(TimelineDragKind::BlurFeatherSlider { .. }) => {
+                                if r.feather == 0 {
+                                    "FEATHER Hard".to_string()
+                                } else {
+                                    format!("FEATHER {} px", r.feather)
+                                }
+                            }
+                            Some(TimelineDragKind::BlurStrengthSlider { .. }) => {
+                                format!("{} {} px", r.mode.short_badge(), r.strength)
                             }
                             Some(TimelineDragKind::BlurResize { .. })
                             | Some(TimelineDragKind::BlurDraw { .. }) => {
@@ -1142,15 +1328,27 @@ impl StudioApp {
                                 }
                             }
                             _ => {
-                                let kind = match r.mode {
-                                    BlurMode::Blur => format!("BLUR {}", r.strength),
-                                    BlurMode::Solid => "SOLID".to_string(),
-                                };
-                                if r.angle.abs() >= 0.05 {
-                                    format!("#{} · {} · {:+.1}°", sel_idx + 1, kind, r.angle)
-                                } else {
-                                    format!("#{} · {}", sel_idx + 1, kind)
+                                let mut parts = vec![format!("#{}", sel_idx + 1)];
+                                match r.mode {
+                                    BlurMode::Solid => parts.push("SOLID".to_string()),
+                                    other => {
+                                        parts.push(format!("{} {}", other.short_badge(), r.strength))
+                                    }
                                 }
+                                let op_i = (r.opacity * 100.0).round() as u32;
+                                if op_i < 100 {
+                                    parts.push(format!("{op_i}%"));
+                                }
+                                if r.angle.abs() >= 0.05 {
+                                    parts.push(format!("{:+.1}°", r.angle));
+                                }
+                                if r.invert {
+                                    parts.push("INV".to_string());
+                                }
+                                if !r.is_active_at(current_t) {
+                                    parts.push("OUTSIDE TIME".to_string());
+                                }
+                                parts.join(" · ")
                             }
                         };
 

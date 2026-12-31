@@ -316,8 +316,22 @@ def build_audio_mix_cmd(
     return [*base, "-filter_complex", filter_complex, "-map", "[aout]", *pcm_args]
 
 
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def _blur_enable_clause(start_time: float | None, end_time: float | None) -> str:
+    """Return FFmpeg timeline ``:enable='...'`` clause for an optional [start, end] window."""
+    if start_time is not None and end_time is not None:
+        return f":enable='between(t,{start_time:.3f},{end_time:.3f})'"
+    if start_time is not None:
+        return f":enable='gte(t,{start_time:.3f})'"
+    if end_time is not None:
+        return f":enable='lte(t,{end_time:.3f})'"
+    return ""
+
+
 def normalize_blur_region(blur_region: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Validate and normalize a relative blur/solid mask region (0.0-1.0 coords + angle)."""
+    """Validate and normalize a relative blur/mosaic/box/solid mask region."""
     if not isinstance(blur_region, dict):
         return None
     if blur_region.get("enabled") is False:
@@ -348,13 +362,56 @@ def normalize_blur_region(blur_region: dict[str, Any] | None) -> dict[str, Any] 
         cy = max(0.0, min(1.0, raw_y + h * 0.5))
         x = cx - w * 0.5
         y = cy - h * 0.5
+
     mode = str(blur_region.get("mode") or "blur").strip().lower()
-    if mode not in {"blur", "solid"}:
+    if mode not in {"blur", "mosaic", "box", "solid"}:
         mode = "blur"
+
+    shape = str(blur_region.get("shape") or "rect").strip().lower()
+    if shape not in {"rect", "rounded", "ellipse"}:
+        shape = "rect"
+
     try:
         strength = max(4, min(36, int(round(float(blur_region.get("strength", 16))))))
     except (TypeError, ValueError):
         strength = 16
+
+    default_opacity = 0.92 if mode == "solid" else 1.0
+    raw_opacity = blur_region.get("opacity", default_opacity)
+    try:
+        opacity = max(0.05, min(1.0, float(default_opacity if raw_opacity is None else raw_opacity)))
+    except (TypeError, ValueError):
+        opacity = default_opacity
+
+    try:
+        feather = max(0, min(40, int(round(float(blur_region.get("feather", 0) or 0)))))
+    except (TypeError, ValueError):
+        feather = 0
+
+    invert = bool(blur_region.get("invert", False))
+
+    raw_color = str(blur_region.get("color") or "#000000").strip()
+    color = raw_color.lower() if _HEX_COLOR_RE.fullmatch(raw_color) else "#000000"
+
+    start_time: float | None = None
+    end_time: float | None = None
+    if blur_region.get("start_time") is not None:
+        try:
+            st = float(blur_region["start_time"])
+            if math.isfinite(st) and st >= 0.0:
+                start_time = round(st, 3)
+        except (TypeError, ValueError):
+            pass
+    if blur_region.get("end_time") is not None:
+        try:
+            et = float(blur_region["end_time"])
+            if math.isfinite(et) and et >= 0.0:
+                end_time = round(et, 3)
+        except (TypeError, ValueError):
+            pass
+    if start_time is not None and end_time is not None and end_time <= start_time:
+        end_time = None
+
     return {
         "x": round(x, 4),
         "y": round(y, 4),
@@ -362,7 +419,14 @@ def normalize_blur_region(blur_region: dict[str, Any] | None) -> dict[str, Any] 
         "h": round(h, 4),
         "angle": round(angle, 2),
         "mode": mode,
+        "shape": shape,
         "strength": strength,
+        "opacity": round(opacity, 3),
+        "feather": feather,
+        "invert": invert,
+        "color": color,
+        "start_time": start_time,
+        "end_time": end_time,
     }
 
 
@@ -393,88 +457,139 @@ def build_blur_region_filter_nodes(
     region: dict[str, Any],
     prefix: str = "mask",
 ) -> list[str]:
-    """Build FFmpeg filter_complex nodes that blur or cover a relative rectangle (with optional rotation)."""
+    """Build FFmpeg filter_complex nodes for blur/mosaic/box/solid masks with shape, rotation,
+    opacity, feathering, inversion, and optional [start_time, end_time] gating.
+    """
     x = float(region["x"])
     y = float(region["y"])
     w = float(region["w"])
     h = float(region["h"])
     angle = float(region.get("angle", 0.0) or 0.0)
     mode = str(region.get("mode") or "blur")
+    shape = str(region.get("shape") or "rect")
     strength = int(region.get("strength") or 16)
+    opacity = max(0.05, min(1.0, float(region.get("opacity", 0.92 if mode == "solid" else 1.0))))
+    feather = max(0, min(40, int(region.get("feather", 0) or 0)))
+    invert = bool(region.get("invert", False))
+    color = str(region.get("color") or "#000000")
+    if not _HEX_COLOR_RE.fullmatch(color):
+        color = "#000000"
+    enable_clause = _blur_enable_clause(region.get("start_time"), region.get("end_time"))
 
-    if abs(angle) >= 0.05:
-        cx = x + w * 0.5
-        cy = y + h * 0.5
-        ang_expr = f"{angle:.4f}*PI/180"
-        if mode == "solid":
-            main_lbl = f"[{prefix}_main]"
-            box_lbl = f"[{prefix}_boxsrc]"
-            rot_lbl = f"[{prefix}_rot]"
-            return [
-                f"{input_label}split=2{main_lbl}{box_lbl}",
-                (
-                    f"{box_lbl}crop="
-                    f"w=max(2\\,trunc(iw*{w:.4f}/2)*2):"
-                    f"h=max(2\\,trunc(ih*{h:.4f}/2)*2):"
-                    "x=0:y=0,format=rgba,"
-                    "drawbox=x=0:y=0:w=iw:h=ih:color=black@0.92:t=fill,"
-                    f"rotate={ang_expr}:ow=rotw({ang_expr}):oh=roth({ang_expr}):c=black@0{rot_lbl}"
-                ),
-                f"{main_lbl}{rot_lbl}overlay=x=W*{cx:.4f}-w/2:y=H*{cy:.4f}-h/2{output_label}",
-            ]
+    is_simple_rect = abs(angle) < 0.05 and shape == "rect" and feather == 0 and not invert
 
-        sigma = max(2.0, min(24.0, strength * 0.75))
-        main_lbl = f"[{prefix}_main]"
-        bsrc_lbl = f"[{prefix}_bsrc]"
-        csrc_lbl = f"[{prefix}_csrc]"
-        box_lbl = f"[{prefix}_boxsrc]"
-        blur_lbl = f"[{prefix}_blur]"
-        black_lbl = f"[{prefix}_black]"
-        rot_lbl = f"[{prefix}_rot]"
-        mask_lbl = f"[{prefix}_mask]"
-        fg_lbl = f"[{prefix}_fg]"
-        return [
-            f"{input_label}split=4{main_lbl}{bsrc_lbl}{csrc_lbl}{box_lbl}",
-            f"{bsrc_lbl}gblur=sigma={sigma:.1f},format=rgba{blur_lbl}",
-            f"{csrc_lbl}drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill,format=rgba{black_lbl}",
-            (
-                f"{box_lbl}crop="
-                f"w=max(2\\,trunc(iw*{w:.4f}/2)*2):"
-                f"h=max(2\\,trunc(ih*{h:.4f}/2)*2):"
-                "x=0:y=0,"
-                "drawbox=x=0:y=0:w=iw:h=ih:color=white@1:t=fill,format=rgba,"
-                f"rotate={ang_expr}:ow=rotw({ang_expr}):oh=roth({ang_expr}):c=black@0{rot_lbl}"
-            ),
-            f"{black_lbl}{rot_lbl}overlay=x=W*{cx:.4f}-w/2:y=H*{cy:.4f}-h/2,format=gray{mask_lbl}",
-            f"{blur_lbl}{mask_lbl}alphamerge{fg_lbl}",
-            f"{main_lbl}{fg_lbl}overlay=0:0{output_label}",
-        ]
-
-    if mode == "solid":
+    # Fast zero-overhead path 1: axis-aligned solid rectangle (supports any color, opacity, and time range)
+    if is_simple_rect and mode == "solid":
         return [
             (
                 f"{input_label}drawbox="
                 f"x=iw*{x:.4f}:y=ih*{y:.4f}:w=iw*{w:.4f}:h=ih*{h:.4f}:"
-                f"color=black@0.92:t=fill{output_label}"
+                f"color={color}@{opacity:.3f}:t=fill{enable_clause}{output_label}"
             )
         ]
 
-    # Gaussian blur (gblur) safely handles any strip height/resolution without boxblur radius errors.
-    sigma = max(2.0, min(24.0, strength * 0.75))
+    # Fast cropped path 2: axis-aligned opaque rectangular Gaussian blur (blurs only the cropped strip)
+    if is_simple_rect and mode == "blur" and opacity >= 0.995:
+        sigma = max(2.0, min(24.0, strength * 0.75))
+        main_lbl = f"[{prefix}_main]"
+        src_lbl = f"[{prefix}_src]"
+        blur_lbl = f"[{prefix}_blur]"
+        return [
+            f"{input_label}split=2{main_lbl}{src_lbl}",
+            (
+                f"{src_lbl}crop="
+                f"w=max(2\\,trunc(iw*{w:.4f}/2)*2):"
+                f"h=max(2\\,trunc(ih*{h:.4f}/2)*2):"
+                f"x=trunc(iw*{x:.4f}/2)*2:"
+                f"y=trunc(ih*{y:.4f}/2)*2,"
+                f"gblur=sigma={sigma:.1f}{blur_lbl}"
+            ),
+            (
+                f"{main_lbl}{blur_lbl}overlay="
+                f"x=trunc(W*{x:.4f}/2)*2:y=trunc(H*{y:.4f}/2)*2"
+                f"{enable_clause}{output_label}"
+            ),
+        ]
+
+    # Unified high-speed 1-frame static alpha-mask graph:
+    # Supports ANY combination of Gaussian/Mosaic/Box/Solid, Rect/Rounded/Ellipse,
+    # 360° rotation, opacity (5%-100%), feathered edges, inverted mask, and time window.
+    # Because the mask canvas uses trim=end_frame=1 + alphamerge=eof_action=repeat,
+    # shape SDF, rotation, and feathering are computed ONCE on frame 0 instead of per frame.
+    cx = x + w * 0.5
+    cy = y + h * 0.5
     main_lbl = f"[{prefix}_main]"
-    src_lbl = f"[{prefix}_src]"
-    blur_lbl = f"[{prefix}_blur]"
+    fxsrc_lbl = f"[{prefix}_fxsrc]"
+    csrc_lbl = f"[{prefix}_csrc]"
+    box_lbl = f"[{prefix}_boxsrc]"
+    fx_lbl = f"[{prefix}_fx]"
+    black_lbl = f"[{prefix}_black]"
+    shape_lbl = f"[{prefix}_shape]"
+    mask_lbl = f"[{prefix}_mask]"
+    fg_lbl = f"[{prefix}_fg]"
+
+    # 1. Effect layer [fx] in RGBA
+    if mode == "solid":
+        fx_chain = f"drawbox=x=0:y=0:w=iw:h=ih:color={color}@1:t=fill,format=rgba"
+    elif mode == "mosaic":
+        blk = max(4, min(64, strength))
+        fx_chain = f"pixelize=w={blk}:h={blk},format=rgba"
+    elif mode == "box":
+        rad = max(2, min(36, strength))
+        fx_chain = f"format=rgba,boxblur=lr='min({rad},min(w,h)/2-1)':lp=2"
+    else:
+        sigma = max(2.0, min(28.0, strength * 0.75))
+        fx_chain = f"gblur=sigma={sigma:.1f}:steps=2,format=rgba"
+
+    # 2. Single-frame cropped mask shape (white inside, black outside)
+    if shape == "ellipse":
+        shape_paint = (
+            "format=gray,"
+            "geq=lum='if(lte(pow((X-W/2)/(max(1,W/2)),2)+pow((Y-H/2)/(max(1,H/2)),2),1),255,0)',"
+            "format=rgba"
+        )
+    elif shape == "rounded":
+        shape_paint = (
+            "format=gray,"
+            "geq=lum='if(lte("
+            "pow(max(abs(X-W/2)-(W/2-min(W,H)*0.22),0),2)+"
+            "pow(max(abs(Y-H/2)-(H/2-min(W,H)*0.22),0),2),"
+            "pow(min(W,H)*0.22,2)),255,0)',"
+            "format=rgba"
+        )
+    else:
+        shape_paint = "drawbox=x=0:y=0:w=iw:h=ih:color=white@1:t=fill,format=rgba"
+
+    rot_suffix = ""
+    if abs(angle) >= 0.05:
+        ang_expr = f"{angle:.4f}*PI/180"
+        rot_suffix = f",rotate={ang_expr}:ow=rotw({ang_expr}):oh=roth({ang_expr}):c=black@0"
+
+    # 3. Full-frame grayscale mask post-processing: feather -> invert -> opacity
+    mask_post = ["format=gray"]
+    if feather > 0:
+        mask_post.append(f"gblur=sigma={feather}:steps=2")
+    if invert:
+        mask_post.append("negate")
+    if opacity < 0.999:
+        mask_post.append(f"lut=y='round(val*{opacity:.4f})'")
+
     return [
-        f"{input_label}split=2{main_lbl}{src_lbl}",
+        f"{input_label}split=4{main_lbl}{fxsrc_lbl}{csrc_lbl}{box_lbl}",
+        f"{fxsrc_lbl}{fx_chain}{fx_lbl}",
+        f"{csrc_lbl}trim=end_frame=1,setpts=PTS-STARTPTS,drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill,format=rgba{black_lbl}",
         (
-            f"{src_lbl}crop="
-            f"w=max(2\\,trunc(iw*{w:.4f}/2)*2):"
-            f"h=max(2\\,trunc(ih*{h:.4f}/2)*2):"
-            f"x=trunc(iw*{x:.4f}/2)*2:"
-            f"y=trunc(ih*{y:.4f}/2)*2,"
-            f"gblur=sigma={sigma:.1f}{blur_lbl}"
+            f"{box_lbl}trim=end_frame=1,setpts=PTS-STARTPTS,"
+            f"crop=w=max(2\\,trunc(iw*{w:.4f}/2)*2):h=max(2\\,trunc(ih*{h:.4f}/2)*2):x=0:y=0,"
+            f"{shape_paint}{rot_suffix}{shape_lbl}"
         ),
-        f"{main_lbl}{blur_lbl}overlay=x=trunc(W*{x:.4f}/2)*2:y=trunc(H*{y:.4f}/2)*2{output_label}",
+        (
+            f"{black_lbl}{shape_lbl}overlay="
+            f"x=round(W*{cx:.4f}-w/2):y=round(H*{cy:.4f}-h/2):format=auto,"
+            f"{','.join(mask_post)}{mask_lbl}"
+        ),
+        f"{fx_lbl}{mask_lbl}alphamerge=eof_action=repeat{fg_lbl}",
+        f"{main_lbl}{fg_lbl}overlay=0:0:shortest=0{enable_clause},format=yuv420p{output_label}",
     ]
 
 

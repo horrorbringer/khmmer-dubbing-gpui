@@ -13,9 +13,11 @@ import stat
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -137,9 +139,37 @@ def check_latest_release(
     }
 
 
+def _emit_progress(
+    progress_cb: Callable[[dict[str, Any]], None] | None,
+    *,
+    stage: str,
+    percent: float,
+    message: str,
+    downloaded: int = 0,
+    total: int = 0,
+    speed_bps: int = 0,
+) -> None:
+    if progress_cb is None:
+        return
+    try:
+        progress_cb(
+            {
+                "stage": stage,
+                "downloaded": int(max(0, downloaded)),
+                "total": int(max(0, total)),
+                "percent": round(max(0.0, min(100.0, float(percent))), 1),
+                "speed_bps": int(max(0, speed_bps)),
+                "message": message,
+            }
+        )
+    except Exception:
+        pass
+
+
 def download_update_archive(
     url: str,
     filename: str | None = None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> Path:
     """Stream a release archive or installer into temp storage and return local path."""
     if not url.startswith("https://"):
@@ -150,6 +180,38 @@ def download_update_archive(
     out_path = Path(tempfile.gettempdir()) / f"khmer_dub_studio_update_{safe_name}"
     tmp_part = out_path.with_name(f"{out_path.name}.part")
     headers = {"User-Agent": _USER_AGENT}
+    started = time.monotonic()
+    last_emit = 0.0
+    downloaded = 0
+    total = 0
+
+    def _report_chunk(force: bool = False) -> None:
+        nonlocal last_emit
+        if progress_cb is None:
+            return
+        now = time.monotonic()
+        if not force and (now - last_emit) < 0.12:
+            return
+        last_emit = now
+        elapsed = max(0.05, now - started)
+        speed = int(downloaded / elapsed)
+        pct = (downloaded / total * 100.0) if total > 0 else 0.0
+        _emit_progress(
+            progress_cb,
+            stage="download",
+            percent=pct,
+            message=f"Downloading {safe_name}…",
+            downloaded=downloaded,
+            total=total,
+            speed_bps=speed,
+        )
+
+    _emit_progress(
+        progress_cb,
+        stage="download",
+        percent=0.0,
+        message=f"Connecting to download {safe_name}…",
+    )
 
     try:
         import httpx
@@ -157,20 +219,39 @@ def download_update_archive(
         with httpx.stream("GET", url, headers=headers, timeout=180.0, follow_redirects=True) as resp:
             if resp.status_code >= 400:
                 raise RuntimeError(f"Failed to download update (HTTP {resp.status_code})")
+            raw_len = (getattr(resp, "headers", None) or {}).get("content-length")
+            if raw_len:
+                try:
+                    total = max(0, int(raw_len))
+                except ValueError:
+                    total = 0
             with tmp_part.open("wb") as fh:
                 for chunk in resp.iter_bytes(chunk_size=65536):
                     if chunk:
                         fh.write(chunk)
+                        downloaded += len(chunk)
+                        _report_chunk(force=False)
     except ImportError:
         req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=180.0) as resp:
+            raw_len = resp.headers.get("Content-Length") if getattr(resp, "headers", None) else None
+            if raw_len:
+                try:
+                    total = max(0, int(raw_len))
+                except ValueError:
+                    total = 0
             with tmp_part.open("wb") as fh:
                 while True:
                     chunk = resp.read(65536)
                     if not chunk:
                         break
                     fh.write(chunk)
+                    downloaded += len(chunk)
+                    _report_chunk(force=False)
 
+    if total == 0:
+        total = downloaded
+    _report_chunk(force=True)
     tmp_part.replace(out_path)
     return out_path
 
@@ -283,17 +364,40 @@ def apply_release_update(
     url: str,
     install_dir: str | Path,
     filename: str | None = None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Download and apply a release archive in-place without touching persistent runtime."""
     target_root = Path(install_dir).resolve()
     if not (target_root / "pipeline").is_dir():
         raise RuntimeError(f"Invalid install directory: {target_root}")
 
-    archive_path = download_update_archive(url=url, filename=filename)
+    if progress_cb is not None:
+        # Map download 0..100% into overall 0..72% so extract/install advance smoothly.
+        def _dl_cb(ev: dict[str, Any]) -> None:
+            raw_pct = float(ev.get("percent", 0.0))
+            _emit_progress(
+                progress_cb,
+                stage="download",
+                percent=raw_pct * 0.72,
+                message=str(ev.get("message") or "Downloading update…"),
+                downloaded=int(ev.get("downloaded", 0)),
+                total=int(ev.get("total", 0)),
+                speed_bps=int(ev.get("speed_bps", 0)),
+            )
+
+        archive_path = download_update_archive(url=url, filename=filename, progress_cb=_dl_cb)
+    else:
+        archive_path = download_update_archive(url=url, filename=filename)
     stage_dir = Path(tempfile.mkdtemp(prefix="khmer_dub_stage_"))
     updated_items: list[str] = []
 
     try:
+        _emit_progress(
+            progress_cb,
+            stage="extract",
+            percent=78.0,
+            message="Extracting release archive…",
+        )
         _safe_extract_archive(archive_path, stage_dir)
         release_root = _find_extracted_release_root(stage_dir)
 
@@ -301,6 +405,13 @@ def apply_release_update(
         src_bin = release_root / bin_name
         if not src_bin.is_file():
             raise RuntimeError(f"Downloaded archive is missing {bin_name}")
+
+        _emit_progress(
+            progress_cb,
+            stage="install",
+            percent=88.0,
+            message="Installing updated app & dubbing pipeline…",
+        )
 
         # 1. Replace pipeline/ cleanly via swap
         new_pipeline = target_root / ".pipeline.new"
@@ -361,6 +472,12 @@ def apply_release_update(
         _replace_executable(src_bin, dst_bin)
         updated_items.append(bin_name)
 
+        _emit_progress(
+            progress_cb,
+            stage="done",
+            percent=100.0,
+            message="Update installed — ready to restart",
+        )
         return {
             "ok": True,
             "install_dir": str(target_root),
@@ -395,6 +512,7 @@ def build_parser() -> argparse.ArgumentParser:
     apply_p.add_argument("--install-dir", required=True)
     apply_p.add_argument("--filename", default=None)
     apply_p.add_argument("--json", action="store_true")
+    apply_p.add_argument("--progress-json", action="store_true")
     return parser
 
 
@@ -417,10 +535,21 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "apply":
+        progress_cb = None
+        if getattr(args, "progress_json", False):
+            def _stderr_progress(ev: dict[str, Any]) -> None:
+                print(
+                    f"PROGRESS_JSON:{json.dumps(ev, ensure_ascii=False)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+            progress_cb = _stderr_progress
         result = apply_release_update(
             url=args.url,
             install_dir=args.install_dir,
             filename=args.filename,
+            progress_cb=progress_cb,
         )
         if args.json:
             print(json.dumps(result, ensure_ascii=False))

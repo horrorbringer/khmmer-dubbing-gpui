@@ -221,6 +221,23 @@ pub struct UpdateInfo {
     pub notes: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct UpdateProgress {
+    pub stage: String,
+    pub downloaded: u64,
+    pub total: u64,
+    pub percent: f32,
+    pub speed_bps: u64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleaseNoteLine {
+    Heading(String),
+    Bullet(String),
+    Text(String),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StagePayload {
     pub step: u32,
@@ -448,6 +465,59 @@ pub fn format_update_bytes(bytes: u64) -> String {
     format!("{bytes} B")
 }
 
+pub fn format_speed_bps(bps: u64) -> String {
+    if bps == 0 {
+        return String::new();
+    }
+    format!("{}/s", format_update_bytes(bps))
+}
+
+/// Convert raw GitHub release markdown notes into clean headings, bullets, and text lines.
+pub fn parse_release_notes_lines(raw: &str) -> Vec<ReleaseNoteLine> {
+    let mut out = Vec::new();
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("<!--")
+            || trimmed.starts_with("---")
+            || trimmed.starts_with("***")
+        {
+            continue;
+        }
+        let strip_md = |s: &str| -> String {
+            s.replace("**", "")
+                .replace("__", "")
+                .replace('`', "")
+                .trim()
+                .to_string()
+        };
+        if let Some(rest) = trimmed.strip_prefix("### ")
+            .or_else(|| trimmed.strip_prefix("## "))
+            .or_else(|| trimmed.strip_prefix("# "))
+        {
+            let clean = strip_md(rest);
+            if !clean.is_empty() {
+                out.push(ReleaseNoteLine::Heading(clean));
+            }
+        } else if let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("• "))
+        {
+            let clean = strip_md(rest);
+            if !clean.is_empty() {
+                out.push(ReleaseNoteLine::Bullet(clean));
+            }
+        } else {
+            let clean = strip_md(trimmed);
+            if !clean.is_empty() {
+                out.push(ReleaseNoteLine::Text(clean));
+            }
+        }
+    }
+    out
+}
+
 pub fn should_prompt_update_modal(info: Option<&UpdateInfo>, skipped_version: &str) -> bool {
     let Some(info) = info else { return false };
     if !info.update_available {
@@ -477,6 +547,23 @@ mod tests {
         let (td, tf) = parse_realtime_pipeline_log(tqdm_spam);
         assert_eq!(td.as_deref(), Some("Processing 142/161 (88%)…"));
         assert!((tf.unwrap() - (142.0 / 161.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn parses_release_notes_and_formats_speed() {
+        assert_eq!(format_speed_bps(0), "");
+        assert_eq!(format_speed_bps(5 * 1024 * 1024), "5.0 MB/s");
+        let lines = parse_release_notes_lines(
+            "## What's Changed\n- **Cleaner voice** with `48 kHz` AAC\n<!-- hidden -->\nEnjoy!",
+        );
+        assert_eq!(
+            lines,
+            vec![
+                ReleaseNoteLine::Heading("What's Changed".into()),
+                ReleaseNoteLine::Bullet("Cleaner voice with 48 kHz AAC".into()),
+                ReleaseNoteLine::Text("Enjoy!".into()),
+            ]
+        );
     }
 }
 

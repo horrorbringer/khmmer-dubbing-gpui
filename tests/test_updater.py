@@ -186,3 +186,42 @@ def test_select_platform_asset_prefers_windows_zip_over_setup_exe_for_in_place_u
     picked_arm = updater._select_platform_asset(assets, platform_tag="windows-arm64")
     assert picked_x64 is not None and picked_x64["name"].endswith("windows-x86_64.zip")
     assert picked_arm is not None and picked_arm["name"].endswith("windows-arm64.zip")
+
+
+def test_apply_release_update_emits_progress_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_dir = tmp_path / "installed_prog"
+    (install_dir / "pipeline").mkdir(parents=True)
+    (install_dir / "pipeline" / "run_all.py").write_text("old", encoding="utf-8")
+    bin_name = "khmer-dub-studio.exe" if updater.sys.platform.startswith("win") else "khmer-dub-studio"
+    (install_dir / bin_name).write_bytes(b"OLD")
+
+    src_stage = tmp_path / "stage_src" / "khmer-dub-studio-v0.3.11-linux-x86_64"
+    (src_stage / "pipeline").mkdir(parents=True)
+    (src_stage / "pipeline" / "run_all.py").write_text("new", encoding="utf-8")
+    (src_stage / bin_name).write_bytes(b"NEW")
+    archive_file = tmp_path / "update_prog.tar.gz"
+    with tarfile.open(archive_file, "w:gz") as tf:
+        tf.add(src_stage, arcname=src_stage.name)
+
+    def fake_download(url: str, filename: str | None = None, progress_cb=None) -> Path:
+        if progress_cb is not None:
+            progress_cb({"stage": "download", "downloaded": 500, "total": 1000, "percent": 50.0, "speed_bps": 1000, "message": "Downloading…"})
+            progress_cb({"stage": "download", "downloaded": 1000, "total": 1000, "percent": 100.0, "speed_bps": 1000, "message": "Downloading…"})
+        return archive_file
+
+    monkeypatch.setattr(updater, "download_update_archive", fake_download)
+    events: list[dict[str, object]] = []
+    res = updater.apply_release_update(
+        url="https://github.com/horrorbringer/khmmer-dubbing-gpui/releases/download/v0.3.11/update.tar.gz",
+        install_dir=install_dir,
+        progress_cb=events.append,
+    )
+    assert res["ok"] is True
+    stages = [e["stage"] for e in events]
+    assert "download" in stages
+    assert "extract" in stages
+    assert "install" in stages
+    assert stages[-1] == "done"
+    assert events[-1]["percent"] == 100.0

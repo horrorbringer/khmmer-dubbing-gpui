@@ -223,12 +223,16 @@ pub struct StudioApp {
     pub env_status: Option<EnvStatus>,
     pub setup_checking: bool,
     pub setup_installing: Option<String>,
+    pub setup_step: String,
+    pub setup_detail: String,
+    pub setup_show_logs: bool,
     pub setup_logs: Vec<String>,
     pub setup_error: String,
     pub setup_auto_prompted: bool,
     pub update_info: Option<UpdateInfo>,
     pub checking_update: bool,
     pub installing_update: bool,
+    pub update_progress: Option<UpdateProgress>,
     pub update_error: String,
     pub update_ready_exe: Option<String>,
     pub skipped_update_version: String,
@@ -612,12 +616,16 @@ impl StudioApp {
             env_status: None,
             setup_checking: false,
             setup_installing: None,
+            setup_step: String::new(),
+            setup_detail: String::new(),
+            setup_show_logs: false,
             setup_logs: Vec::new(),
             setup_error: String::new(),
             setup_auto_prompted: false,
             update_info: None,
             checking_update: false,
             installing_update: false,
+            update_progress: None,
             update_error: String::new(),
             update_ready_exe: None,
             skipped_update_version,
@@ -4268,7 +4276,10 @@ impl StudioApp {
             return;
         }
         self.setup_installing = Some("python".into());
+        self.setup_step = "venv".into();
+        self.setup_detail = "Preparing standalone Python 3.12 environment…".into();
         self.setup_error.clear();
+        self.setup_logs.clear();
         self.setup_logs
             .push("Starting Python environment & package installation…".into());
         cx.notify();
@@ -4283,14 +4294,27 @@ impl StudioApp {
         cx.spawn(async move |this, cx| {
             let mut task = Some(bg);
             loop {
+                let mut batch = Vec::new();
                 while let Ok(ev) = rx.try_recv() {
+                    batch.push(ev);
+                }
+                if !batch.is_empty() {
                     let _ = this.update(cx, |app, cx| {
-                        app.setup_logs.push(ev.message);
+                        for ev in batch {
+                            if !ev.step.is_empty() {
+                                app.setup_step = ev.step;
+                            }
+                            let cleaned = sanitize_pipeline_log_line(&ev.message);
+                            if !cleaned.is_empty() {
+                                app.setup_detail = cleaned.clone();
+                                app.setup_logs.push(cleaned);
+                            }
+                        }
                         cx.notify();
                     });
                 }
                 cx.background_executor()
-                    .timer(Duration::from_millis(100))
+                    .timer(Duration::from_millis(80))
                     .await;
                 if matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)) {
                     let res = task.take().unwrap().await;
@@ -4302,6 +4326,7 @@ impl StudioApp {
                                     && status.python_ok
                                     && status.ffmpeg_ok
                                     && status.ffprobe_ok;
+                                app.setup_step = "complete".into();
                                 app.env_status = Some(status);
                                 if ready {
                                     app.show_setup_wizard = false;
@@ -4313,7 +4338,10 @@ impl StudioApp {
                                     }
                                 }
                             }
-                            Err(e) => app.setup_error = e,
+                            Err(e) => {
+                                app.setup_error = e;
+                                app.setup_show_logs = true;
+                            }
                         }
                         cx.notify();
                     });
@@ -4329,7 +4357,10 @@ impl StudioApp {
             return;
         }
         self.setup_installing = Some("cuda".into());
+        self.setup_step = "cuda".into();
+        self.setup_detail = "Downloading PyTorch CUDA & ONNX GPU runtime…".into();
         self.setup_error.clear();
+        self.setup_logs.clear();
         self.setup_logs
             .push("Installing PyTorch CUDA runtime & onnxruntime-gpu…".into());
         cx.notify();
@@ -4344,22 +4375,41 @@ impl StudioApp {
         cx.spawn(async move |this, cx| {
             let mut task = Some(bg);
             loop {
+                let mut batch = Vec::new();
                 while let Ok(ev) = rx.try_recv() {
+                    batch.push(ev);
+                }
+                if !batch.is_empty() {
                     let _ = this.update(cx, |app, cx| {
-                        app.setup_logs.push(ev.message);
+                        for ev in batch {
+                            if !ev.step.is_empty() {
+                                app.setup_step = ev.step;
+                            }
+                            let cleaned = sanitize_pipeline_log_line(&ev.message);
+                            if !cleaned.is_empty() {
+                                app.setup_detail = cleaned.clone();
+                                app.setup_logs.push(cleaned);
+                            }
+                        }
                         cx.notify();
                     });
                 }
                 cx.background_executor()
-                    .timer(Duration::from_millis(100))
+                    .timer(Duration::from_millis(80))
                     .await;
                 if matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)) {
                     let res = task.take().unwrap().await;
                     let _ = this.update(cx, |app, cx| {
                         app.setup_installing = None;
                         match res {
-                            Ok(status) => app.env_status = Some(status),
-                            Err(e) => app.setup_error = e,
+                            Ok(status) => {
+                                app.setup_step = "complete".into();
+                                app.env_status = Some(status);
+                            }
+                            Err(e) => {
+                                app.setup_error = e;
+                                app.setup_show_logs = true;
+                            }
                         }
                         cx.notify();
                     });
@@ -4412,33 +4462,81 @@ impl StudioApp {
         self.installing_update = true;
         self.update_error.clear();
         self.update_ready_exe = None;
+        self.update_progress = Some(UpdateProgress {
+            stage: "download".into(),
+            downloaded: 0,
+            total: info.asset_size,
+            percent: 0.0,
+            speed_bps: 0,
+            message: format!("Connecting to download v{}…", info.latest_version),
+        });
         self.status_label = format!("Downloading update v{}…", info.latest_version);
         cx.notify();
 
         let dl_url = info.download_url.clone();
         let asset_name = info.asset_name.clone();
         let latest_ver = info.latest_version.clone();
+        let expected_total = info.asset_size;
+
+        let (tx, rx) = std::sync::mpsc::channel::<UpdateProgress>();
+        let bg = cx.background_executor().spawn(async move {
+            backend::apply_app_update_with_progress(&dl_url, &asset_name, move |ev| {
+                let _ = tx.send(ev);
+            })
+        });
+
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { backend::apply_app_update(&dl_url, &asset_name) })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                app.installing_update = false;
-                match res {
-                    Ok(exe_path) => {
-                        app.update_ready_exe = Some(exe_path);
-                        app.status_label = format!(
-                            "Update v{latest_ver} installed — click Restart Now to finish"
-                        );
-                    }
-                    Err(e) => {
-                        app.update_error = e;
-                        app.status_label = "Update failed".into();
-                    }
+            let mut task = Some(bg);
+            loop {
+                let mut latest_ev: Option<UpdateProgress> = None;
+                while let Ok(ev) = rx.try_recv() {
+                    latest_ev = Some(ev);
                 }
-                cx.notify();
-            });
+                if let Some(mut ev) = latest_ev {
+                    if ev.total == 0 && expected_total > 0 && ev.stage == "download" {
+                        ev.total = expected_total;
+                    }
+                    let pct_u = ev.percent.round().clamp(0.0, 100.0) as u32;
+                    let stage_msg = ev.message.clone();
+                    let _ = this.update(cx, |app, cx| {
+                        app.update_progress = Some(ev);
+                        app.status_label = format!("{stage_msg} ({pct_u}%)");
+                        cx.notify();
+                    });
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                if matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)) {
+                    let res = task.take().unwrap().await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.installing_update = false;
+                        match res {
+                            Ok(exe_path) => {
+                                app.update_progress = Some(UpdateProgress {
+                                    stage: "done".into(),
+                                    downloaded: expected_total,
+                                    total: expected_total,
+                                    percent: 100.0,
+                                    speed_bps: 0,
+                                    message: format!("v{latest_ver} installed — ready to restart"),
+                                });
+                                app.update_ready_exe = Some(exe_path);
+                                app.status_label = format!(
+                                    "Update v{latest_ver} installed — click Restart Now to finish"
+                                );
+                            }
+                            Err(e) => {
+                                app.update_progress = None;
+                                app.update_error = e;
+                                app.status_label = "Update failed".into();
+                            }
+                        }
+                        cx.notify();
+                    });
+                    break;
+                }
+            }
         })
         .detach();
     }

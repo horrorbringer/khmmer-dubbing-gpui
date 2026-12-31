@@ -6,8 +6,8 @@ use crate::assets::STUDIO_LOGO_MARK_PATH;
 use crate::models::{format_elapsed_sec, get_base_name, ThemeMode};
 use crate::theme::{StudioPalette, StudioTokens, MONO_FONT_FAMILY};
 use crate::ui::widgets::{
-    menu_row_icon, studio_btn, studio_btn_icon, studio_icon_btn_svg, studio_select, studio_tag,
-    toolbar_sep, with_tooltip, PillVariant,
+    menu_row_icon, studio_btn_icon, studio_icon_btn_svg, studio_select, studio_tag, toolbar_sep,
+    with_tooltip, PillVariant,
 };
 use crate::ui::{ActiveMenu, SettingsTab, StudioApp};
 
@@ -368,12 +368,41 @@ impl StudioApp {
                     .when(
                         self.update_info.as_ref().is_some_and(|u| u.update_available),
                         |d| {
+                            let ver = self
+                                .update_info
+                                .as_ref()
+                                .map(|u| u.latest_version.clone())
+                                .unwrap_or_default();
+                            let (icon, label, variant) = if self.update_ready_exe.is_some() {
+                                (
+                                    IconName::RefreshCw,
+                                    format!("Restart v{ver}"),
+                                    PillVariant::SuccessGhost,
+                                )
+                            } else if self.installing_update {
+                                let pct = self
+                                    .update_progress
+                                    .as_ref()
+                                    .map(|pr| pr.percent.round().clamp(0.0, 100.0) as u32)
+                                    .unwrap_or(0);
+                                (
+                                    IconName::LoaderCircle,
+                                    format!("Updating {pct}%"),
+                                    PillVariant::PrimaryGhost,
+                                )
+                            } else {
+                                (
+                                    IconName::Download,
+                                    format!("Update v{ver}"),
+                                    PillVariant::PrimaryGhost,
+                                )
+                            };
                             d.child(
                                 studio_btn_icon(
                                     "hdr-update-btn",
-                                    IconName::Download,
-                                    "Update",
-                                    PillVariant::PrimaryGhost,
+                                    icon,
+                                    label,
+                                    variant,
                                     false,
                                     p,
                                 )
@@ -471,9 +500,18 @@ impl StudioApp {
                                 .child(msg),
                         )
                         .child(
-                            studio_btn(
+                            studio_btn_icon(
                                 "banner-setup-wizard",
-                                "Setup Wizard",
+                                if self.setup_installing.is_some() {
+                                    IconName::LoaderCircle
+                                } else {
+                                    IconName::Download
+                                },
+                                if self.setup_installing.is_some() {
+                                    "View Download…"
+                                } else {
+                                    "Download Runtime"
+                                },
                                 PillVariant::PrimaryGhost,
                                 false,
                                 p,

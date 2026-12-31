@@ -46,6 +46,23 @@ pub fn studio_svg(icon: IconName, size_px: f32) -> Svg {
         .flex_shrink_0()
 }
 
+/// Render a smooth GPU-animated Lucide spinner icon tinted with `color`.
+pub fn studio_spinner(
+    id: impl Into<ElementId>,
+    size_px: f32,
+    color: Hsla,
+) -> AnyElement {
+    let spin_id: ElementId = id.into();
+    studio_svg(IconName::LoaderCircle, size_px)
+        .text_color(color)
+        .with_animation(
+            spin_id,
+            Animation::new(Duration::from_millis(850)).repeat(),
+            |el, delta| el.with_transformation(Transformation::rotate(percentage(delta))),
+        )
+        .into_any_element()
+}
+
 /// Render a Lucide icon tinted with `color`, smoothly spinning `IconName::LoaderCircle` on GPU.
 fn studio_svg_tinted(
     parent_id: &ElementId,
@@ -53,18 +70,10 @@ fn studio_svg_tinted(
     size_px: f32,
     color: Hsla,
 ) -> AnyElement {
-    let icon_svg = studio_svg(icon, size_px).text_color(color);
     if matches!(icon, IconName::LoaderCircle) {
-        let spin_id = ElementId::Name(format!("{parent_id:?}-spin").into());
-        icon_svg
-            .with_animation(
-                spin_id,
-                Animation::new(Duration::from_millis(850)).repeat(),
-                |el, delta| el.with_transformation(Transformation::rotate(percentage(delta))),
-            )
-            .into_any_element()
+        studio_spinner(ElementId::Name(format!("{parent_id:?}-spin").into()), size_px, color)
     } else {
-        icon_svg.into_any_element()
+        studio_svg(icon, size_px).text_color(color).into_any_element()
     }
 }
 

@@ -14,7 +14,7 @@ use crate::models::{
     BatchPreviewItemResult, CutVideoResult, DubbingOptions, EmbeddedSubtitleStream,
     FolderVideoItem, MixPreviewOptions, MixPreviewResult, PipelineEvent, PipelineResult,
     PreviewResult, RenderQc, RetranslateResult, Segment, StagePayload, SubtitleImportResult,
-    UpdateInfo, WaveformResult,
+    UpdateInfo, UpdateProgress, WaveformResult,
 };
 
 #[cfg(target_os = "windows")]
@@ -1667,7 +1667,14 @@ pub fn check_for_updates() -> Result<UpdateInfo, String> {
     })
 }
 
-pub fn apply_app_update(download_url: &str, asset_name: &str) -> Result<String, String> {
+pub fn apply_app_update_with_progress<F>(
+    download_url: &str,
+    asset_name: &str,
+    on_progress: F,
+) -> Result<String, String>
+where
+    F: Fn(UpdateProgress) + Send + 'static,
+{
     let root = find_project_root()?;
     let python = find_python_executable(&root);
     let ffmpeg_dir = find_ffmpeg_dir(&root);
@@ -1684,6 +1691,7 @@ pub fn apply_app_update(download_url: &str, asset_name: &str) -> Result<String, 
         "--install-dir",
         &root_str,
         "--json",
+        "--progress-json",
     ];
     if !asset_name.trim().is_empty() {
         args.push("--filename");
@@ -1693,6 +1701,8 @@ pub fn apply_app_update(download_url: &str, asset_name: &str) -> Result<String, 
     let mut cmd = python_command(&python);
     cmd.args(&args)
         .current_dir(&root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONUTF8", "1")
         .env("PYTHONPATH", &root)
@@ -1700,20 +1710,64 @@ pub fn apply_app_update(download_url: &str, asset_name: &str) -> Result<String, 
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let out = cmd
-        .output()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("Failed to run updater ({python}): {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+
+    let stderr = child.stderr.take();
+    let err_handle = std::thread::spawn(move || -> Vec<String> {
+        let mut errors = Vec::new();
+        if let Some(stream) = stderr {
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                if let Some(json_str) = line.trim().strip_prefix("PROGRESS_JSON:") {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) {
+                        on_progress(UpdateProgress {
+                            stage: v
+                                .get("stage")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("download")
+                                .to_string(),
+                            downloaded: v.get("downloaded").and_then(|x| x.as_u64()).unwrap_or(0),
+                            total: v.get("total").and_then(|x| x.as_u64()).unwrap_or(0),
+                            percent: v.get("percent").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                            speed_bps: v.get("speed_bps").and_then(|x| x.as_u64()).unwrap_or(0),
+                            message: v
+                                .get("message")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or_default()
+                                .to_string(),
+                        });
+                        continue;
+                    }
+                }
+                if !line.trim().is_empty() {
+                    errors.push(line);
+                }
+            }
+        }
+        errors
+    });
+
+    let mut stdout_buf = String::new();
+    if let Some(mut out_stream) = child.stdout.take() {
+        let _ = std::io::Read::read_to_string(&mut out_stream, &mut stdout_buf);
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed waiting for updater ({python}): {e}"))?;
+    let err_lines = err_handle.join().unwrap_or_default();
+
+    if !status.success() {
+        let err = err_lines.join("\n").trim().to_string();
         return Err(if err.is_empty() {
-            format!("Updater exited with status {}", out.status)
+            format!("Updater exited with status {}", status)
         } else {
             err
         });
     }
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
+    let parsed: serde_json::Value = serde_json::from_str(stdout_buf.trim())
         .map_err(|e| format!("Invalid update apply JSON: {e}"))?;
     let exe = parsed
         .get("executable")
@@ -1721,6 +1775,11 @@ pub fn apply_app_update(download_url: &str, asset_name: &str) -> Result<String, 
         .map(str::to_string)
         .ok_or_else(|| "Updater did not return updated executable path".to_string())?;
     Ok(exe)
+}
+
+#[allow(dead_code)]
+pub fn apply_app_update(download_url: &str, asset_name: &str) -> Result<String, String> {
+    apply_app_update_with_progress(download_url, asset_name, |_| {})
 }
 
 pub fn relaunch_application(executable_path: &str) -> Result<(), String> {

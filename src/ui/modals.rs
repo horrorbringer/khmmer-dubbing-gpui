@@ -11,8 +11,8 @@ use crate::models::*;
 use crate::theme::{neutral_overlay, StudioPalette, StudioTokens, MONO_FONT_FAMILY};
 use crate::ui::widgets::{
     menu_row, menu_row_icon, studio_bar, studio_btn, studio_btn_icon, studio_card, studio_icon_btn,
-    studio_icon_btn_svg, studio_segment_item, studio_svg, studio_tag, studio_toggle, with_tooltip,
-    PillVariant,
+    studio_icon_btn_svg, studio_segment_item, studio_spinner, studio_svg, studio_tag,
+    studio_toggle, with_tooltip, PillVariant,
 };
 use crate::ui::{ActiveMenu, LlmHealthState, SettingsTab, StudioApp};
 
@@ -4196,62 +4196,312 @@ impl StudioApp {
             }
 
             SettingsTab::Runtime => {
-                let env_summary = self
-                    .env_status
-                    .as_ref()
+                let env = self.env_status.as_ref();
+                let missing_core = env
+                    .map(|e| !e.pipeline_ok || !e.python_ok || !e.ffmpeg_ok || !e.ffprobe_ok)
+                    .unwrap_or(true);
+                let env_summary = env
                     .map(|e| e.setup_hint.clone())
-                    .unwrap_or_else(|| "Checking environment…".into());
+                    .unwrap_or_else(|| "Checking local Python, AI packages, and FFmpeg…".into());
+                let upd = self.update_info.as_ref();
+                let has_update = upd.is_some_and(|u| u.update_available);
+                let latest_ver = upd.map(|u| u.latest_version.clone()).unwrap_or_default();
+
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
+                    // Card 1: Application version & update status
                     .child(
                         studio_card(p)
+                            .p(px(12.0))
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
+                            .gap(px(10.0))
                             .child(
                                 div()
                                     .flex()
+                                    .items_center()
                                     .justify_between()
-                                    .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child("Khmer Dub Studio (GPUI Native)"))
-                                    .child(studio_tag(
-                                        format!("v{}", env!("CARGO_PKG_VERSION")),
-                                        p.primary,
-                                        p.primary_bg,
-                                        p.primary_border,
-                                    )),
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .child(
+                                                div()
+                                                    .size(px(34.0))
+                                                    .rounded(px(8.0))
+                                                    .bg(p.primary_bg)
+                                                    .border_1()
+                                                    .border_color(p.primary_border)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(
+                                                        studio_svg(IconName::Sparkles, 16.0)
+                                                            .text_color(p.primary),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(1.5))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(p.text_main)
+                                                            .child("Khmer Dub Studio"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(p.text_muted)
+                                                            .child(if self.update_ready_exe.is_some() {
+                                                                format!("v{latest_ver} installed — ready to restart")
+                                                            } else if self.installing_update {
+                                                                let pct = self
+                                                                    .update_progress
+                                                                    .as_ref()
+                                                                    .map(|pr| pr.percent.round() as u32)
+                                                                    .unwrap_or(0);
+                                                                format!("Downloading update v{latest_ver} ({pct}%)…")
+                                                            } else if has_update {
+                                                                format!("New release v{latest_ver} is ready to download")
+                                                            } else if upd.is_some() {
+                                                                "You are running the latest version".to_string()
+                                                            } else {
+                                                                "Native GPUI desktop studio".to_string()
+                                                            }),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(studio_tag(
+                                                format!("v{}", env!("CARGO_PKG_VERSION")),
+                                                p.text_main,
+                                                p.bg_segmented,
+                                                p.border,
+                                            ))
+                                            .when(has_update, |d| {
+                                                d.child(studio_tag(
+                                                    format!("v{latest_ver} available"),
+                                                    p.primary,
+                                                    p.primary_bg,
+                                                    p.primary_border,
+                                                ))
+                                            })
+                                            .when(upd.is_some() && !has_update, |d| {
+                                                d.child(studio_tag(
+                                                    "Up to date",
+                                                    p.success,
+                                                    p.success_bg,
+                                                    p.success_border,
+                                                ))
+                                            }),
+                                    ),
                             )
-                            .child(div().text_size(px(12.0)).text_color(p.text_muted).child(env_summary))
                             .child(
                                 div()
+                                    .pt(px(8.0))
+                                    .border_t_1()
+                                    .border_color(p.border)
                                     .flex()
-                                    .gap(px(6.0))
-                                    .pt(px(4.0))
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
                                     .child(
-                                        studio_btn("rt-recheck", "Re-check Environment", PillVariant::Default, self.setup_checking, p)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.recheck_environment(cx);
-                                            })),
-                                    )
-                                    .child(
-                                        studio_btn("rt-wizard", "Open Setup Wizard", PillVariant::PrimaryGhost, false, p)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.show_settings_modal = false;
-                                                this.show_setup_wizard = true;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        studio_btn(
+                                        studio_btn_icon(
                                             "rt-updates",
-                                            if self.checking_update { "Checking…" } else { "Check for Updates" },
+                                            if self.checking_update {
+                                                IconName::LoaderCircle
+                                            } else {
+                                                IconName::RefreshCw
+                                            },
+                                            if self.checking_update {
+                                                "Checking GitHub Releases…"
+                                            } else {
+                                                "Check for Updates"
+                                            },
                                             PillVariant::Default,
-                                            self.checking_update,
+                                            self.checking_update || self.installing_update,
                                             p,
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.check_updates(cx);
+                                        })),
+                                    )
+                                    .when(has_update, |d| {
+                                        d.child(
+                                            studio_btn_icon(
+                                                "rt-open-update",
+                                                if self.update_ready_exe.is_some() {
+                                                    IconName::RefreshCw
+                                                } else if self.installing_update {
+                                                    IconName::LoaderCircle
+                                                } else {
+                                                    IconName::Download
+                                                },
+                                                if self.update_ready_exe.is_some() {
+                                                    format!("Restart to v{latest_ver}")
+                                                } else if self.installing_update {
+                                                    "View Download Progress".into()
+                                                } else {
+                                                    format!("Download v{latest_ver}")
+                                                },
+                                                PillVariant::Primary,
+                                                false,
+                                                p,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_settings_modal = false;
+                                                this.show_update_modal = true;
+                                                cx.notify();
+                                            })),
+                                        )
+                                    }),
+                            ),
+                    )
+                    // Card 2: Local AI runtime & dependency downloads
+                    .child(
+                        studio_card(p)
+                            .p(px(12.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text_main)
+                                                    .child("Local AI Runtime & FFmpeg"),
+                                            )
+                                            .when_some(env, |d, e| {
+                                                d.child(studio_tag(
+                                                    e.runtime_mode.clone(),
+                                                    p.text_muted,
+                                                    p.bg_segmented,
+                                                    p.border,
+                                                ))
+                                            }),
+                                    )
+                                    .child(if self.setup_installing.is_some() {
+                                        studio_tag("Downloading…", p.primary, p.primary_bg, p.primary_border)
+                                    } else if missing_core {
+                                        studio_tag("Setup Needed", p.warning, p.warning_bg, p.warning_border)
+                                    } else {
+                                        studio_tag("Ready", p.success, p.success_bg, p.success_border)
+                                    }),
+                            )
+                            .when_some(env, |d, e| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(6.0))
+                                        .child(status_chip(
+                                            "Python",
+                                            if e.python_ok { "Ready" } else { "Missing" },
+                                            e.python_ok,
+                                            p,
+                                        ))
+                                        .child(status_chip(
+                                            "FFmpeg",
+                                            if e.ffmpeg_ok && e.ffprobe_ok { "Ready" } else { "Missing" },
+                                            e.ffmpeg_ok && e.ffprobe_ok,
+                                            p,
+                                        ))
+                                        .child(status_chip(
+                                            "Compute",
+                                            if e.cuda_ok {
+                                                "CUDA GPU"
+                                            } else if !e.gpu_name.is_empty() {
+                                                "CPU (GPU found)"
+                                            } else {
+                                                "CPU"
+                                            },
+                                            true,
+                                            p,
+                                        )),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_muted)
+                                    .child(env_summary),
+                            )
+                            .child(
+                                div()
+                                    .pt(px(8.0))
+                                    .border_t_1()
+                                    .border_color(p.border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        studio_btn_icon(
+                                            "rt-recheck",
+                                            if self.setup_checking {
+                                                IconName::LoaderCircle
+                                            } else {
+                                                IconName::RefreshCw
+                                            },
+                                            if self.setup_checking { "Checking…" } else { "Re-check" },
+                                            PillVariant::Default,
+                                            self.setup_checking || self.setup_installing.is_some(),
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.recheck_environment(cx);
+                                        })),
+                                    )
+                                    .child(
+                                        studio_btn_icon(
+                                            "rt-wizard",
+                                            if self.setup_installing.is_some() {
+                                                IconName::LoaderCircle
+                                            } else {
+                                                IconName::Download
+                                            },
+                                            if self.setup_installing.is_some() {
+                                                "View Runtime Download…"
+                                            } else if missing_core {
+                                                "Download & Setup Runtime"
+                                            } else {
+                                                "Manage Runtime & GPU"
+                                            },
+                                            if missing_core || self.setup_installing.is_some() {
+                                                PillVariant::Primary
+                                            } else {
+                                                PillVariant::PrimaryGhost
+                                            },
+                                            false,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_settings_modal = false;
+                                            this.show_setup_wizard = true;
+                                            cx.notify();
                                         })),
                                     ),
                             ),
@@ -4284,7 +4534,9 @@ impl StudioApp {
     }
 
     fn render_setup_wizard(&self, p: &StudioPalette, cx: &mut Context<Self>) -> AnyElement {
-        let busy = self.setup_checking || self.setup_installing.is_some();
+        let installing_mode = self.setup_installing.as_deref();
+        let is_installing = installing_mode.is_some();
+        let busy = self.setup_checking || is_installing;
         let env = self.env_status.as_ref();
         let missing_core = env
             .map(|e| !e.pipeline_ok || !e.python_ok || !e.ffmpeg_ok || !e.ffprobe_ok)
@@ -4298,32 +4550,247 @@ impl StudioApp {
                 && e.runtime_mode != "bundled"
         });
         let can_cuda = env.is_some_and(|e| {
-            e.pipeline_ok && e.python_ok && !e.gpu_name.is_empty() && !e.cuda_ok && e.runtime_mode != "bundled"
+            e.pipeline_ok
+                && e.python_ok
+                && !e.gpu_name.is_empty()
+                && !e.cuda_ok
+                && e.runtime_mode != "bundled"
         });
 
-        let mut content = div().flex().flex_col().gap(px(10.0));
+        let (hero_bg, hero_border, hero_accent, hero_title, hero_sub, hero_tag) =
+            if installing_mode == Some("python") {
+                (
+                    p.primary_bg,
+                    p.primary_border,
+                    p.primary,
+                    "Downloading Dubbing Runtime…",
+                    "One-time automatic setup of Python 3.12, AI engines, and FFmpeg — preserved across future app updates.".to_string(),
+                    studio_tag("Downloading", p.primary, p.primary_bg, p.primary_border),
+                )
+            } else if installing_mode == Some("cuda") {
+                (
+                    p.primary_bg,
+                    p.primary_border,
+                    p.primary,
+                    "Enabling NVIDIA GPU Acceleration…",
+                    "Downloading PyTorch CUDA & ONNX GPU runtime for faster local transcription and vocal separation.".to_string(),
+                    studio_tag("GPU Setup", p.primary, p.primary_bg, p.primary_border),
+                )
+            } else if self.setup_checking {
+                (
+                    p.bg_elevated,
+                    p.border,
+                    p.primary,
+                    "Inspecting Local Environment…",
+                    "Checking Python, Whisper/diarization packages, GPU support, and FFmpeg…".to_string(),
+                    studio_tag("Checking", p.text_muted, p.bg_segmented, p.border),
+                )
+            } else if !self.setup_error.is_empty() {
+                (
+                    p.error_bg,
+                    p.error_border,
+                    p.error,
+                    "Runtime Download Interrupted",
+                    "Review the error below or expand the technical log, then click Retry.".to_string(),
+                    studio_tag("Needs Attention", p.error, p.error_bg, p.error_border),
+                )
+            } else if missing_core {
+                (
+                    p.warning_bg,
+                    p.warning_border,
+                    p.warning,
+                    "One-Time Runtime Download Needed",
+                    env.map(|e| e.setup_hint.clone()).unwrap_or_else(|| {
+                        "Click below to automatically download Python 3.12, AI engines, and FFmpeg.".into()
+                    }),
+                    studio_tag("Setup Needed", p.warning, p.warning_bg, p.warning_border),
+                )
+            } else {
+                (
+                    p.success_bg,
+                    p.success_border,
+                    p.success,
+                    "Dubbing Runtime Ready",
+                    "All Python AI engines, voice tools, and FFmpeg binaries are installed and verified.".to_string(),
+                    studio_tag("Ready", p.success, p.success_bg, p.success_border),
+                )
+            };
+
+        let mut content = div().flex().flex_col().gap(px(12.0));
+
+        // 1. Hero status header card
         content = content.child(
             div()
-                .p(px(8.0))
-                .rounded(px(6.0))
-                .bg(if missing_core { p.warning_bg } else { p.success_bg })
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .bg(p.bg_elevated)
                 .border_1()
-                .border_color(if missing_core { p.warning_border } else { p.success_border })
-                .text_size(px(12.0))
-                .text_color(if missing_core { p.warning } else { p.success })
-                .child(if self.setup_installing.as_deref() == Some("python") {
-                    "Setting up standalone Python 3.12 runtime & FFmpeg automatically (one-time — preserved across future app updates)…".to_string()
-                } else {
-                    env.map(|e| e.setup_hint.clone())
-                        .unwrap_or_else(|| "Checking Python, ML packages, pipeline scripts, and FFmpeg…".into())
-                }),
+                .border_color(hero_border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .size(px(38.0))
+                                .flex_shrink_0()
+                                .rounded(px(9.0))
+                                .bg(hero_bg)
+                                .border_1()
+                                .border_color(hero_border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(if busy {
+                                    studio_spinner("sw-hero-spin", 18.0, hero_accent)
+                                } else if !self.setup_error.is_empty() {
+                                    studio_svg(IconName::X, 18.0).text_color(hero_accent).into_any_element()
+                                } else if missing_core {
+                                    studio_svg(IconName::Download, 18.0).text_color(hero_accent).into_any_element()
+                                } else {
+                                    studio_svg(IconName::CircleCheck, 18.0).text_color(hero_accent).into_any_element()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.5))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_main)
+                                        .child(hero_title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_muted)
+                                        .child(hero_sub),
+                                ),
+                        ),
+                )
+                .child(hero_tag),
         );
 
+        // 2. Live multi-step download progress card (shown while downloading/installing)
+        if is_installing {
+            let is_cuda_mode = installing_mode == Some("cuda");
+            let (steps, active_idx, pct) = if is_cuda_mode {
+                let idx = match self.setup_step.as_str() {
+                    "complete" => 2usize,
+                    "verify" => 1usize,
+                    _ => 0usize,
+                };
+                let pct = match idx {
+                    0 => 0.42f32,
+                    1 => 0.82f32,
+                    _ => 1.0f32,
+                };
+                (
+                    vec![
+                        ("1", "PyTorch CUDA & ONNX GPU"),
+                        ("2", "Verify GPU Runtime"),
+                    ],
+                    idx,
+                    pct,
+                )
+            } else {
+                let idx = match self.setup_step.as_str() {
+                    "venv" | "pip" => 0usize,
+                    "torch" => 1usize,
+                    "requirements" => 2usize,
+                    "ffmpeg" => 3usize,
+                    "complete" => 4usize,
+                    _ => 0usize,
+                };
+                let pct = match idx {
+                    0 => 0.18f32,
+                    1 => 0.45f32,
+                    2 => 0.72f32,
+                    3 => 0.90f32,
+                    _ => 1.0f32,
+                };
+                (
+                    vec![
+                        ("1", "Python 3.12"),
+                        ("2", "PyTorch AI"),
+                        ("3", "Dubbing Pack"),
+                        ("4", "FFmpeg"),
+                    ],
+                    idx,
+                    pct,
+                )
+            };
+
+            let total_steps = steps.len();
+            let display_step = (active_idx + 1).min(total_steps);
+            let pct_int = (pct * 100.0).round() as u32;
+            let live_line = if self.setup_detail.is_empty() {
+                "Working…".to_string()
+            } else {
+                self.setup_detail.clone()
+            };
+
+            content = content.child(
+                studio_card(p)
+                    .p(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(render_step_track("sw-step", &steps, active_idx, true, p))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_main)
+                                            .child(live_line),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.primary)
+                                            .whitespace_nowrap()
+                                            .child(format!("Step {display_step}/{total_steps} · {pct_int}%")),
+                                    ),
+                            )
+                            .child(studio_bar(pct, p.primary, p.bg_segmented, 7.0)),
+                    ),
+            );
+        }
+
+        // 3. Error banner (only on failure)
         if !self.setup_error.is_empty() {
             content = content.child(
                 div()
-                    .p(px(8.0))
-                    .rounded(px(6.0))
+                    .p(px(10.0))
+                    .rounded(px(7.0))
                     .bg(p.error_bg)
                     .border_1()
                     .border_color(p.error_border)
@@ -4333,115 +4800,238 @@ impl StudioApp {
             );
         }
 
+        // 4. Clean 2x2 component status grid
         if let Some(e) = env {
+            let py_status = if e.python_ok {
+                ("Ready", true)
+            } else if installing_mode == Some("python") {
+                ("Installing…", false)
+            } else if e.python_found {
+                ("Needs Packages", false)
+            } else {
+                ("Not Installed", false)
+            };
+            let ff_ok = e.ffmpeg_ok && e.ffprobe_ok;
+            let ff_status = if ff_ok {
+                ("Ready", true)
+            } else if installing_mode == Some("python") {
+                ("Queued", false)
+            } else {
+                ("Missing", false)
+            };
+            let pkg_ok = e.missing_packages.is_empty() && e.python_ok;
+            let pkg_label = if pkg_ok {
+                "All Installed".to_string()
+            } else if e.missing_packages.is_empty() {
+                "Pending Python".to_string()
+            } else {
+                format!("{} missing", e.missing_packages.len())
+            };
+            let pkg_detail = if e.missing_packages.is_empty() {
+                "Whisper, TTS, Diarization, Vocals".to_string()
+            } else {
+                e.missing_packages.join(", ")
+            };
+            let (gpu_label, gpu_ok, gpu_detail) = if e.cuda_ok {
+                (
+                    "CUDA Active".to_string(),
+                    true,
+                    if e.gpu_name.is_empty() {
+                        "GPU acceleration enabled".to_string()
+                    } else {
+                        e.gpu_name.clone()
+                    },
+                )
+            } else if !e.gpu_name.is_empty() {
+                (
+                    "CPU Mode".to_string(),
+                    true,
+                    format!("{} detected (CUDA optional)", e.gpu_name),
+                )
+            } else {
+                (
+                    "CPU Mode".to_string(),
+                    true,
+                    "Runs locally on CPU".to_string(),
+                )
+            };
+
             content = content.child(
-                studio_card(p)
+                div()
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
-                    .child(kv_row("Runtime Mode", &e.runtime_mode, p))
-                    .child(kv_row("Pipeline Scripts", if e.pipeline_ok { "OK" } else { "Missing" }, p))
-                    .child(kv_row(
-                        "Python Core",
-                        if e.python_ok { "Ready" } else if e.python_found { "Missing Packages" } else { "Not Found" },
-                        p,
-                    ))
-                    .child(kv_row(
-                        "GPU / CUDA",
-                        if e.cuda_ok {
-                            "CUDA Active"
-                        } else if !e.gpu_name.is_empty() {
-                            &e.gpu_name
-                        } else {
-                            "CPU Mode"
-                        },
-                        p,
-                    ))
-                    .child(kv_row(
-                        "FFmpeg / FFprobe",
-                        if e.ffmpeg_ok && e.ffprobe_ok { "OK" } else { "Missing" },
-                        p,
-                    ))
-                    .child(kv_row(
-                        "Missing Packages",
-                        if e.missing_packages.is_empty() {
-                            "All Installed".to_string()
-                        } else {
-                            e.missing_packages.join(", ")
-                        }
-                        .as_str(),
-                        p,
-                    ))
-                    .child(kv_row("Python Executable", &e.python_path, p)),
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .child(component_status_tile(
+                                "Python 3.12 Core",
+                                py_status.0,
+                                &format!("Mode: {}", e.runtime_mode),
+                                py_status.1,
+                                p,
+                            ))
+                            .child(component_status_tile(
+                                "FFmpeg & FFprobe",
+                                ff_status.0,
+                                "Audio extraction & video export",
+                                ff_status.1,
+                                p,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .child(component_status_tile(
+                                "AI & Voice Packages",
+                                &pkg_label,
+                                &pkg_detail,
+                                pkg_ok,
+                                p,
+                            ))
+                            .child(component_status_tile(
+                                "Compute Device",
+                                &gpu_label,
+                                &gpu_detail,
+                                gpu_ok,
+                                p,
+                            )),
+                    )
+                    .when(!e.python_path.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .px(px(4.0))
+                                .text_size(px(10.5))
+                                .text_color(p.text_dim)
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(format!("Runtime path: {}", e.python_path)),
+                        )
+                    }),
             );
         }
 
+        // 5. Collapsible technical log drawer (clean by default; auto-opened on error)
         if !self.setup_logs.is_empty() {
-            let mut pre = div()
-                .id("setup-logs-scroll")
-                .max_h(px(150.0))
-                .overflow_y_scroll()
-                .p(px(8.0))
-                .rounded(px(6.0))
-                .bg(p.bg_root)
+            let log_count = self.setup_logs.len();
+            let expanded = self.setup_show_logs;
+            let mut log_box = div()
+                .rounded(px(7.0))
+                .bg(p.bg_elevated)
                 .border_1()
                 .border_color(p.border)
-                .text_size(px(11.0))
-                .text_color(p.text_muted)
+                .overflow_hidden()
                 .flex()
                 .flex_col()
-                .gap(px(2.0));
-            for l in self.setup_logs.iter().rev().take(60).rev() {
-                pre = pre.child(l.clone());
+                .child(
+                    div()
+                        .id("sw-toggle-logs")
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.bg_hover))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.setup_show_logs = !this.setup_show_logs;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    studio_svg(IconName::Terminal, 12.0).text_color(p.text_muted),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_muted)
+                                        .child(format!("Technical Log ({log_count} lines)")),
+                                ),
+                        )
+                        .child(
+                            studio_svg(
+                                if expanded {
+                                    IconName::ChevronUp
+                                } else {
+                                    IconName::ChevronDown
+                                },
+                                12.0,
+                            )
+                            .text_color(p.text_dim),
+                        ),
+                );
+            if expanded {
+                let mut pre = div()
+                    .id("setup-logs-scroll")
+                    .max_h(px(135.0))
+                    .overflow_y_scroll()
+                    .p(px(8.0))
+                    .border_t_1()
+                    .border_color(p.border)
+                    .bg(p.bg_root)
+                    .font_family(MONO_FONT_FAMILY)
+                    .text_size(px(10.5))
+                    .text_color(p.text_muted)
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0));
+                for l in self.setup_logs.iter().rev().take(60).rev() {
+                    pre = pre.child(l.clone());
+                }
+                log_box = log_box.child(pre);
             }
-            content = content.child(pre);
+            content = content.child(log_box);
         }
 
+        // 6. Clean action footer
         content = content.child(
             div()
-                .pt(px(6.0))
+                .pt(px(10.0))
                 .border_t_1()
                 .border_color(p.border)
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .child(
                     div()
                         .flex()
+                        .items_center()
                         .gap(px(6.0))
                         .child(
-                            studio_btn("sw-recheck", "Re-check", PillVariant::Default, busy, p)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.recheck_environment(cx);
-                                })),
-                        )
-                        .when(can_install_py, |d| {
-                            d.child(
-                                studio_btn(
-                                    "sw-inst-py",
-                                    if self.setup_installing.as_deref() == Some("python") {
-                                        "Installing…"
-                                    } else {
-                                        "Install / Repair Runtime"
-                                    },
-                                    PillVariant::Primary,
-                                    busy,
-                                    p,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.install_python_deps(cx);
-                                })),
+                            studio_btn_icon(
+                                "sw-recheck",
+                                IconName::RefreshCw,
+                                "Re-check",
+                                PillVariant::Default,
+                                busy,
+                                p,
                             )
-                        })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.recheck_environment(cx);
+                            })),
+                        )
                         .when(can_cuda, |d| {
                             d.child(
-                                studio_btn(
+                                studio_btn_icon(
                                     "sw-inst-cuda",
-                                    if self.setup_installing.as_deref() == Some("cuda") {
+                                    if installing_mode == Some("cuda") {
+                                        IconName::LoaderCircle
+                                    } else {
+                                        IconName::Sparkles
+                                    },
+                                    if installing_mode == Some("cuda") {
                                         "Installing CUDA…"
                                     } else {
-                                        "⚡ Enable CUDA"
+                                        "Enable GPU (CUDA)"
                                     },
                                     PillVariant::PrimaryGhost,
                                     busy,
@@ -4454,26 +5044,61 @@ impl StudioApp {
                         }),
                 )
                 .child(
-                    studio_btn(
-                        "sw-done",
-                        if missing_core { "Continue Anyway" } else { "Done" },
-                        if missing_core { PillVariant::Default } else { PillVariant::Primary },
-                        self.setup_installing.is_some(),
-                        p,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.setup_installing.is_none() {
-                            this.show_setup_wizard = false;
-                            cx.notify();
-                        }
-                    })),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when(can_install_py, |d| {
+                            d.child(
+                                studio_btn_icon(
+                                    "sw-inst-py",
+                                    if installing_mode == Some("python") {
+                                        IconName::LoaderCircle
+                                    } else {
+                                        IconName::Download
+                                    },
+                                    if installing_mode == Some("python") {
+                                        "Downloading…"
+                                    } else if !self.setup_error.is_empty() {
+                                        "Retry Download"
+                                    } else {
+                                        "Download & Install Runtime"
+                                    },
+                                    PillVariant::Primary,
+                                    busy,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.install_python_deps(cx);
+                                })),
+                            )
+                        })
+                        .when(!is_installing, |d| {
+                            d.child(
+                                studio_btn(
+                                    "sw-done",
+                                    if missing_core { "Skip for Now" } else { "Done" },
+                                    if missing_core || can_install_py {
+                                        PillVariant::Subtle
+                                    } else {
+                                        PillVariant::Primary
+                                    },
+                                    false,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_setup_wizard = false;
+                                    cx.notify();
+                                })),
+                            )
+                        }),
                 ),
         );
 
         modal_shell(
             "setup-wizard-modal",
-            620.0,
-            "Runtime & Dependency Setup Wizard",
+            640.0,
+            "Runtime & Dependency Downloads",
             p,
             cx.listener(|this, _, _, cx| {
                 if this.setup_installing.is_none() {
@@ -4561,12 +5186,529 @@ impl StudioApp {
             && (info.asset_name.ends_with(".tar.gz") || info.asset_name.ends_with(".zip"));
         let ready_exe = self.update_ready_exe.clone();
         let installing = self.installing_update;
+        let prog = self.update_progress.as_ref();
+
+        let (hero_bg, hero_border, hero_accent, hero_sub) = if ready_exe.is_some() {
+            (
+                p.success_bg,
+                p.success_border,
+                p.success,
+                format!("v{} is installed and ready — restart now to finish.", info.latest_version),
+            )
+        } else if installing {
+            (
+                p.primary_bg,
+                p.primary_border,
+                p.primary,
+                "Updating in-place — your Python runtime, AI models, and settings stay intact.".to_string(),
+            )
+        } else {
+            (
+                p.primary_bg,
+                p.primary_border,
+                p.primary,
+                "Your Python runtime, AI models, FFmpeg, and settings stay intact across updates.".to_string(),
+            )
+        };
+
+        let active_step_idx: usize = if ready_exe.is_some() {
+            3
+        } else if let Some(pr) = prog {
+            match pr.stage.as_str() {
+                "download" => 0,
+                "extract" => 1,
+                "install" => 2,
+                "done" => 3,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        let update_steps = vec![
+            ("1", "Download"),
+            ("2", "Extract"),
+            ("3", "Install"),
+            ("4", "Restart"),
+        ];
+
+        let mut body = div().flex().flex_col().gap(px(12.0));
+
+        // 1. Hero version transition header card
+        body = body.child(
+            div()
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .bg(p.bg_elevated)
+                .border_1()
+                .border_color(hero_border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .size(px(38.0))
+                                .flex_shrink_0()
+                                .rounded(px(9.0))
+                                .bg(hero_bg)
+                                .border_1()
+                                .border_color(hero_border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(if installing {
+                                    studio_spinner("upd-hero-spin", 18.0, hero_accent)
+                                } else if ready_exe.is_some() {
+                                    studio_svg(IconName::CircleCheck, 18.0)
+                                        .text_color(hero_accent)
+                                        .into_any_element()
+                                } else {
+                                    studio_svg(IconName::Download, 18.0)
+                                        .text_color(hero_accent)
+                                        .into_any_element()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.text_main)
+                                                .child("Khmer Dub Studio"),
+                                        )
+                                        .child(studio_tag(
+                                            format!("v{}", info.current_version),
+                                            p.text_muted,
+                                            p.bg_segmented,
+                                            p.border,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(p.text_dim)
+                                                .child("→"),
+                                        )
+                                        .child(studio_tag(
+                                            format!("v{}", info.latest_version),
+                                            if ready_exe.is_some() { p.success } else { p.primary },
+                                            if ready_exe.is_some() { p.success_bg } else { p.primary_bg },
+                                            if ready_exe.is_some() { p.success_border } else { p.primary_border },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_muted)
+                                        .child(hero_sub),
+                                ),
+                        ),
+                )
+                .when(info.asset_size > 0, |d| {
+                    d.child(studio_tag(
+                        format_update_bytes(info.asset_size),
+                        p.text_muted,
+                        p.bg_segmented,
+                        p.border,
+                    ))
+                }),
+        );
+
+        // 2. Live 4-step download & install progress panel
+        if installing || ready_exe.is_some() {
+            let pct_val = if ready_exe.is_some() {
+                100.0f32
+            } else {
+                prog.map(|pr| pr.percent.clamp(2.0, 99.0)).unwrap_or(4.0)
+            };
+            let pct_int = pct_val.round() as u32;
+            let stage_msg = if ready_exe.is_some() {
+                format!("Update v{} installed cleanly", info.latest_version)
+            } else {
+                prog.filter(|pr| !pr.message.is_empty())
+                    .map(|pr| pr.message.clone())
+                    .unwrap_or_else(|| format!("Downloading v{}…", info.latest_version))
+            };
+            let bytes_label = if let Some(pr) = prog {
+                if pr.stage == "download" && pr.downloaded > 0 {
+                    let tot = if pr.total > 0 { pr.total } else { info.asset_size };
+                    if tot > 0 {
+                        format!(
+                            "{} / {}",
+                            format_update_bytes(pr.downloaded),
+                            format_update_bytes(tot)
+                        )
+                    } else {
+                        format!("{} downloaded", format_update_bytes(pr.downloaded))
+                    }
+                } else if ready_exe.is_some() {
+                    "All files verified & updated".to_string()
+                } else {
+                    info.asset_name.clone()
+                }
+            } else {
+                info.asset_name.clone()
+            };
+            let speed_label = prog
+                .filter(|pr| pr.stage == "download" && pr.speed_bps > 0)
+                .map(|pr| format_speed_bps(pr.speed_bps))
+                .unwrap_or_default();
+
+            body = body.child(
+                studio_card(p)
+                    .p(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(render_step_track("upd-step", &update_steps, active_step_idx, installing, p))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_main)
+                                            .child(stage_msg),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if ready_exe.is_some() {
+                                                p.success
+                                            } else {
+                                                p.primary
+                                            })
+                                            .child(format!("{pct_int}%")),
+                                    ),
+                            )
+                            .child(studio_bar(
+                                pct_val / 100.0,
+                                if ready_exe.is_some() { p.success } else { p.primary },
+                                p.bg_segmented,
+                                7.0,
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_dim)
+                                    .child(bytes_label)
+                                    .child(speed_label),
+                            ),
+                    ),
+            );
+        }
+
+        // 3. Error banner
+        if !self.update_error.is_empty() {
+            body = body.child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(7.0))
+                    .bg(p.error_bg)
+                    .border_1()
+                    .border_color(p.error_border)
+                    .text_size(px(11.5))
+                    .text_color(p.error)
+                    .child(self.update_error.clone()),
+            );
+        }
+
+        // 4. Formatted release notes (shown cleanly before installing)
+        if !installing && ready_exe.is_none() && !info.notes.is_empty() {
+            let parsed_notes = parse_release_notes_lines(&info.notes);
+            if !parsed_notes.is_empty() {
+                let mut list = div()
+                    .id("update-notes-scroll")
+                    .max_h(px(195.0))
+                    .overflow_y_scroll()
+                    .p(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0));
+                for item in parsed_notes {
+                    match item {
+                        ReleaseNoteLine::Heading(h) => {
+                            list = list.child(
+                                div()
+                                    .pt(px(2.0))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_main)
+                                    .child(h),
+                            );
+                        }
+                        ReleaseNoteLine::Bullet(b) => {
+                            list = list.child(
+                                div()
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(7.0))
+                                    .child(
+                                        div()
+                                            .mt(px(5.5))
+                                            .size(px(4.5))
+                                            .flex_shrink_0()
+                                            .rounded(px(999.0))
+                                            .bg(p.primary),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_muted)
+                                            .child(b),
+                                    ),
+                            );
+                        }
+                        ReleaseNoteLine::Text(t) => {
+                            list = list.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_muted)
+                                    .child(t),
+                            );
+                        }
+                    }
+                }
+                body = body.child(
+                    div()
+                        .rounded(px(7.0))
+                        .bg(p.bg_elevated)
+                        .border_1()
+                        .border_color(p.border)
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .border_b_1()
+                                .border_color(p.border)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_main)
+                                        .child(format!("What's New in v{}", info.latest_version)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(p.text_dim)
+                                        .child(info.tag_name.clone()),
+                                ),
+                        )
+                        .child(list),
+                );
+            }
+        }
+
+        // 5. Focused, uncluttered footer
+        let footer = if installing {
+            let pct_int = prog.map(|pr| pr.percent.round() as u32).unwrap_or(0);
+            div()
+                .pt(px(10.0))
+                .border_t_1()
+                .border_color(p.border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(p.text_dim)
+                        .child("Please keep Khmer Dub Studio open until installation completes…"),
+                )
+                .child(studio_btn_icon(
+                    "upd-busy",
+                    IconName::LoaderCircle,
+                    format!("Updating {pct_int}%"),
+                    PillVariant::Primary,
+                    true,
+                    p,
+                ))
+        } else if let Some(exe) = ready_exe {
+            div()
+                .pt(px(10.0))
+                .border_t_1()
+                .border_color(p.border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    studio_btn("upd-later", "Restart Later", PillVariant::Subtle, false, p)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_update_modal = false;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    studio_btn_icon(
+                        "upd-restart",
+                        IconName::RefreshCw,
+                        format!("Restart & Launch v{}", info.latest_version),
+                        PillVariant::Primary,
+                        false,
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        match backend::relaunch_application(&exe) {
+                            Ok(()) => cx.quit(),
+                            Err(e) => {
+                                this.update_error = e;
+                                cx.notify();
+                            }
+                        }
+                    })),
+                )
+        } else {
+            div()
+                .pt(px(10.0))
+                .border_t_1()
+                .border_color(p.border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            studio_btn(
+                                "upd-skip",
+                                format!("Skip v{}", info.latest_version),
+                                PillVariant::Subtle,
+                                false,
+                                p,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.skipped_update_version = ver_skip.clone();
+                                this.storage.save_skipped_update(&ver_skip);
+                                this.show_update_modal = false;
+                                cx.notify();
+                            })),
+                        )
+                        .when(!rel_url.is_empty(), |d| {
+                            let url = rel_url.clone();
+                            d.child(with_tooltip(
+                                studio_icon_btn_svg(
+                                    "upd-open",
+                                    IconName::ExternalLink,
+                                    PillVariant::Subtle,
+                                    false,
+                                    p,
+                                )
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.open_url(&url);
+                                })),
+                                "Open release page on GitHub",
+                            ))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            studio_btn("upd-later", "Later", PillVariant::Default, false, p)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_update_modal = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .when(can_self_update, |d| {
+                            d.child(
+                                studio_btn_icon(
+                                    "upd-install",
+                                    IconName::Download,
+                                    if !self.update_error.is_empty() {
+                                        "Retry Update"
+                                    } else {
+                                        "Download & Update"
+                                    },
+                                    PillVariant::Primary,
+                                    false,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.install_update(cx);
+                                })),
+                            )
+                        })
+                        .when(!can_self_update, |d| {
+                            let url = rel_url.clone();
+                            d.child(
+                                studio_btn_icon(
+                                    "upd-open-primary",
+                                    IconName::ExternalLink,
+                                    "Open Download Page",
+                                    PillVariant::Primary,
+                                    url.is_empty(),
+                                    p,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.open_url(&url);
+                                    this.show_update_modal = false;
+                                    cx.notify();
+                                })),
+                            )
+                        }),
+                )
+        };
+
+        body = body.child(footer);
 
         Some(
             modal_shell(
                 "update-modal",
-                480.0,
-                &format!("Update Available · v{} → v{}", info.current_version, info.latest_version),
+                520.0,
+                "Software Update",
                 p,
                 cx.listener(|this, _, _, cx| {
                     if !this.installing_update {
@@ -4574,160 +5716,7 @@ impl StudioApp {
                         cx.notify();
                     }
                 }),
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(p.text_muted)
-                            .child(format!(
-                                "A newer release ({}) is available ({}). Your Python runtime, FFmpeg, and settings stay intact across updates.",
-                                info.tag_name,
-                                format_update_bytes(info.asset_size)
-                            )),
-                    )
-                    .when(!self.update_error.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .p(px(8.0))
-                                .rounded(px(6.0))
-                                .bg(p.error_bg)
-                                .border_1()
-                                .border_color(p.error_border)
-                                .text_size(px(11.5))
-                                .text_color(p.error)
-                                .child(self.update_error.clone()),
-                        )
-                    })
-                    .when(ready_exe.is_some(), |d| {
-                        d.child(
-                            div()
-                                .p(px(8.0))
-                                .rounded(px(6.0))
-                                .bg(p.success_bg)
-                                .border_1()
-                                .border_color(p.success_border)
-                                .text_size(px(12.0))
-                                .text_color(p.success)
-                                .child(format!(
-                                    "Update v{} installed! Click Restart Now to launch the new version.",
-                                    info.latest_version
-                                )),
-                        )
-                    })
-                    .when(!info.notes.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .id("update-notes-scroll")
-                                .max_h(px(180.0))
-                                .overflow_y_scroll()
-                                .p(px(8.0))
-                                .rounded(px(6.0))
-                                .bg(p.bg_elevated)
-                                .border_1()
-                                .border_color(p.border)
-                                .text_size(px(11.5))
-                                .text_color(p.text_main)
-                                .child(info.notes.clone()),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .child(
-                                studio_btn(
-                                    "upd-skip",
-                                    format!("Skip v{}", info.latest_version),
-                                    PillVariant::Subtle,
-                                    installing,
-                                    p,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.skipped_update_version = ver_skip.clone();
-                                    this.storage.save_skipped_update(&ver_skip);
-                                    this.show_update_modal = false;
-                                    cx.notify();
-                                })),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(6.0))
-                                    .child(
-                                        studio_btn(
-                                            "upd-later",
-                                            "Later",
-                                            PillVariant::Default,
-                                            installing,
-                                            p,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.show_update_modal = false;
-                                            cx.notify();
-                                        })),
-                                    )
-                                    .child(
-                                        studio_btn(
-                                            "upd-open",
-                                            "Open Release",
-                                            if can_self_update {
-                                                PillVariant::Default
-                                            } else {
-                                                PillVariant::Primary
-                                            },
-                                            rel_url.is_empty() || installing,
-                                            p,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.open_url(&rel_url);
-                                            this.show_update_modal = false;
-                                            cx.notify();
-                                        })),
-                                    )
-                                    .when(ready_exe.is_some(), |d| {
-                                        let exe = ready_exe.clone().unwrap_or_default();
-                                        d.child(
-                                            studio_btn(
-                                                "upd-restart",
-                                                "Restart Now",
-                                                PillVariant::Primary,
-                                                false,
-                                                p,
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                match backend::relaunch_application(&exe) {
-                                                    Ok(()) => cx.quit(),
-                                                    Err(e) => {
-                                                        this.update_error = e;
-                                                        cx.notify();
-                                                    }
-                                                }
-                                            })),
-                                        )
-                                    })
-                                    .when(ready_exe.is_none() && can_self_update, |d| {
-                                        d.child(
-                                            studio_btn(
-                                                "upd-install",
-                                                if installing {
-                                                    "Updating…"
-                                                } else {
-                                                    "Update Now"
-                                                },
-                                                PillVariant::Primary,
-                                                installing,
-                                                p,
-                                            )
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.install_update(cx);
-                                            })),
-                                        )
-                                    }),
-                            ),
-                    ),
+                body,
             )
             .into_any_element(),
         )
@@ -4841,22 +5830,192 @@ fn field_input(label: &str, state: &Entity<InputState>, p: &StudioPalette) -> Di
         .child(Input::new(state).xsmall())
 }
 
-fn kv_row(k: &str, v: &str, p: &StudioPalette) -> Div {
+/// Clean horizontal multi-step progress indicator (Download -> Extract -> Install -> Restart).
+fn render_step_track(
+    id_prefix: &'static str,
+    steps: &[(&'static str, &'static str)],
+    active_idx: usize,
+    spinning: bool,
+    p: &StudioPalette,
+) -> Div {
+    let mut row = div().w_full().flex().items_center().gap(px(4.0));
+    for (idx, (num, label)) in steps.iter().enumerate() {
+        let is_done = idx < active_idx;
+        let is_active = idx == active_idx;
+        let circle = if is_done {
+            div()
+                .size(px(18.0))
+                .flex_shrink_0()
+                .rounded(px(999.0))
+                .bg(p.success_bg)
+                .border_1()
+                .border_color(p.success_border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(studio_svg(IconName::Check, 10.5).text_color(p.success))
+        } else if is_active {
+            let base = div()
+                .size(px(18.0))
+                .flex_shrink_0()
+                .rounded(px(999.0))
+                .bg(p.primary_bg)
+                .border_1()
+                .border_color(p.primary_border)
+                .flex()
+                .items_center()
+                .justify_center();
+            if spinning {
+                base.child(studio_spinner(
+                    SharedString::from(format!("{id_prefix}-{idx}")),
+                    11.0,
+                    p.primary,
+                ))
+            } else {
+                base.text_size(px(9.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(p.primary)
+                    .child(*num)
+            }
+        } else {
+            div()
+                .size(px(18.0))
+                .flex_shrink_0()
+                .rounded(px(999.0))
+                .bg(p.bg_segmented)
+                .border_1()
+                .border_color(p.border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(9.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_dim)
+                .child(*num)
+        };
+
+        let text_color = if is_done {
+            p.success
+        } else if is_active {
+            p.text_main
+        } else {
+            p.text_dim
+        };
+
+        row = row.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(circle)
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(if is_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(text_color)
+                        .whitespace_nowrap()
+                        .child(*label),
+                ),
+        );
+
+        if idx + 1 < steps.len() {
+            row = row.child(
+                div()
+                    .flex_1()
+                    .h(px(1.5))
+                    .rounded(px(999.0))
+                    .bg(if is_done { p.success_border } else { p.border }),
+            );
+        }
+    }
+    row
+}
+
+/// Compact 2x2 health tile for the Runtime & Dependency Download page.
+fn component_status_tile(
+    title: &str,
+    status: &str,
+    detail: &str,
+    ok: bool,
+    p: &StudioPalette,
+) -> Div {
+    let dot_color = if ok { p.success } else { p.warning };
     div()
+        .flex_1()
+        .min_w_0()
+        .p(px(9.0))
+        .rounded(px(7.0))
+        .bg(p.bg_elevated)
+        .border_1()
+        .border_color(p.border)
         .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .text_size(px(11.5))
-        .child(div().text_color(p.text_dim).child(k.to_string()))
+        .flex_col()
+        .gap(px(3.0))
         .child(
             div()
-                .text_color(p.text_main)
-                .font_weight(FontWeight::MEDIUM)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().size(px(6.5)).rounded(px(999.0)).bg(dot_color))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_main)
+                                .child(title.to_string()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(dot_color)
+                        .whitespace_nowrap()
+                        .child(status.to_string()),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(p.text_dim)
                 .overflow_hidden()
                 .text_ellipsis()
                 .whitespace_nowrap()
-                .child(v.to_string()),
+                .child(detail.to_string()),
+        )
+}
+
+/// Inline status pill for Settings -> Runtime overview card.
+fn status_chip(label: &str, value: &str, ok: bool, p: &StudioPalette) -> Div {
+    let dot = if ok { p.success } else { p.warning };
+    div()
+        .px(px(8.0))
+        .py(px(3.0))
+        .rounded(px(5.0))
+        .bg(p.bg_segmented)
+        .border_1()
+        .border_color(p.border)
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .text_size(px(11.0))
+        .child(div().size(px(5.5)).rounded(px(999.0)).bg(dot))
+        .child(div().text_color(p.text_dim).child(format!("{label}:")))
+        .child(
+            div()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_main)
+                .child(value.to_string()),
         )
 }
 

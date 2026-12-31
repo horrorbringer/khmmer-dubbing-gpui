@@ -230,8 +230,13 @@ impl StudioApp {
                     )
             }
             ActiveMenu::SubFormat => {
-                let mut c = popup_card(184.0, p);
-                for (val, lbl) in [("none", "None"), ("srt", "Export .SRT"), ("vtt", "Export .VTT")] {
+                let mut c = popup_card(194.0, p);
+                for (val, lbl) in [
+                    ("none", "None"),
+                    ("srt", "Export .SRT"),
+                    ("vtt", "Export .VTT"),
+                    ("ass", "Export .ASS (Styled)"),
+                ] {
                     let active = self.subtitle_format == val;
                     let v_s = val.to_string();
                     c = c.child(
@@ -246,6 +251,53 @@ impl StudioApp {
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.subtitle_format = v_s.clone();
+                            this.close_menu();
+                            cx.notify();
+                        })),
+                    );
+                }
+                c
+            }
+            ActiveMenu::SubFont => {
+                let mut c = popup_card(196.0, p);
+                for &font in SUBTITLE_FONTS {
+                    let active = self.subtitle_config.font_name == font;
+                    let f_s = font.to_string();
+                    c = c.child(
+                        menu_row_icon(
+                            SharedString::from(format!("sfont-{font}")),
+                            None,
+                            font,
+                            active,
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.subtitle_config.font_name = f_s.clone();
+                            this.close_menu();
+                            cx.notify();
+                        })),
+                    );
+                }
+                c
+            }
+            ActiveMenu::SubAnimation => {
+                let mut c = popup_card(172.0, p);
+                for anim in SubtitleAnimation::ALL {
+                    let active = self.subtitle_config.animation == anim;
+                    c = c.child(
+                        menu_row_icon(
+                            SharedString::from(format!("sanim-{}", anim.as_str())),
+                            None,
+                            anim.label(),
+                            active,
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.subtitle_config.animation = anim;
                             this.close_menu();
                             cx.notify();
                         })),
@@ -1040,7 +1092,7 @@ impl StudioApp {
                     Some(IconName::Captions),
                     "Export .SRT Subtitles",
                     false,
-                    self.running || !has_segs || self.translated_json_path.is_empty(),
+                    self.running || !has_segs,
                     false,
                     p,
                 )
@@ -1055,13 +1107,47 @@ impl StudioApp {
                     Some(IconName::Captions),
                     "Export .VTT Subtitles",
                     false,
-                    self.running || !has_segs || self.translated_json_path.is_empty(),
+                    self.running || !has_segs,
                     false,
                     p,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.close_menu();
                     this.export_subtitles_now("vtt", cx);
+                })),
+            )
+            .child(
+                menu_row_icon(
+                    "tm-exp-ass",
+                    Some(IconName::Sparkles),
+                    "Export .ASS Subtitles (Styled)",
+                    false,
+                    self.running || !has_segs,
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.close_menu();
+                    this.export_subtitles_now("ass", cx);
+                })),
+            )
+            .child(
+                menu_row_icon(
+                    "tm-quick-burn",
+                    Some(IconName::Film),
+                    if self.burning_subtitles_only {
+                        "Burning Subtitles…"
+                    } else {
+                        "Quick Burn Subtitles onto Video"
+                    },
+                    false,
+                    self.running || self.burning_subtitles_only || !has_segs || !has_media,
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.close_menu();
+                    this.quick_burn_subtitles_now(cx);
                 })),
             )
             .child(

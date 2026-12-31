@@ -71,6 +71,10 @@ pub struct DubbingOptions {
     pub subtitle_box: bool,
     pub subtitle_position: String,
     pub subtitle_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_config: Option<serde_json::Value>,
+    #[serde(default)]
+    pub soft_subtitles: bool,
     pub blur_region: Option<serde_json::Value>,
     pub fit_gaps: bool,
     #[serde(default = "default_true")]

@@ -121,6 +121,7 @@ def export_vertical_short(
     subtitle_margin_v: int = 64,
     subtitle_box: bool = True,
     subtitle_style: str = "capcut",
+    subtitle_config: dict[str, Any] | None = None,
     blur_region: dict[str, Any] | list[dict[str, Any]] | None = None,
     width: int = 1080,
     height: int = 1920,
@@ -137,7 +138,7 @@ def export_vertical_short(
         sub_path: Path | None = None
         if translated_json is not None and translated_json.is_file():
             normalized_style = (subtitle_style or "capcut").strip().lower()
-            if normalized_style in {"capcut", "karaoke"}:
+            if subtitle_config is not None or normalized_style != "classic":
                 sub_path = Path(tmp_dir) / "short_subs.ass"
                 export_subtitles(
                     translated_json_path=translated_json,
@@ -150,6 +151,7 @@ def export_vertical_short(
                     box=subtitle_box,
                     play_res_x=width,
                     play_res_y=height,
+                    subtitle_config=subtitle_config,
                 )
             else:
                 sub_path = Path(tmp_dir) / "short_subs.srt"
@@ -195,8 +197,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--subtitle-style",
         default="capcut",
-        choices=["capcut", "karaoke", "classic"],
-        help="Subtitle visual style (capcut animated pop-in, karaoke pill, or classic).",
+        choices=["classic", "softbox", "capcut", "karaoke", "bounce", "neon", "minimal", "news"],
+        help="Subtitle visual style.",
+    )
+    parser.add_argument(
+        "--subtitle-config",
+        default=None,
+        help="Optional JSON SubtitleConfig for full custom styling.",
     )
     parser.add_argument(
         "--blur-region",
@@ -212,6 +219,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         blur_region = json.loads(args.blur_region) if args.blur_region else None
+        subtitle_config = json.loads(args.subtitle_config) if args.subtitle_config else None
         out = export_vertical_short(
             video_path=args.video,
             output_path=args.output,
@@ -221,6 +229,7 @@ def main(argv: list[str] | None = None) -> int:
             subtitle_margin_v=args.subtitle_margin_v,
             subtitle_box=not args.no_subtitle_box,
             subtitle_style=args.subtitle_style,
+            subtitle_config=subtitle_config,
             blur_region=blur_region,
             width=args.width,
             height=args.height,

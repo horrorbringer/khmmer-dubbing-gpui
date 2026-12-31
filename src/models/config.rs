@@ -440,8 +440,13 @@ impl Default for LlmConfig {
 #[serde(rename_all = "lowercase")]
 pub enum SubtitleStyle {
     Classic,
+    Softbox,
     Capcut,
     Karaoke,
+    Bounce,
+    Neon,
+    Minimal,
+    News,
 }
 
 impl Default for SubtitleStyle {
@@ -451,11 +456,90 @@ impl Default for SubtitleStyle {
 }
 
 impl SubtitleStyle {
+    pub const ALL: [Self; 8] = [
+        Self::Classic,
+        Self::Softbox,
+        Self::Capcut,
+        Self::Karaoke,
+        Self::Bounce,
+        Self::Neon,
+        Self::Minimal,
+        Self::News,
+    ];
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Classic => "classic",
+            Self::Softbox => "softbox",
             Self::Capcut => "capcut",
             Self::Karaoke => "karaoke",
+            Self::Bounce => "bounce",
+            Self::Neon => "neon",
+            Self::Minimal => "minimal",
+            Self::News => "news",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Classic => "Cinema",
+            Self::Softbox => "Soft Box",
+            Self::Capcut => "CapCut",
+            Self::Karaoke => "Karaoke",
+            Self::Bounce => "Bounce",
+            Self::Neon => "Neon",
+            Self::Minimal => "Minimal",
+            Self::News => "News Bar",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubtitleAnimation {
+    None,
+    Pop,
+    Fade,
+    Slide,
+    Karaoke,
+    Bounce,
+}
+
+impl Default for SubtitleAnimation {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+impl SubtitleAnimation {
+    pub const ALL: [Self; 6] = [
+        Self::None,
+        Self::Pop,
+        Self::Fade,
+        Self::Slide,
+        Self::Karaoke,
+        Self::Bounce,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Pop => "pop",
+            Self::Fade => "fade",
+            Self::Slide => "slide",
+            Self::Karaoke => "karaoke",
+            Self::Bounce => "bounce",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Pop => "Pop-In",
+            Self::Fade => "Fade",
+            Self::Slide => "Slide Up",
+            Self::Karaoke => "Karaoke",
+            Self::Bounce => "Bounce",
         }
     }
 }
@@ -464,7 +548,9 @@ impl SubtitleStyle {
 #[serde(rename_all = "lowercase")]
 pub enum SubtitlePosition {
     Bottom,
+    Middle,
     Top,
+    Custom,
 }
 
 impl Default for SubtitlePosition {
@@ -474,12 +560,386 @@ impl Default for SubtitlePosition {
 }
 
 impl SubtitlePosition {
+    pub const ALL: [Self; 4] = [Self::Bottom, Self::Middle, Self::Top, Self::Custom];
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Bottom => "bottom",
+            Self::Middle => "middle",
             Self::Top => "top",
+            Self::Custom => "custom",
         }
     }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Bottom => "Bottom",
+            Self::Middle => "Middle",
+            Self::Top => "Top",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubtitleAlign {
+    Left,
+    Center,
+    Right,
+}
+
+impl Default for SubtitleAlign {
+    fn default() -> Self {
+        Self::Center
+    }
+}
+
+impl SubtitleAlign {
+    pub const ALL: [Self; 3] = [Self::Left, Self::Center, Self::Right];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Center => "center",
+            Self::Right => "right",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Left => "Left",
+            Self::Center => "Center",
+            Self::Right => "Right",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DualSubtitleOrder {
+    KmTop,
+    SrcTop,
+}
+
+impl Default for DualSubtitleOrder {
+    fn default() -> Self {
+        Self::KmTop
+    }
+}
+
+impl DualSubtitleOrder {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::KmTop => "km_top",
+            Self::SrcTop => "src_top",
+        }
+    }
+}
+
+pub const SUBTITLE_FONTS: &[&str] = &[
+    "Kantumruy Pro",
+    "Noto Sans Khmer",
+    "Battambang",
+    "Siemreap",
+    "Arial",
+    "Inter",
+];
+
+pub const SUBTITLE_TEXT_COLORS: &[(&str, u32)] = &[
+    ("White", 0xffffff),
+    ("Gold", 0xffe04c),
+    ("Yellow", 0xfacc15),
+    ("Cyan", 0x38bdf8),
+    ("Mint", 0x4ade80),
+    ("Pink", 0xf472b6),
+    ("Orange", 0xfb923c),
+    ("Black", 0x000000),
+];
+
+pub const SUBTITLE_BOX_COLORS: &[(&str, u32)] = &[
+    ("Black", 0x000000),
+    ("Charcoal", 0x09090b),
+    ("Navy", 0x0f172a),
+    ("Crimson", 0x991b1b),
+    ("White", 0xffffff),
+];
+
+pub const SPEAKER_SUBTITLE_COLORS: &[u32] = &[
+    0xffffff, 0xffe04c, 0x38bdf8, 0x4ade80, 0xf472b6, 0xfb923c, 0xc084fc, 0x2dd4bf,
+];
+
+fn default_sub_font_name() -> String {
+    "Kantumruy Pro".into()
+}
+fn default_half() -> f64 {
+    0.5
+}
+fn default_sub_custom_y() -> f64 {
+    0.86
+}
+fn default_white_color() -> BlurColor {
+    BlurColor(0xffffff)
+}
+fn default_gold_color() -> BlurColor {
+    BlurColor(0xffe04c)
+}
+fn default_outline_w() -> u32 {
+    3
+}
+fn default_shadow_d() -> u32 {
+    1
+}
+fn default_source_scale() -> f64 {
+    0.68
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleConfig {
+    #[serde(default = "default_sub_font_name")]
+    pub font_name: String,
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub align: SubtitleAlign,
+    #[serde(default = "default_half")]
+    pub custom_x: f64,
+    #[serde(default = "default_sub_custom_y")]
+    pub custom_y: f64,
+    #[serde(default = "default_white_color")]
+    pub text_color: BlurColor,
+    #[serde(default = "default_gold_color")]
+    pub highlight_color: BlurColor,
+    #[serde(default)]
+    pub outline_color: BlurColor,
+    #[serde(default = "default_outline_w")]
+    pub outline_width: u32,
+    #[serde(default = "default_shadow_d")]
+    pub shadow_depth: u32,
+    #[serde(default)]
+    pub box_color: BlurColor,
+    #[serde(default)]
+    pub box_opacity: f64,
+    #[serde(default)]
+    pub animation: SubtitleAnimation,
+    #[serde(default)]
+    pub max_chars_per_line: u32,
+    #[serde(default)]
+    pub per_speaker_colors: bool,
+    #[serde(default)]
+    pub dual_order: DualSubtitleOrder,
+    #[serde(default = "default_source_scale")]
+    pub source_scale: f64,
+    #[serde(default)]
+    pub chunk_words: u32,
+}
+
+impl Default for SubtitleConfig {
+    fn default() -> Self {
+        Self {
+            font_name: default_sub_font_name(),
+            bold: false,
+            italic: false,
+            align: SubtitleAlign::Center,
+            custom_x: 0.5,
+            custom_y: 0.86,
+            text_color: BlurColor(0xffffff),
+            highlight_color: BlurColor(0xffe04c),
+            outline_color: BlurColor(0x000000),
+            outline_width: 3,
+            shadow_depth: 1,
+            box_color: BlurColor(0x000000),
+            box_opacity: 0.0,
+            animation: SubtitleAnimation::None,
+            max_chars_per_line: 0,
+            per_speaker_colors: false,
+            dual_order: DualSubtitleOrder::KmTop,
+            source_scale: 0.68,
+            chunk_words: 0,
+        }
+    }
+}
+
+impl SubtitleConfig {
+    /// Returns `(font_size, margin_v, subtitle_box, config)` tuned for one of the 8 built-in presets.
+    pub fn preset_bundle(style: SubtitleStyle) -> (u32, u32, bool, Self) {
+        let base = Self::default();
+        match style {
+            SubtitleStyle::Classic => (22, 28, false, base),
+            SubtitleStyle::Softbox => (
+                22,
+                28,
+                true,
+                Self {
+                    box_color: BlurColor(0x09090b),
+                    box_opacity: 0.68,
+                    outline_width: 1,
+                    shadow_depth: 0,
+                    animation: SubtitleAnimation::Fade,
+                    ..base
+                },
+            ),
+            SubtitleStyle::Capcut => (
+                26,
+                36,
+                false,
+                Self {
+                    bold: true,
+                    text_color: BlurColor(0xffffff),
+                    highlight_color: BlurColor(0xffe04c),
+                    outline_color: BlurColor(0x000000),
+                    outline_width: 5,
+                    shadow_depth: 2,
+                    box_opacity: 0.0,
+                    animation: SubtitleAnimation::Karaoke,
+                    ..base
+                },
+            ),
+            SubtitleStyle::Karaoke => (
+                26,
+                36,
+                true,
+                Self {
+                    bold: true,
+                    text_color: BlurColor(0xffffff),
+                    highlight_color: BlurColor(0xffe347),
+                    outline_color: BlurColor(0x000000),
+                    outline_width: 3,
+                    shadow_depth: 0,
+                    box_color: BlurColor(0x000000),
+                    box_opacity: 0.72,
+                    animation: SubtitleAnimation::Karaoke,
+                    ..base
+                },
+            ),
+            SubtitleStyle::Bounce => (
+                28,
+                40,
+                false,
+                Self {
+                    bold: true,
+                    text_color: BlurColor(0xfacc15),
+                    highlight_color: BlurColor(0xffffff),
+                    outline_color: BlurColor(0x000000),
+                    outline_width: 5,
+                    shadow_depth: 3,
+                    box_opacity: 0.0,
+                    animation: SubtitleAnimation::Bounce,
+                    ..base
+                },
+            ),
+            SubtitleStyle::Neon => (
+                24,
+                34,
+                false,
+                Self {
+                    bold: true,
+                    text_color: BlurColor(0xe0f2fe),
+                    highlight_color: BlurColor(0x38bdf8),
+                    outline_color: BlurColor(0x0284c7),
+                    outline_width: 3,
+                    shadow_depth: 0,
+                    box_opacity: 0.0,
+                    animation: SubtitleAnimation::Fade,
+                    ..base
+                },
+            ),
+            SubtitleStyle::Minimal => (
+                20,
+                26,
+                false,
+                Self {
+                    text_color: BlurColor(0xf8fafc),
+                    highlight_color: BlurColor(0xf8fafc),
+                    outline_color: BlurColor(0x0f172a),
+                    outline_width: 1,
+                    shadow_depth: 1,
+                    box_opacity: 0.0,
+                    animation: SubtitleAnimation::Fade,
+                    ..base
+                },
+            ),
+            SubtitleStyle::News => (
+                22,
+                24,
+                true,
+                Self {
+                    bold: true,
+                    text_color: BlurColor(0xffffff),
+                    highlight_color: BlurColor(0x38bdf8),
+                    outline_color: BlurColor(0x0f172a),
+                    outline_width: 2,
+                    shadow_depth: 0,
+                    box_color: BlurColor(0x0f172a),
+                    box_opacity: 0.88,
+                    animation: SubtitleAnimation::Slide,
+                    ..base
+                },
+            ),
+        }
+    }
+
+    pub fn to_python_json(
+        &self,
+        style: SubtitleStyle,
+        font_size: u32,
+        margin_v: u32,
+        position: SubtitlePosition,
+        subtitle_box: bool,
+    ) -> serde_json::Value {
+        let effective_box = subtitle_box || self.box_opacity >= 0.04;
+        let effective_box_opacity = if effective_box {
+            if self.box_opacity >= 0.04 {
+                self.box_opacity.clamp(0.0, 1.0)
+            } else {
+                0.72
+            }
+        } else {
+            0.0
+        };
+        serde_json::json!({
+            "style": style.as_str(),
+            "font_name": self.font_name,
+            "font_size": font_size.clamp(12, 64),
+            "margin_v": margin_v.clamp(4, 240),
+            "position": position.as_str(),
+            "align": self.align.as_str(),
+            "custom_x": self.custom_x.clamp(0.05, 0.95),
+            "custom_y": self.custom_y.clamp(0.06, 0.96),
+            "bold": self.bold,
+            "italic": self.italic,
+            "text_color": self.text_color.to_hex(),
+            "highlight_color": self.highlight_color.to_hex(),
+            "outline_color": self.outline_color.to_hex(),
+            "outline_width": self.outline_width.min(8),
+            "shadow_depth": self.shadow_depth.min(6),
+            "box": effective_box,
+            "box_color": self.box_color.to_hex(),
+            "box_opacity": effective_box_opacity,
+            "animation": self.animation.as_str(),
+            "max_chars_per_line": self.max_chars_per_line.min(80),
+            "per_speaker_colors": self.per_speaker_colors,
+            "dual_order": self.dual_order.as_str(),
+            "source_scale": self.source_scale.clamp(0.45, 1.0),
+            "chunk_words": self.chunk_words.min(8),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitlePreset {
+    pub id: String,
+    pub name: String,
+    pub style: SubtitleStyle,
+    pub font_size: u32,
+    pub margin_v: u32,
+    pub position: SubtitlePosition,
+    pub subtitle_box: bool,
+    pub config: SubtitleConfig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1244,6 +1704,10 @@ pub struct StudioToolDefaults {
     pub subtitle_position: SubtitlePosition,
     #[serde(default)]
     pub subtitle_style: SubtitleStyle,
+    #[serde(default)]
+    pub subtitle_config: SubtitleConfig,
+    #[serde(default)]
+    pub soft_subtitles: bool,
     #[serde(default = "default_true")]
     pub show_subtitle_overlay: bool,
     #[serde(default)]
@@ -1307,6 +1771,8 @@ impl Default for StudioToolDefaults {
             subtitle_box: false,
             subtitle_position: SubtitlePosition::Bottom,
             subtitle_style: SubtitleStyle::Classic,
+            subtitle_config: SubtitleConfig::default(),
+            soft_subtitles: false,
             show_subtitle_overlay: true,
             dock_collapsed: false,
         }

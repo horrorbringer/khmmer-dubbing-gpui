@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use crate::models::config::{AsrBackend, BlurRegion, SubtitlePosition, SubtitleStyle};
+use crate::models::config::{
+    AsrBackend, BlurRegion, SubtitleConfig, SubtitlePosition, SubtitleStyle,
+};
 use crate::models::segment::Segment;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +45,10 @@ pub struct StudioSession {
     pub subtitle_position: SubtitlePosition,
     #[serde(default)]
     pub subtitle_style: SubtitleStyle,
+    #[serde(default)]
+    pub subtitle_config: SubtitleConfig,
+    #[serde(default)]
+    pub soft_subtitles: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +93,12 @@ pub struct KhmerDubProjectFile {
     pub subtitle_box: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle_position: Option<SubtitlePosition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_style: Option<SubtitleStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_config: Option<SubtitleConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_subtitles: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diarize: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,6 +205,9 @@ impl KhmerDubProjectFile {
             subtitle_margin_v: None,
             subtitle_box: None,
             subtitle_position: None,
+            subtitle_style: None,
+            subtitle_config: None,
+            soft_subtitles: None,
             diarize: None,
             num_speakers: None,
             blur_regions: Vec::new(),

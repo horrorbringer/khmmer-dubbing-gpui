@@ -86,6 +86,8 @@ pub enum ActiveMenu {
     SubFormat,
     SubFontSize,
     SubMargin,
+    SubFont,
+    SubAnimation,
     VoiceCast,
     SpeakerVoice(String),
     MergeSpeaker(String),
@@ -157,6 +159,18 @@ pub enum TimelineDragKind {
     BlurAngleSlider {
         idx: usize,
     },
+    SubtitleMove {
+        origin_x: f32,
+        origin_y: f32,
+        initial_x: f64,
+        initial_y: f64,
+    },
+    SubtitleSizeSlider,
+    SubtitleOutlineSlider,
+    SubtitleShadowSlider,
+    SubtitleBoxOpacitySlider,
+    SubtitleMarginSlider,
+    SubtitleMaxCharsSlider,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -213,6 +227,12 @@ pub struct StudioApp {
     pub subtitle_box: bool,
     pub subtitle_position: SubtitlePosition,
     pub subtitle_style: SubtitleStyle,
+    pub subtitle_config: SubtitleConfig,
+    pub soft_subtitles: bool,
+    pub show_safe_zones: bool,
+    pub subtitle_presets: Vec<SubtitlePreset>,
+    pub subtitle_center_snap: bool,
+    pub burning_subtitles_only: bool,
     pub blur_regions: Vec<BlurRegion>,
     pub selected_blur_idx: Option<usize>,
     pub blur_draw_mode: bool,
@@ -362,6 +382,12 @@ pub struct StudioApp {
     pub blur_opacity_slider_bounds: Bounds<Pixels>,
     pub blur_feather_slider_bounds: Bounds<Pixels>,
     pub blur_angle_slider_bounds: Bounds<Pixels>,
+    pub sub_size_slider_bounds: Bounds<Pixels>,
+    pub sub_outline_slider_bounds: Bounds<Pixels>,
+    pub sub_shadow_slider_bounds: Bounds<Pixels>,
+    pub sub_box_opacity_slider_bounds: Bounds<Pixels>,
+    pub sub_margin_slider_bounds: Bounds<Pixels>,
+    pub sub_max_chars_slider_bounds: Bounds<Pixels>,
     pub timeline_scroll_handle: ScrollHandle,
 
     // Cached derived script metrics (avoids recomputing O(N) stats on 60 FPS video ticks)
@@ -405,6 +431,7 @@ impl StudioApp {
         llm_config.ensure_providers();
         let glossary_entries = storage.load_glossary();
         let voice_profiles = storage.load_voice_profiles();
+        let subtitle_presets = storage.load_subtitle_presets();
         let recent_sessions = storage.load_recent_sessions();
         let skipped_update_version = storage.load_skipped_update();
         let batch_state = storage.load_batch_queue();
@@ -622,6 +649,12 @@ impl StudioApp {
             subtitle_box: defaults.subtitle_box,
             subtitle_position: defaults.subtitle_position,
             subtitle_style: defaults.subtitle_style,
+            subtitle_config: defaults.subtitle_config,
+            soft_subtitles: defaults.soft_subtitles,
+            show_safe_zones: false,
+            subtitle_presets,
+            subtitle_center_snap: false,
+            burning_subtitles_only: false,
             blur_regions: Vec::new(),
             selected_blur_idx: None,
             blur_draw_mode: false,
@@ -755,6 +788,12 @@ impl StudioApp {
             blur_opacity_slider_bounds: Bounds::default(),
             blur_feather_slider_bounds: Bounds::default(),
             blur_angle_slider_bounds: Bounds::default(),
+            sub_size_slider_bounds: Bounds::default(),
+            sub_outline_slider_bounds: Bounds::default(),
+            sub_shadow_slider_bounds: Bounds::default(),
+            sub_box_opacity_slider_bounds: Bounds::default(),
+            sub_margin_slider_bounds: Bounds::default(),
+            sub_max_chars_slider_bounds: Bounds::default(),
             timeline_scroll_handle: ScrollHandle::new(),
             script_rev: 1,
             script_cache: RefCell::new(None),
@@ -1799,6 +1838,8 @@ impl StudioApp {
             subtitle_box: self.subtitle_box,
             subtitle_position: self.subtitle_position,
             subtitle_style: self.subtitle_style,
+            subtitle_config: self.subtitle_config.clone(),
+            soft_subtitles: self.soft_subtitles,
             show_subtitle_overlay: self.show_subtitle_overlay,
             dock_collapsed: self.dock_collapsed,
         };
@@ -1833,6 +1874,8 @@ impl StudioApp {
         self.subtitle_box = d.subtitle_box;
         self.subtitle_position = d.subtitle_position;
         self.subtitle_style = d.subtitle_style;
+        self.subtitle_config = d.subtitle_config.clone();
+        self.soft_subtitles = d.soft_subtitles;
         self.show_subtitle_overlay = d.show_subtitle_overlay;
         self.dock_collapsed = d.dock_collapsed;
         self.storage.save_defaults(&d);
@@ -1919,6 +1962,8 @@ impl StudioApp {
             subtitle_box: self.subtitle_box,
             subtitle_position: self.subtitle_position,
             subtitle_style: self.subtitle_style,
+            subtitle_config: self.subtitle_config.clone(),
+            soft_subtitles: self.soft_subtitles,
         };
         self.recent_sessions.retain(|s| s.id != id);
         self.recent_sessions.insert(0, entry);
@@ -1955,6 +2000,8 @@ impl StudioApp {
         self.subtitle_box = session.subtitle_box;
         self.subtitle_position = session.subtitle_position;
         self.subtitle_style = session.subtitle_style;
+        self.subtitle_config = session.subtitle_config;
+        self.soft_subtitles = session.soft_subtitles;
 
         if !session.video_path.is_empty() {
             self.open_video_file(session.video_path, cx);
@@ -2369,6 +2416,209 @@ impl StudioApp {
         }
     }
 
+    pub fn subtitle_config_payload(&self) -> serde_json::Value {
+        self.subtitle_config.to_python_json(
+            self.subtitle_style,
+            self.subtitle_font_size,
+            self.subtitle_margin_v,
+            self.subtitle_position,
+            self.subtitle_box,
+        )
+    }
+
+    pub fn apply_subtitle_style_preset(&mut self, style: SubtitleStyle, cx: &mut Context<Self>) {
+        let (sz, mg, bx, mut cfg) = SubtitleConfig::preset_bundle(style);
+        // Preserve user's chosen font family, custom position, dual order, and viral chunk setting
+        cfg.font_name = self.subtitle_config.font_name.clone();
+        cfg.align = self.subtitle_config.align;
+        cfg.custom_x = self.subtitle_config.custom_x;
+        cfg.custom_y = self.subtitle_config.custom_y;
+        cfg.per_speaker_colors = self.subtitle_config.per_speaker_colors;
+        cfg.dual_order = self.subtitle_config.dual_order;
+        cfg.source_scale = self.subtitle_config.source_scale;
+        cfg.max_chars_per_line = self.subtitle_config.max_chars_per_line;
+        cfg.chunk_words = self.subtitle_config.chunk_words;
+        self.subtitle_style = style;
+        self.subtitle_font_size = sz;
+        self.subtitle_margin_v = mg;
+        self.subtitle_box = bx;
+        self.subtitle_config = cfg;
+        cx.notify();
+    }
+
+    pub fn save_current_subtitle_preset(&mut self, cx: &mut Context<Self>) {
+        let next_num = self.subtitle_presets.len() + 1;
+        let name = format!("{} #{}", self.subtitle_style.label(), next_num);
+        let id = format!("subpre-{}", chrono::Utc::now().timestamp_millis());
+        let preset = SubtitlePreset {
+            id,
+            name: name.clone(),
+            style: self.subtitle_style,
+            font_size: self.subtitle_font_size,
+            margin_v: self.subtitle_margin_v,
+            position: self.subtitle_position,
+            subtitle_box: self.subtitle_box,
+            config: self.subtitle_config.clone(),
+        };
+        self.subtitle_presets.insert(0, preset);
+        self.subtitle_presets.truncate(16);
+        self.storage.save_subtitle_presets(&self.subtitle_presets);
+        self.status_label = format!("Saved subtitle preset '{name}'");
+        cx.notify();
+    }
+
+    pub fn apply_saved_subtitle_preset(&mut self, preset: &SubtitlePreset, cx: &mut Context<Self>) {
+        self.subtitle_style = preset.style;
+        self.subtitle_font_size = preset.font_size;
+        self.subtitle_margin_v = preset.margin_v;
+        self.subtitle_position = preset.position;
+        self.subtitle_box = preset.subtitle_box;
+        self.subtitle_config = preset.config.clone();
+        self.status_label = format!("Applied subtitle preset '{}'", preset.name);
+        cx.notify();
+    }
+
+    pub fn delete_subtitle_preset(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.subtitle_presets.retain(|p| p.id != id);
+        self.storage.save_subtitle_presets(&self.subtitle_presets);
+        cx.notify();
+    }
+
+    pub fn shift_all_subtitles(&mut self, delta_sec: f64, cx: &mut Context<Self>) {
+        if self.segments.is_empty() || self.running {
+            return;
+        }
+        self.push_undo_snapshot();
+        self.segments = shift_segments_time(&self.segments, delta_sec);
+        self.mark_script_dirty();
+        self.status_label = format!(
+            "Shifted {} subtitles by {:+.2}s",
+            self.segments.len(),
+            delta_sec
+        );
+        cx.notify();
+    }
+
+    pub fn close_all_subtitle_gaps(&mut self, cx: &mut Context<Self>) {
+        if self.segments.is_empty() || self.running {
+            return;
+        }
+        let (next, closed) = close_subtitle_gaps(&self.segments, 0.25);
+        if closed == 0 {
+            self.status_label = "No tiny subtitle gaps (<0.25s) to close".to_string();
+            cx.notify();
+            return;
+        }
+        self.push_undo_snapshot();
+        self.segments = next;
+        self.mark_script_dirty();
+        self.status_label = format!("Closed {closed} short subtitle gaps (<0.25s)");
+        cx.notify();
+    }
+
+    pub fn auto_format_all_subtitles(&mut self, cx: &mut Context<Self>) {
+        if self.segments.is_empty() || self.running {
+            return;
+        }
+        let max_chars = if self.subtitle_config.max_chars_per_line > 0 {
+            self.subtitle_config.max_chars_per_line as usize
+        } else {
+            34
+        };
+        let (next, touched) = auto_format_subtitles(&self.segments, max_chars, 0.8);
+        if touched == 0 {
+            self.status_label = "Subtitles are already cleanly formatted".to_string();
+            cx.notify();
+            return;
+        }
+        self.push_undo_snapshot();
+        self.segments = next;
+        self.mark_script_dirty();
+        self.status_label = format!("Formatted {touched} subtitle lines (Khmer-safe wrap)");
+        cx.notify();
+    }
+
+    pub fn quick_burn_subtitles_now(&mut self, cx: &mut Context<Self>) {
+        let src = if !self.finished_video.is_empty() && PathBuf::from(&self.finished_video).is_file() {
+            self.finished_video.clone()
+        } else {
+            self.video_path.clone()
+        };
+        if src.trim().is_empty() || self.segments.is_empty() || self.running || self.burning_subtitles_only {
+            return;
+        }
+        // Ensure translated JSON exists on disk for Python subtitle renderer
+        let tj_path = if !self.translated_json_path.trim().is_empty() {
+            let _ = backend::save_translated_segments(&self.translated_json_path, &self.segments);
+            self.translated_json_path.clone()
+        } else {
+            let tmp = std::env::temp_dir()
+                .join(format!("khmer_quick_burn_{}.json", chrono::Utc::now().timestamp_millis()))
+                .to_string_lossy()
+                .into_owned();
+            if let Err(e) = backend::save_translated_segments(&tmp, &self.segments) {
+                self.error_msg = e;
+                cx.notify();
+                return;
+            }
+            tmp
+        };
+
+        let dir = PathBuf::from(&src)
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let stem = get_base_name(&src)
+            .rsplit_once('.')
+            .map(|(s, _)| s.to_string())
+            .unwrap_or_else(|| "video".to_string());
+        let suggested = format!("{stem}_subbed.mp4");
+        let dual = self.dual_subtitles;
+        let soft_cc = self.soft_subtitles;
+        let sub_cfg = self.subtitle_config_payload();
+        let blur = self.active_blur_payload();
+
+        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let out_str = path.to_string_lossy().into_owned();
+                let _ = this.update(cx, |app, cx| {
+                    app.burning_subtitles_only = true;
+                    app.error_msg.clear();
+                    app.status_label = "Quick-burning styled subtitles onto video…".to_string();
+                    cx.notify();
+                });
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        backend::quick_burn_subtitles(
+                            &src,
+                            &tj_path,
+                            &out_str,
+                            dual,
+                            soft_cc,
+                            Some(&sub_cfg),
+                            blur.as_ref(),
+                        )
+                    })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    app.burning_subtitles_only = false;
+                    match res {
+                        Ok(out) => {
+                            app.finished_video = out.clone();
+                            app.status_label =
+                                format!("Quick-burned subtitles: {}", get_base_name(&out));
+                        }
+                        Err(e) => app.error_msg = e,
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn active_blur_payload(&self) -> Option<serde_json::Value> {
         let enabled: Vec<BlurRegion> = self
             .blur_regions
@@ -2546,6 +2796,8 @@ impl StudioApp {
             subtitle_box: self.subtitle_box,
             subtitle_position: self.subtitle_position.as_str().to_string(),
             subtitle_style: Some(self.subtitle_style.as_str().to_string()),
+            subtitle_config: Some(self.subtitle_config_payload()),
+            soft_subtitles: self.soft_subtitles,
             blur_region,
             fit_gaps: self.fit_gaps,
             match_delivery: self.match_delivery,
@@ -3258,10 +3510,24 @@ impl StudioApp {
     }
 
     pub fn export_subtitles_now(&mut self, format: &str, cx: &mut Context<Self>) {
-        if self.translated_json_path.trim().is_empty() || self.segments.is_empty() {
+        if self.segments.is_empty() {
             return;
         }
-        let _ = backend::save_translated_segments(&self.translated_json_path, &self.segments);
+        let tj = if !self.translated_json_path.trim().is_empty() {
+            let _ = backend::save_translated_segments(&self.translated_json_path, &self.segments);
+            self.translated_json_path.clone()
+        } else {
+            let tmp = std::env::temp_dir()
+                .join(format!("khmer_sub_export_{}.json", chrono::Utc::now().timestamp_millis()))
+                .to_string_lossy()
+                .into_owned();
+            if let Err(e) = backend::save_translated_segments(&tmp, &self.segments) {
+                self.error_msg = e;
+                cx.notify();
+                return;
+            }
+            tmp
+        };
         let dir = PathBuf::from(&self.video_path)
             .parent()
             .map(PathBuf::from)
@@ -3272,8 +3538,8 @@ impl StudioApp {
             .unwrap_or_else(|| "subtitles".to_string());
         let suggested = format!("{stem}_km.{format}");
         let fmt = format.to_string();
-        let tj = self.translated_json_path.clone();
         let dual = self.dual_subtitles;
+        let sub_cfg = self.subtitle_config_payload();
         let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
 
         cx.spawn(async move |this, cx| {
@@ -3281,7 +3547,9 @@ impl StudioApp {
                 let out_str = path.to_string_lossy().into_owned();
                 let res = cx
                     .background_executor()
-                    .spawn(async move { backend::export_subtitles_file(&tj, &out_str, &fmt, dual) })
+                    .spawn(async move {
+                        backend::export_subtitles_file(&tj, &out_str, &fmt, dual, Some(&sub_cfg))
+                    })
                     .await;
                 let _ = this.update(cx, |app, cx| {
                     match res {
@@ -3375,6 +3643,7 @@ impl StudioApp {
         } else {
             self.subtitle_style.as_str().to_string()
         };
+        let sub_cfg = self.subtitle_config_payload();
         let blur = self.active_blur_payload();
 
         let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
@@ -3396,6 +3665,7 @@ impl StudioApp {
                             font_size,
                             sub_box,
                             Some(&style),
+                            Some(&sub_cfg),
                             blur.as_ref(),
                         )
                     })
@@ -3446,6 +3716,9 @@ impl StudioApp {
             subtitle_margin_v: Some(self.subtitle_margin_v),
             subtitle_box: Some(self.subtitle_box),
             subtitle_position: Some(self.subtitle_position),
+            subtitle_style: Some(self.subtitle_style),
+            subtitle_config: Some(self.subtitle_config.clone()),
+            soft_subtitles: Some(self.soft_subtitles),
             diarize: Some(self.diarize),
             num_speakers: Some(self.num_speakers.clone()),
             blur_regions: self.blur_regions.clone(),
@@ -3524,6 +3797,15 @@ impl StudioApp {
                 }
                 if let Some(v) = proj.subtitle_position {
                     self.subtitle_position = v;
+                }
+                if let Some(v) = proj.subtitle_style {
+                    self.subtitle_style = v;
+                }
+                if let Some(v) = proj.subtitle_config {
+                    self.subtitle_config = v;
+                }
+                if let Some(v) = proj.soft_subtitles {
+                    self.soft_subtitles = v;
                 }
                 if let Some(v) = proj.diarize {
                     self.diarize = v;
@@ -4966,6 +5248,7 @@ impl Render for StudioApp {
                         }
                         this.snap_guide_time = None;
                         this.blur_center_snap = (false, false);
+                        this.subtitle_center_snap = false;
                         cx.notify();
                     }
                 }),

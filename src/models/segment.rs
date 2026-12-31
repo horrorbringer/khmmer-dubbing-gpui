@@ -418,6 +418,152 @@ pub fn merge_imported_subtitle_preserving_speakers(
     (merged, preserved)
 }
 
+/// Shift all segment timestamps by `delta_sec` (clamped at 0.0s, preserving durations).
+pub fn shift_segments_time(segments: &[Segment], delta_sec: f64) -> Vec<Segment> {
+    if delta_sec.abs() < 1e-4 {
+        return segments.to_vec();
+    }
+    segments
+        .iter()
+        .map(|s| {
+            let dur = (s.end - s.start).max(0.15);
+            let start = ((s.start + delta_sec).max(0.0) * 100.0).round() / 100.0;
+            let end = ((start + dur) * 100.0).round() / 100.0;
+            Segment {
+                start,
+                end,
+                ..s.clone()
+            }
+        })
+        .collect()
+}
+
+/// Close short flicker gaps (`<= max_gap_sec`) between consecutive subtitles cleanly.
+pub fn close_subtitle_gaps(segments: &[Segment], max_gap_sec: f64) -> (Vec<Segment>, usize) {
+    let mut out = segments.to_vec();
+    let mut closed = 0usize;
+    for i in 0..out.len().saturating_sub(1) {
+        let gap = out[i + 1].start - out[i].end;
+        if gap > 0.005 && gap <= max_gap_sec {
+            out[i].end = out[i + 1].start;
+            closed += 1;
+        }
+    }
+    (out, closed)
+}
+
+/// Split a Unicode / Khmer string into grapheme clusters without breaking Khmer coeng subscripts.
+fn split_khmer_clusters(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut clusters = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let start = i;
+        i += 1;
+        while i < chars.len() {
+            let cp = chars[i] as u32;
+            if cp == 0x17D2 && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if (0x17B4..=0x17D3).contains(&cp) || cp == 0x17DD || cp == 0x200B {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        clusters.push(chars[start..i].iter().collect());
+    }
+    clusters
+}
+
+/// Wrap text cleanly to at most `max_chars` per line without breaking Khmer coeng clusters.
+pub fn wrap_khmer_subtitle_line(text: &str, max_chars: usize) -> String {
+    let cleaned: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if max_chars == 0 || cleaned.chars().count() <= max_chars {
+        return cleaned;
+    }
+    let words: Vec<&str> = cleaned.split(' ').collect();
+    if words.len() > 1 && words.iter().all(|w| w.chars().count() <= max_chars) {
+        let mut lines = Vec::new();
+        let mut cur = String::new();
+        for w in words {
+            if cur.is_empty() {
+                cur.push_str(w);
+            } else if cur.chars().count() + 1 + w.chars().count() <= max_chars {
+                cur.push(' ');
+                cur.push_str(w);
+            } else {
+                lines.push(cur);
+                cur = w.to_string();
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+        return lines.join("\n");
+    }
+
+    let clusters = split_khmer_clusters(&cleaned);
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for cl in clusters {
+        if !cur.is_empty() && cur.chars().count() + cl.chars().count() > max_chars {
+            lines.push(cur.trim().to_string());
+            cur = cl.trim_start().to_string();
+        } else {
+            cur.push_str(&cl);
+        }
+    }
+    if !cur.trim().is_empty() {
+        lines.push(cur.trim().to_string());
+    }
+    lines.join("\n")
+}
+
+/// Auto-format subtitles: clean whitespace, clamp minimum readable duration (`min_dur`),
+/// close micro-overlaps, and apply Khmer-safe line wrapping (`max_chars`).
+pub fn auto_format_subtitles(
+    segments: &[Segment],
+    max_chars: usize,
+    min_dur: f64,
+) -> (Vec<Segment>, usize) {
+    let mut out = segments.to_vec();
+    let mut touched = 0usize;
+    let total = out.len();
+    for i in 0..total {
+        let next_start = out.get(i + 1).map(|n| n.start);
+        let seg = &mut out[i];
+        let mut changed = false;
+
+        let wrapped = if max_chars > 0 {
+            wrap_khmer_subtitle_line(&seg.km_text, max_chars)
+        } else {
+            seg.km_text.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        if wrapped != seg.km_text {
+            seg.km_text = wrapped;
+            changed = true;
+        }
+
+        let target_end = (seg.start + min_dur).max(seg.end);
+        let clamped_end = if let Some(ns) = next_start {
+            target_end.min((ns - 0.02).max(seg.start + 0.15))
+        } else {
+            target_end
+        };
+        let rounded_end = (clamped_end * 100.0).round() / 100.0;
+        if (rounded_end - seg.end).abs() > 0.01 {
+            seg.end = rounded_end;
+            changed = true;
+        }
+        if changed {
+            touched += 1;
+        }
+    }
+    (out, touched)
+}
+
 /// Prompt style for Manual Translate (Browser).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ManualTranslatePromptMode {
@@ -915,5 +1061,27 @@ mod tests {
         let plain_json = serde_json::to_string(&plain).unwrap();
         assert!(!plain_json.contains("\"voice\""));
         assert!(!plain_json.contains("\"style\""));
+    }
+
+    #[test]
+    fn subtitle_timing_shift_gap_close_and_khmer_wrap() {
+        let items = vec![
+            seg(1.0, 2.0, "សួស្តីអ្នកទាំងអស់គ្នាថ្ងៃនេះសប្បាយណាស់"),
+            seg(2.18, 3.0, "សូមស្វាគមន៍"),
+        ];
+        let shifted = shift_segments_time(&items, -0.5);
+        assert!((shifted[0].start - 0.5).abs() < 0.001);
+        assert!((shifted[0].end - 1.5).abs() < 0.001);
+
+        let (closed, n_closed) = close_subtitle_gaps(&items, 0.25);
+        assert_eq!(n_closed, 1);
+        assert!((closed[0].end - 2.18).abs() < 0.001);
+
+        let wrapped = wrap_khmer_subtitle_line("សួស្តីអ្នកទាំងអស់គ្នាថ្ងៃនេះសប្បាយណាស់", 18);
+        assert!(wrapped.contains('\n'));
+        // Never break a line immediately before a Khmer coeng (\u17D2)
+        for line in wrapped.lines() {
+            assert!(!line.starts_with('\u{17D2}'));
+        }
     }
 }

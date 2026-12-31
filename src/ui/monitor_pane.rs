@@ -6,7 +6,9 @@ use crate::backend;
 use crate::models::{
     blur_region_corners_px, blur_region_handles_px, blur_region_opposite_anchor_px,
     blur_region_shape_points_px, compute_video_content_rect, format_timecode_padded,
-    point_in_blur_region, BlurMode, BlurRegion, BlurShape, SubtitlePosition, SubtitleStyle,
+    point_in_blur_region, wrap_khmer_subtitle_line, BlurMode, BlurRegion, BlurShape,
+    DualSubtitleOrder, SubtitleAlign, SubtitleAnimation, SubtitlePosition, SubtitleStyle,
+    SPEAKER_SUBTITLE_COLORS,
 };
 use crate::theme::{
     color_with_alpha, neutral_overlay, StudioPalette, StudioTokens, MONO_FONT_FAMILY,
@@ -191,6 +193,30 @@ impl StudioApp {
                                     "Hide subtitle preview overlay"
                                 } else {
                                     "Show subtitle preview overlay"
+                                },
+                            ))
+                            .child(with_tooltip(
+                                studio_icon_btn_svg(
+                                    "mon-safe-zones",
+                                    IconName::Square,
+                                    if self.show_safe_zones {
+                                        PillVariant::PrimaryGhost
+                                    } else {
+                                        PillVariant::Subtle
+                                    },
+                                    !has_video,
+                                    p,
+                                )
+                                .h(px(23.0))
+                                .min_w(px(23.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_safe_zones = !this.show_safe_zones;
+                                    cx.notify();
+                                })),
+                                if self.show_safe_zones {
+                                    "Hide safe-zone & TikTok/Reels guides"
+                                } else {
+                                    "Show safe-zone & TikTok/Reels guides"
                                 },
                             ))
                             .child(with_tooltip(
@@ -598,7 +624,24 @@ impl StudioApp {
         let overlay_seg = if self.show_subtitle_overlay
             && !(self.monitor_mode == MonitorMode::Dubbed && self.burn_subtitles)
         {
-            self.preview_overlay_segment().cloned()
+            self.preview_overlay_segment().cloned().or_else(|| {
+                if self.tools_tab == crate::ui::ToolsTab::Subtitles && self.burn_subtitles {
+                    Some(crate::models::Segment {
+                        start: 0.0,
+                        end: 2.0,
+                        speaker: "SPEAKER_00".into(),
+                        source_text: "Sample caption preview".into(),
+                        km_text: "សួស្តី! នេះជាឧទាហរណ៍អក្សររត់ខ្មែរ".into(),
+                        voice: None,
+                        rate: None,
+                        pitch: None,
+                        emotion: None,
+                        style: None,
+                    })
+                } else {
+                    None
+                }
+            })
         } else {
             None
         };
@@ -768,95 +811,324 @@ impl StudioApp {
             );
         }
 
-        // Live WYSIWYG Khmer & Dual Subtitle Overlay (below blur transform gizmo)
+        // Live Interactive & Draggable WYSIWYG Subtitle Overlay (aligned to exact video content rect!)
         if let Some(seg) = overlay_seg {
-            let margin_px = ((self.subtitle_margin_v as f32) * 0.45).clamp(6.0, 64.0);
-            let km_font = ((self.subtitle_font_size as f32) * 0.65).clamp(11.0, 26.0);
-            let src_font = (km_font * 0.78).max(10.0);
+            let sx = f32::from(self.video_stage_bounds.origin.x);
+            let sy = f32::from(self.video_stage_bounds.origin.y);
+            let sw = f32::from(self.video_stage_bounds.size.width);
+            let sh = f32::from(self.video_stage_bounds.size.height);
+            let (vx, vy, vw, vh) = if sw > 20.0 && sh > 20.0 {
+                compute_video_content_rect(
+                    sx,
+                    sy,
+                    sw,
+                    sh,
+                    self.video_natural_size.0,
+                    self.video_natural_size.1,
+                )
+            } else {
+                (0.0, 0.0, 640.0, 360.0)
+            };
+            let local_vx = (vx - sx).max(0.0);
+            let local_vy = (vy - sy).max(0.0);
 
-            let mut sub_wrap = div()
-                .absolute()
-                .left(px(12.0))
-                .right(px(12.0))
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(3.0));
-            sub_wrap = match self.subtitle_position {
-                SubtitlePosition::Top => sub_wrap.top(px(margin_px)),
-                SubtitlePosition::Bottom => sub_wrap.bottom(px(margin_px)),
+            let cfg = &self.subtitle_config;
+            let scale_y = (vh / 420.0).clamp(0.45, 1.5);
+            let km_font = ((self.subtitle_font_size as f32) * scale_y).clamp(11.0, 42.0);
+            let src_font = (km_font * (cfg.source_scale as f32)).max(9.5);
+            let margin_px = ((self.subtitle_margin_v as f32) * (vh / 720.0)).clamp(6.0, vh * 0.45);
+
+            // Resolve speaker color when per_speaker_colors is active
+            let spk_color_u32 = if cfg.per_speaker_colors {
+                let mut seen: Vec<&str> = Vec::new();
+                for s in &self.segments {
+                    if !seen.contains(&s.speaker.as_str()) {
+                        seen.push(s.speaker.as_str());
+                    }
+                }
+                let spk_idx = seen
+                    .iter()
+                    .position(|&s| s == seg.speaker.as_str())
+                    .unwrap_or(0);
+                Some(SPEAKER_SUBTITLE_COLORS[spk_idx % SPEAKER_SUBTITLE_COLORS.len()])
+            } else {
+                None
             };
 
-            if !seg.km_text.trim().is_empty() {
-                let km_pill = match self.subtitle_style {
-                    SubtitleStyle::Capcut => div()
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .bg(neutral_overlay(0.35))
-                        .text_size(px(km_font))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(0xffe04c))
-                        .text_center()
-                        .child(seg.km_text.clone()),
-                    SubtitleStyle::Karaoke => div()
-                        .px(px(10.0))
-                        .py(px(3.0))
-                        .rounded(px(7.0))
-                        .bg(neutral_overlay(0.80))
-                        .border_1()
-                        .border_color(color_with_alpha(0xffe347, 0.45))
-                        .text_size(px(km_font))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(0xffe347))
-                        .text_center()
-                        .child(seg.km_text.clone()),
-                    SubtitleStyle::Classic => {
-                        let bg = if self.burn_subtitles && !self.subtitle_box {
-                            neutral_overlay(0.42)
-                        } else {
-                            neutral_overlay(0.82)
-                        };
-                        div()
-                            .px(px(9.0))
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .bg(bg)
-                            .border_1()
-                            .border_color(color_with_alpha(0xffffff, 0.14))
-                            .text_size(px(km_font))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xffffff))
-                            .text_center()
-                            .child(seg.km_text.clone())
-                    }
-                };
-                sub_wrap = sub_wrap.child(km_pill);
-            }
+            let primary_text_u32 = if let Some(sc) = spk_color_u32 {
+                sc
+            } else if cfg.animation == SubtitleAnimation::Karaoke
+                || matches!(self.subtitle_style, SubtitleStyle::Capcut | SubtitleStyle::Karaoke)
+            {
+                cfg.highlight_color.0
+            } else {
+                cfg.text_color.0
+            };
 
-            if self.dual_subtitles && !seg.source_text.trim().is_empty() {
-                sub_wrap = sub_wrap.child(
+            let effective_box = self.subtitle_box || cfg.box_opacity >= 0.04;
+            let box_alpha = if effective_box {
+                if cfg.box_opacity >= 0.04 {
+                    cfg.box_opacity as f32
+                } else {
+                    0.72
+                }
+            } else {
+                0.0
+            };
+            let bg_col = if box_alpha > 0.02 {
+                color_with_alpha(cfg.box_color.0, box_alpha)
+            } else if cfg.outline_width > 0 || cfg.shadow_depth > 0 {
+                // Soft readability halo matching ASS outline/shadow when box is off
+                color_with_alpha(cfg.outline_color.0, 0.34)
+            } else {
+                transparent_black()
+            };
+            let border_col = if self.subtitle_style == SubtitleStyle::Neon {
+                color_with_alpha(cfg.outline_color.0, 0.85)
+            } else if box_alpha > 0.02 {
+                color_with_alpha(cfg.outline_color.0, 0.35)
+            } else if cfg.outline_width >= 2 {
+                color_with_alpha(cfg.outline_color.0, 0.50)
+            } else {
+                transparent_black()
+            };
+
+            let km_display = if cfg.max_chars_per_line > 0 {
+                wrap_khmer_subtitle_line(&seg.km_text, cfg.max_chars_per_line as usize)
+            } else {
+                seg.km_text.trim().to_string()
+            };
+            let src_display = seg.source_text.trim().to_string();
+
+            let align_text = |el: Div| -> Div {
+                match cfg.align {
+                    SubtitleAlign::Left => el.text_left(),
+                    SubtitleAlign::Center => el.text_center(),
+                    SubtitleAlign::Right => el.text_right(),
+                }
+            };
+
+            let make_km_pill = |text: String| -> Div {
+                let mut pill = align_text(
+                    div()
+                        .px(px(if effective_box { 10.0 } else { 7.0 }))
+                        .py(px(if effective_box { 4.0 } else { 2.0 }))
+                        .rounded(px(if self.subtitle_style == SubtitleStyle::Karaoke {
+                            8.0
+                        } else {
+                            5.0
+                        }))
+                        .bg(bg_col)
+                        .border_1()
+                        .border_color(border_col)
+                        .text_size(px(km_font))
+                        .font_weight(if cfg.bold {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(rgb(primary_text_u32)),
+                );
+                if cfg.italic {
+                    pill = pill.italic();
+                }
+                pill.child(text)
+            };
+
+            let make_src_pill = |text: String| -> Div {
+                align_text(
                     div()
                         .px(px(7.0))
                         .py(px(2.0))
                         .rounded(px(4.0))
-                        .bg(neutral_overlay(0.70))
+                        .bg(if box_alpha > 0.02 {
+                            color_with_alpha(cfg.box_color.0, (box_alpha * 0.85).max(0.45))
+                        } else {
+                            neutral_overlay(0.62)
+                        })
                         .text_size(px(src_font))
-                        .text_color(rgb(0xe5e7eb))
-                        .text_center()
-                        .child(seg.source_text.clone()),
+                        .text_color(rgb(0xe5e7eb)),
+                )
+                .child(text)
+            };
+
+            let is_dragging_sub = matches!(
+                self.timeline_drag,
+                Some(TimelineDragKind::SubtitleMove { .. })
+            );
+
+            let mut sub_box = div()
+                .id("mon-sub-drag")
+                .flex()
+                .flex_col()
+                .map(|d| match cfg.align {
+                    SubtitleAlign::Left => d.items_start(),
+                    SubtitleAlign::Center => d.items_center(),
+                    SubtitleAlign::Right => d.items_end(),
+                })
+                .gap(px(3.0))
+                .max_w(px((vw * 0.90).max(120.0)))
+                .when(
+                    !self.running && !self.blur_draw_mode && self.selected_blur_idx.is_none(),
+                    |d| d.cursor_grab(),
+                )
+                .when(is_dragging_sub, |d| {
+                    d.rounded(px(6.0))
+                        .border_1()
+                        .border_dashed()
+                        .border_color(rgb(0xffe04c))
+                        .p(px(2.0))
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                        if this.running
+                            || this.blur_draw_mode
+                            || this.selected_blur_idx.is_some()
+                        {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        if ev.click_count >= 2 {
+                            // Double-click subtitle to snap horizontally to center
+                            this.subtitle_config.custom_x = 0.5;
+                            cx.notify();
+                            return;
+                        }
+                        let init_x = match this.subtitle_position {
+                            SubtitlePosition::Custom => this.subtitle_config.custom_x,
+                            _ => match this.subtitle_config.align {
+                                SubtitleAlign::Left => 0.22,
+                                SubtitleAlign::Center => 0.5,
+                                SubtitleAlign::Right => 0.78,
+                            },
+                        };
+                        let init_y = match this.subtitle_position {
+                            SubtitlePosition::Custom => this.subtitle_config.custom_y,
+                            SubtitlePosition::Top => 0.14,
+                            SubtitlePosition::Middle => 0.50,
+                            SubtitlePosition::Bottom => 0.86,
+                        };
+                        this.subtitle_position = SubtitlePosition::Custom;
+                        this.subtitle_config.custom_x = init_x;
+                        this.subtitle_config.custom_y = init_y;
+                        this.timeline_drag = Some(TimelineDragKind::SubtitleMove {
+                            origin_x: f32::from(ev.position.x),
+                            origin_y: f32::from(ev.position.y),
+                            initial_x: init_x,
+                            initial_y: init_y,
+                        });
+                        cx.notify();
+                    }),
+                );
+
+            let has_km = !km_display.is_empty();
+            let has_src = self.dual_subtitles && !src_display.is_empty() && src_display != km_display;
+            if has_src && cfg.dual_order == DualSubtitleOrder::SrcTop {
+                sub_box = sub_box.child(make_src_pill(src_display));
+                if has_km {
+                    sub_box = sub_box.child(make_km_pill(km_display));
+                }
+            } else {
+                if has_km {
+                    sub_box = sub_box.child(make_km_pill(km_display));
+                }
+                if has_src {
+                    sub_box = sub_box.child(make_src_pill(src_display));
+                }
+            }
+
+            if is_dragging_sub {
+                sub_box = sub_box.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(4.0))
+                        .bg(neutral_overlay(0.84))
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(9.5))
+                        .text_color(rgb(0xffe04c))
+                        .child(format!(
+                            "X {:.0}% · Y {:.0}% (double-click: center)",
+                            cfg.custom_x * 100.0,
+                            cfg.custom_y * 100.0
+                        )),
                 );
             }
 
-            stage = stage.child(sub_wrap);
+            // Position wrapper inside the exact video content rectangle
+            let positioned = match self.subtitle_position {
+                SubtitlePosition::Top => div()
+                    .absolute()
+                    .left(px(local_vx + 10.0))
+                    .w(px((vw - 20.0).max(80.0)))
+                    .top(px(local_vy + margin_px))
+                    .flex()
+                    .map(|d| match cfg.align {
+                        SubtitleAlign::Left => d.justify_start(),
+                        SubtitleAlign::Center => d.justify_center(),
+                        SubtitleAlign::Right => d.justify_end(),
+                    })
+                    .child(sub_box),
+                SubtitlePosition::Middle => div()
+                    .absolute()
+                    .left(px(local_vx + 10.0))
+                    .w(px((vw - 20.0).max(80.0)))
+                    .top(px(local_vy + vh * 0.44))
+                    .flex()
+                    .map(|d| match cfg.align {
+                        SubtitleAlign::Left => d.justify_start(),
+                        SubtitleAlign::Center => d.justify_center(),
+                        SubtitleAlign::Right => d.justify_end(),
+                    })
+                    .child(sub_box),
+                SubtitlePosition::Bottom => div()
+                    .absolute()
+                    .left(px(local_vx + 10.0))
+                    .w(px((vw - 20.0).max(80.0)))
+                    .bottom(px((sh - (local_vy + vh)).max(0.0) + margin_px))
+                    .flex()
+                    .map(|d| match cfg.align {
+                        SubtitleAlign::Left => d.justify_start(),
+                        SubtitleAlign::Center => d.justify_center(),
+                        SubtitleAlign::Right => d.justify_end(),
+                    })
+                    .child(sub_box),
+                SubtitlePosition::Custom => {
+                    let est_w = (vw * 0.65).clamp(120.0, vw * 0.90);
+                    let target_cx = local_vx + (cfg.custom_x as f32) * vw;
+                    let left_px = (target_cx - est_w * 0.5).clamp(
+                        local_vx + 4.0,
+                        (local_vx + vw - est_w - 4.0).max(local_vx + 4.0),
+                    );
+                    let top_px = (local_vy + (cfg.custom_y as f32) * vh - km_font * 0.85)
+                        .clamp(local_vy + 4.0, (local_vy + vh - 28.0).max(local_vy + 4.0));
+                    div()
+                        .absolute()
+                        .left(px(left_px))
+                        .w(px(est_w))
+                        .top(px(top_px))
+                        .flex()
+                        .map(|d| match cfg.align {
+                            SubtitleAlign::Left => d.justify_start(),
+                            SubtitleAlign::Center => d.justify_center(),
+                            SubtitleAlign::Right => d.justify_end(),
+                        })
+                        .child(sub_box)
+                }
+            };
+
+            stage = stage.child(positioned);
         }
 
-        // Interactive GPU Blur / Cover Masks Canvas + Stage Bounds Measurer
+        // Interactive GPU Blur / Cover Masks Canvas + Safe-Zone Guides + Stage Bounds Measurer
         let show_masks = self.monitor_mode == MonitorMode::Original;
         let blur_regions_snap = self.blur_regions.clone();
         let selected_blur_idx = self.selected_blur_idx;
         let nat_size = self.video_natural_size;
         let center_snap = self.blur_center_snap;
+        let sub_center_snap = self.subtitle_center_snap;
+        let show_safe_zones = self.show_safe_zones;
         let draw_mode_active = self.blur_draw_mode;
         let current_t = self.current_time;
         let primary_color = p.primary;
@@ -874,15 +1146,91 @@ impl StudioApp {
                     }
                 },
                 move |bounds, _, window, _cx| {
-                    if !show_masks {
-                        return;
-                    }
                     let sx = f32::from(bounds.origin.x);
                     let sy = f32::from(bounds.origin.y);
                     let sw = f32::from(bounds.size.width);
                     let sh = f32::from(bounds.size.height);
                     let (vx, vy, vw, vh) =
                         compute_video_content_rect(sx, sy, sw, sh, nat_size.0, nat_size.1);
+
+                    // Safe-zone guide overlay (16:9 action/title safe + 9:16 TikTok/Reels button zones)
+                    if show_safe_zones && vw > 16.0 && vh > 16.0 {
+                        let mut action_pb = PathBuilder::stroke(px(1.0))
+                            .dash_array(&[px(5.0), px(4.0)]);
+                        action_pb.add_polygon(
+                            &[
+                                point(px(vx + vw * 0.05), px(vy + vh * 0.05)),
+                                point(px(vx + vw * 0.95), px(vy + vh * 0.05)),
+                                point(px(vx + vw * 0.95), px(vy + vh * 0.95)),
+                                point(px(vx + vw * 0.05), px(vy + vh * 0.95)),
+                            ],
+                            true,
+                        );
+                        if let Ok(path) = action_pb.build() {
+                            window.paint_path(path, color_with_alpha(0x38bdf8, 0.50));
+                        }
+
+                        let mut title_pb = PathBuilder::stroke(px(1.0))
+                            .dash_array(&[px(4.0), px(4.0)]);
+                        title_pb.add_polygon(
+                            &[
+                                point(px(vx + vw * 0.10), px(vy + vh * 0.10)),
+                                point(px(vx + vw * 0.90), px(vy + vh * 0.10)),
+                                point(px(vx + vw * 0.90), px(vy + vh * 0.88)),
+                                point(px(vx + vw * 0.10), px(vy + vh * 0.88)),
+                            ],
+                            true,
+                        );
+                        if let Ok(path) = title_pb.build() {
+                            window.paint_path(path, color_with_alpha(0xfacc15, 0.55));
+                        }
+
+                        // Portrait / vertical video TikTok & Reels UI exclusion zones
+                        if vh > vw * 1.1 {
+                            let mut reels_bot = PathBuilder::fill();
+                            reels_bot.add_polygon(
+                                &[
+                                    point(px(vx), px(vy + vh * 0.78)),
+                                    point(px(vx + vw), px(vy + vh * 0.78)),
+                                    point(px(vx + vw), px(vy + vh)),
+                                    point(px(vx), px(vy + vh)),
+                                ],
+                                true,
+                            );
+                            if let Ok(path) = reels_bot.build() {
+                                window.paint_path(path, color_with_alpha(0xf87171, 0.14));
+                            }
+                            let mut reels_right = PathBuilder::fill();
+                            reels_right.add_polygon(
+                                &[
+                                    point(px(vx + vw * 0.85), px(vy + vh * 0.45)),
+                                    point(px(vx + vw), px(vy + vh * 0.45)),
+                                    point(px(vx + vw), px(vy + vh * 0.78)),
+                                    point(px(vx + vw * 0.85), px(vy + vh * 0.78)),
+                                ],
+                                true,
+                            );
+                            if let Ok(path) = reels_right.build() {
+                                window.paint_path(path, color_with_alpha(0xf87171, 0.14));
+                            }
+                        }
+                    }
+
+                    // Subtitle horizontal center snap guide while dragging subtitle on video
+                    if sub_center_snap && vw > 4.0 && vh > 4.0 {
+                        let cx_line = vx + vw * 0.5;
+                        let mut pb = PathBuilder::stroke(px(1.2))
+                            .dash_array(&[px(4.0), px(3.0)]);
+                        pb.move_to(point(px(cx_line), px(vy)));
+                        pb.line_to(point(px(cx_line), px(vy + vh)));
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, color_with_alpha(0xffe04c, 0.90));
+                        }
+                    }
+
+                    if !show_masks {
+                        return;
+                    }
 
                     // Draw subtle Cobalt video frame border while Draw Mode is active
                     if draw_mode_active && vw > 4.0 && vh > 4.0 {

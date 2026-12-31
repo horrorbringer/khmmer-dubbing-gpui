@@ -173,6 +173,15 @@ pub fn build_pipeline_args(options: &DubbingOptions) -> Vec<String> {
     if options.dual_subtitles {
         args.push("--dual-subtitles".to_string());
     }
+    if options.soft_subtitles {
+        args.push("--soft-subtitles".to_string());
+    }
+    if let Some(ref cfg) = options.subtitle_config {
+        if let Ok(serialized) = serde_json::to_string(cfg) {
+            args.push("--subtitle-config".to_string());
+            args.push(serialized);
+        }
+    }
     if options.burn_subtitles {
         args.push("--burn-subtitles".to_string());
         args.push("--subtitle-font-size".to_string());
@@ -182,13 +191,26 @@ pub fn build_pipeline_args(options: &DubbingOptions) -> Vec<String> {
         if options.subtitle_box {
             args.push("--subtitle-box".to_string());
         }
-        if options.subtitle_position == "top" {
+        if matches!(
+            options.subtitle_position.as_str(),
+            "top" | "middle" | "custom"
+        ) {
             args.push("--subtitle-position".to_string());
-            args.push("top".to_string());
+            args.push(options.subtitle_position.clone());
         }
         if let Some(ref style) = options.subtitle_style {
             let trimmed = style.trim();
-            if matches!(trimmed, "capcut" | "karaoke" | "classic") {
+            if matches!(
+                trimmed,
+                "classic"
+                    | "softbox"
+                    | "capcut"
+                    | "karaoke"
+                    | "bounce"
+                    | "neon"
+                    | "minimal"
+                    | "news"
+            ) {
                 args.push("--subtitle-style".to_string());
                 args.push(trimmed.to_string());
             }
@@ -538,6 +560,7 @@ pub fn export_vertical_short(
     subtitle_font_size: u32,
     subtitle_box: bool,
     subtitle_style: Option<&str>,
+    subtitle_config: Option<&serde_json::Value>,
     blur_region: Option<&serde_json::Value>,
 ) -> Result<String, String> {
     let root = find_project_root()?;
@@ -566,9 +589,25 @@ pub fn export_vertical_short(
         args.push("--no-subtitle-box".to_string());
     }
     if let Some(style) = subtitle_style.map(str::trim) {
-        if matches!(style, "capcut" | "karaoke" | "classic") {
+        if matches!(
+            style,
+            "classic"
+                | "softbox"
+                | "capcut"
+                | "karaoke"
+                | "bounce"
+                | "neon"
+                | "minimal"
+                | "news"
+        ) {
             args.push("--subtitle-style".to_string());
             args.push(style.to_string());
+        }
+    }
+    if let Some(cfg) = subtitle_config {
+        if let Ok(serialized) = serde_json::to_string(cfg) {
+            args.push("--subtitle-config".to_string());
+            args.push(serialized);
         }
     }
     if let Some(region) = blur_region {
@@ -703,6 +742,7 @@ pub fn export_subtitles_file(
     output_path: &str,
     format: &str,
     dual: bool,
+    subtitle_config: Option<&serde_json::Value>,
 ) -> Result<String, String> {
     let root = find_project_root()?;
     let python = find_python_executable(&root);
@@ -718,6 +758,12 @@ pub fn export_subtitles_file(
     ];
     if dual {
         args.push("--dual".to_string());
+    }
+    if let Some(cfg) = subtitle_config {
+        if let Ok(serialized) = serde_json::to_string(cfg) {
+            args.push("--subtitle-config".to_string());
+            args.push(serialized);
+        }
     }
 
     let mut cmd = python_command(&python);
@@ -736,6 +782,82 @@ pub fn export_subtitles_file(
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if err.is_empty() {
             format!("Subtitle export exited with status {}", out.status)
+        } else {
+            err
+        });
+    }
+    Ok(output_path.to_string())
+}
+
+pub fn quick_burn_subtitles(
+    video_path: &str,
+    translated_json_path: &str,
+    output_path: &str,
+    dual: bool,
+    soft_subtitles: bool,
+    subtitle_config: Option<&serde_json::Value>,
+    blur_region: Option<&serde_json::Value>,
+) -> Result<String, String> {
+    let root = find_project_root()?;
+    let python = find_python_executable(&root);
+    let ffmpeg_dir = find_ffmpeg_dir(&root);
+    let augmented_path = build_augmented_path(ffmpeg_dir.as_deref());
+
+    let mut args = vec![
+        "-u".to_string(),
+        "-m".to_string(),
+        "pipeline.subtitles".to_string(),
+        translated_json_path.to_string(),
+        "--burn-video".to_string(),
+        video_path.to_string(),
+        "-o".to_string(),
+        output_path.to_string(),
+    ];
+    if dual {
+        args.push("--dual".to_string());
+    }
+    if soft_subtitles {
+        args.push("--soft-subtitles".to_string());
+    }
+    if let Some(cfg) = subtitle_config {
+        if let Ok(serialized) = serde_json::to_string(cfg) {
+            args.push("--subtitle-config".to_string());
+            args.push(serialized);
+        }
+    }
+    if let Some(region) = blur_region {
+        let active = match region {
+            serde_json::Value::Array(arr) => !arr.is_empty(),
+            _ => region
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+        };
+        if active {
+            if let Ok(serialized) = serde_json::to_string(region) {
+                args.push("--blur-region".to_string());
+                args.push(serialized);
+            }
+        }
+    }
+
+    let mut cmd = python_command(&python);
+    cmd.args(&args)
+        .current_dir(&root)
+        .env("PATH", &augmented_path)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONPATH", &root);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to burn subtitles ({python}): {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("Quick subtitle burn exited with status {}", out.status)
         } else {
             err
         });
@@ -1953,6 +2075,8 @@ mod tests {
             subtitle_box: false,
             subtitle_position: "bottom".into(),
             subtitle_style: Some("capcut".into()),
+            subtitle_config: None,
+            soft_subtitles: true,
             blur_region: None,
             fit_gaps: true,
             match_delivery: true,
@@ -1964,6 +2088,7 @@ mod tests {
         assert!(args.contains(&"--duck".to_string()));
         assert!(args.contains(&"--normalize-dub".to_string()));
         assert!(args.contains(&"--burn-subtitles".to_string()));
+        assert!(args.contains(&"--soft-subtitles".to_string()));
         assert!(args.contains(&"capcut".to_string()));
         assert!(args.contains(&"--subtitle-input".to_string()));
         assert!(args.contains(&"/tmp/in.srt".to_string()));

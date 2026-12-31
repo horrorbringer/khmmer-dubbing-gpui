@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use crate::models::{
     AsrCloudConfigs, BatchItemStatus, BatchQueueState, GlossaryEntry, LlmConfig, StudioSession,
-    StudioToolDefaults, ThemeMode, VoiceCastProfile,
+    StudioToolDefaults, SubtitlePreset, ThemeMode, VoiceCastProfile,
 };
 
 #[derive(Debug, Clone)]
@@ -97,6 +97,15 @@ impl StudioStorage {
     pub fn save_voice_profiles(&self, profiles: &[VoiceCastProfile]) {
         let capped: Vec<_> = profiles.iter().take(30).cloned().collect();
         self.save_json("voice_profiles.json", &capped);
+    }
+
+    pub fn load_subtitle_presets(&self) -> Vec<SubtitlePreset> {
+        self.load_json("subtitle_presets.json")
+    }
+
+    pub fn save_subtitle_presets(&self, presets: &[SubtitlePreset]) {
+        let capped: Vec<_> = presets.iter().take(24).cloned().collect();
+        self.save_json("subtitle_presets.json", &capped);
     }
 
     pub fn load_skipped_update(&self) -> String {

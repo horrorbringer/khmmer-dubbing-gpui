@@ -199,3 +199,93 @@ def test_build_ass_capcut_and_karaoke_styles(tmp_path: Path) -> None:
     ass_vf = ass_cmd[ass_cmd.index("-vf") + 1]
     assert "out.ass" in ass_vf
     assert "force_style" not in ass_vf
+
+
+def test_full_subtitle_config_colors_pos_chunks_soft_cc_and_quick_burn(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+    from pipeline import merge
+
+    segments = [
+        {
+            "start": 0.1,
+            "end": 1.4,
+            "speaker": "SPEAKER_00",
+            "source_text": "One two three four five",
+            "km_text": "សួស្តី អ្នកទាំងអស់គ្នា ថ្ងៃនេះ សប្បាយ ណាស់",
+        },
+        {
+            "start": 1.5,
+            "end": 2.4,
+            "speaker": "SPEAKER_01",
+            "source_text": "Welcome back",
+            "km_text": "សូមស្វាគមន៍ មកវិញ",
+        },
+    ]
+    cfg = {
+        "style": "neon",
+        "font_name": "Kantumruy Pro",
+        "font_size": 28,
+        "position": "custom",
+        "align": "left",
+        "custom_x": 0.25,
+        "custom_y": 0.72,
+        "text_color": "#38bdf8",
+        "outline_color": "#0284c7",
+        "outline_width": 4,
+        "shadow_depth": 2,
+        "box": True,
+        "box_color": "#0f172a",
+        "box_opacity": 0.75,
+        "animation": "bounce",
+        "per_speaker_colors": True,
+        "dual_order": "src_top",
+        "chunk_words": 2,
+    }
+    ass_text = subtitles.build_ass_subtitle_text(
+        segments, dual=True, subtitle_config=cfg
+    )
+    assert r"\an4\pos(480,778)" in ass_text
+    assert r"\fscx72\fscy72" in ass_text
+    assert r"\1c&HFFFFFF&" in ass_text
+    assert r"\1c&H4CE0FF&" in ass_text  # SPEAKER_01 gets 2nd palette color (#ffe04c -> 4CE0FF)
+    assert ass_text.count("Dialogue:") >= 4  # chunk_words=2 split first line into 3 cues
+
+    # Soft subtitle CC muxing command includes mov_text without forcing video re-encode
+    srt_path = tmp_path / "cc.srt"
+    srt_path.write_text("1\n00:00:00,000 --> 00:00:01,000\nសួស្តី\n", encoding="utf-8")
+    soft_cmd = merge.build_merge_cmd(
+        video_path=Path("in.mp4"),
+        dubbed_audio_path=Path("dub.wav"),
+        output_video_path=Path("out.mp4"),
+        soft_subtitle_path=srt_path,
+    )
+    assert "-c:v" in soft_cmd and soft_cmd[soft_cmd.index("-c:v") + 1] == "copy"
+    assert "-c:s" in soft_cmd and soft_cmd[soft_cmd.index("-c:s") + 1] == "mov_text"
+
+    # Real FFmpeg quick burn-only CLI test (burns ASS + embeds soft CC while copying audio)
+    if shutil.which("ffmpeg") is not None:
+        in_vid = tmp_path / "in.mp4"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=black:s=320x180:d=1.2:r=24",
+                "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", "1.2",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", str(in_vid),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        tjson = tmp_path / "translated.json"
+        tjson.write_text(json.dumps({"segments": segments}, ensure_ascii=False), encoding="utf-8")
+        out_vid = tmp_path / "burned.mp4"
+        rc = subtitles.main([
+            str(tjson),
+            "--burn-video", str(in_vid),
+            "-o", str(out_vid),
+            "--dual",
+            "--soft-subtitles",
+            "--subtitle-config", json.dumps(cfg),
+        ])
+        assert rc == 0
+        assert out_vid.is_file() and out_vid.stat().st_size > 0

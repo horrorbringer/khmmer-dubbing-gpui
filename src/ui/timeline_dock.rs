@@ -412,6 +412,93 @@ impl StudioApp {
                     }
                 }
             }
+            TimelineDragKind::SubtitleMove {
+                origin_x,
+                origin_y,
+                initial_x,
+                initial_y,
+            } => {
+                let (_vx, _vy, vw, vh) = self.video_content_rect();
+                if vw <= 1.0 || vh <= 1.0 {
+                    return;
+                }
+                let dx_n = ((f32::from(ev.position.x) - origin_x) / vw) as f64;
+                let dy_n = ((f32::from(ev.position.y) - origin_y) / vh) as f64;
+                let mut nx = (initial_x + dx_n).clamp(0.05, 0.95);
+                let ny = (initial_y + dy_n).clamp(0.06, 0.96);
+                let mut snapped = false;
+                if !alt_bypass && (nx - 0.5).abs() <= 0.018 {
+                    nx = 0.5;
+                    snapped = true;
+                }
+                self.subtitle_position = SubtitlePosition::Custom;
+                self.subtitle_config.custom_x = (nx * 1000.0).round() / 1000.0;
+                self.subtitle_config.custom_y = (ny * 1000.0).round() / 1000.0;
+                self.subtitle_center_snap = snapped;
+                cx.notify();
+            }
+            TimelineDragKind::SubtitleSizeSlider => {
+                let b = self.sub_size_slider_bounds;
+                let w = f32::from(b.size.width).max(1.0);
+                let rel = ((f32::from(ev.position.x - b.origin.x)) / w).clamp(0.0, 1.0) as f64;
+                let next = (12.0 + rel * 52.0).round().clamp(12.0, 64.0) as u32;
+                if self.subtitle_font_size != next {
+                    self.subtitle_font_size = next;
+                    cx.notify();
+                }
+            }
+            TimelineDragKind::SubtitleOutlineSlider => {
+                let b = self.sub_outline_slider_bounds;
+                let w = f32::from(b.size.width).max(1.0);
+                let rel = ((f32::from(ev.position.x - b.origin.x)) / w).clamp(0.0, 1.0) as f64;
+                let next = (rel * 8.0).round().clamp(0.0, 8.0) as u32;
+                if self.subtitle_config.outline_width != next {
+                    self.subtitle_config.outline_width = next;
+                    cx.notify();
+                }
+            }
+            TimelineDragKind::SubtitleShadowSlider => {
+                let b = self.sub_shadow_slider_bounds;
+                let w = f32::from(b.size.width).max(1.0);
+                let rel = ((f32::from(ev.position.x - b.origin.x)) / w).clamp(0.0, 1.0) as f64;
+                let next = (rel * 6.0).round().clamp(0.0, 6.0) as u32;
+                if self.subtitle_config.shadow_depth != next {
+                    self.subtitle_config.shadow_depth = next;
+                    cx.notify();
+                }
+            }
+            TimelineDragKind::SubtitleBoxOpacitySlider => {
+                let b = self.sub_box_opacity_slider_bounds;
+                let w = f32::from(b.size.width).max(1.0);
+                let rel = ((f32::from(ev.position.x - b.origin.x)) / w).clamp(0.0, 1.0) as f64;
+                let next = (rel * 100.0).round().clamp(0.0, 100.0) / 100.0;
+                if (self.subtitle_config.box_opacity - next).abs() > 0.001 {
+                    self.subtitle_config.box_opacity = next;
+                    self.subtitle_box = next >= 0.04;
+                    cx.notify();
+                }
+            }
+            TimelineDragKind::SubtitleMarginSlider => {
+                let b = self.sub_margin_slider_bounds;
+                let w = f32::from(b.size.width).max(1.0);
+                let rel = ((f32::from(ev.position.x - b.origin.x)) / w).clamp(0.0, 1.0) as f64;
+                let next = (4.0 + rel * 156.0).round().clamp(4.0, 160.0) as u32;
+                if self.subtitle_margin_v != next {
+                    self.subtitle_margin_v = next;
+                    cx.notify();
+                }
+            }
+            TimelineDragKind::SubtitleMaxCharsSlider => {
+                let b = self.sub_max_chars_slider_bounds;
+                let w = f32::from(b.size.width).max(1.0);
+                let rel = ((f32::from(ev.position.x - b.origin.x)) / w).clamp(0.0, 1.0) as f64;
+                let raw = (rel * 60.0).round() as u32;
+                let next = if raw < 16 { 0 } else { raw.min(60) };
+                if self.subtitle_config.max_chars_per_line != next {
+                    self.subtitle_config.max_chars_per_line = next;
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -550,8 +637,10 @@ impl StudioApp {
         p: &StudioPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let subs_active =
-            self.subtitle_format != "none" || self.dual_subtitles || self.burn_subtitles;
+        let subs_active = self.subtitle_format != "none"
+            || self.dual_subtitles
+            || self.burn_subtitles
+            || self.soft_subtitles;
         let video_active =
             !self.cut_ranges.is_empty() || self.blur_regions.iter().any(|r| r.enabled);
 
@@ -1321,10 +1410,208 @@ impl StudioApp {
         p: &StudioPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let cfg = &self.subtitle_config;
+        let has_segs = !self.segments.is_empty();
+        let has_video = !self.video_path.trim().is_empty() || !self.finished_video.trim().is_empty();
+
+        let sz_pct = ((self.subtitle_font_size.clamp(12, 64) - 12) as f32 / 52.0).clamp(0.0, 1.0);
+        let out_pct = (cfg.outline_width.min(8) as f32 / 8.0).clamp(0.0, 1.0);
+        let shd_pct = (cfg.shadow_depth.min(6) as f32 / 6.0).clamp(0.0, 1.0);
+        let effective_box_op = if self.subtitle_box && cfg.box_opacity < 0.04 {
+            0.72_f32
+        } else {
+            (cfg.box_opacity as f32).clamp(0.0, 1.0)
+        };
+        let mg_pct = ((self.subtitle_margin_v.clamp(4, 160) - 4) as f32 / 156.0).clamp(0.0, 1.0);
+        let wrap_pct = (cfg.max_chars_per_line.min(60) as f32 / 60.0).clamp(0.0, 1.0);
+
+        // 8 Style templates (4x2 grid)
+        let mut templates_grid = div().grid().grid_cols(4).gap(px(4.0));
+        for st in SubtitleStyle::ALL {
+            let active = self.subtitle_style == st;
+            templates_grid = templates_grid.child(
+                studio_btn(
+                    SharedString::from(format!("sub-pre-{}", st.as_str())),
+                    st.label(),
+                    if active {
+                        PillVariant::PrimaryGhost
+                    } else {
+                        PillVariant::Default
+                    },
+                    self.running,
+                    p,
+                )
+                .h(px(23.0))
+                .px(px(4.0))
+                .justify_center()
+                .text_size(px(10.0))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.running {
+                        this.apply_subtitle_style_preset(st, cx);
+                    }
+                })),
+            );
+        }
+
+        // Saved custom style presets
+        let mut saved_presets_row = div().flex().flex_wrap().items_center().gap(px(4.0));
+        saved_presets_row = saved_presets_row.child(
+            studio_btn_icon(
+                "sub-save-preset",
+                IconName::Plus,
+                "Save Style",
+                PillVariant::PrimaryGhost,
+                self.running,
+                p,
+            )
+            .h(px(21.0))
+            .px(px(6.0))
+            .text_size(px(10.0))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if !this.running {
+                    this.save_current_subtitle_preset(cx);
+                }
+            })),
+        );
+        for pre in &self.subtitle_presets {
+            let pre_clone = pre.clone();
+            let pre_id_del = pre.id.clone();
+            saved_presets_row = saved_presets_row.child(
+                div()
+                    .id(SharedString::from(format!("sub-usr-{}", pre.id)))
+                    .h(px(21.0))
+                    .pl(px(7.0))
+                    .pr(px(3.0))
+                    .rounded(px(5.0))
+                    .bg(p.bg_elevated)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(p.primary))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.running {
+                            this.apply_saved_subtitle_preset(&pre_clone, cx);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(p.text_main)
+                            .child(pre.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("sub-usr-del-{}", pre.id)))
+                            .size(px(14.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.0))
+                            .text_color(p.text_dim)
+                            .hover(|s| s.bg(p.error_bg).text_color(p.error))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.delete_subtitle_preset(&pre_id_del, cx);
+                            }))
+                            .child("×"),
+                    ),
+            );
+        }
+
+        // Color swatch row builder helper
+        let render_color_row = |id_prefix: &'static str,
+                                label: &'static str,
+                                swatches: &[(&'static str, u32)],
+                                cur_hex: u32,
+                                on_pick: fn(&mut StudioApp, u32),
+                                cx: &mut Context<Self>| {
+            let mut row = div().flex().items_center().justify_between().gap(px(6.0)).child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(p.text_muted)
+                    .child(label),
+            );
+            let mut dots = div().flex().items_center().gap(px(4.0));
+            for &(cname, chex) in swatches {
+                let active = cur_hex == chex;
+                dots = dots.child(with_tooltip(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-{chex:06x}")))
+                        .size(px(16.0))
+                        .rounded(px(999.0))
+                        .bg(rgb(chex))
+                        .border_2()
+                        .border_color(if active { p.primary } else { p.border_bright })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.running {
+                                on_pick(this, chex);
+                                cx.notify();
+                            }
+                        })),
+                    cname,
+                ));
+            }
+            row = row.child(dots);
+            row
+        };
+
+        let show_highlight = cfg.animation == SubtitleAnimation::Karaoke
+            || matches!(self.subtitle_style, SubtitleStyle::Capcut | SubtitleStyle::Karaoke);
+
+        let text_colors = render_color_row(
+            "sub-tc",
+            "Text Color",
+            SUBTITLE_TEXT_COLORS,
+            cfg.text_color.0,
+            |this, c| this.subtitle_config.text_color = BlurColor(c),
+            cx,
+        );
+        let highlight_colors = render_color_row(
+            "sub-hc",
+            "Highlight",
+            SUBTITLE_TEXT_COLORS,
+            cfg.highlight_color.0,
+            |this, c| this.subtitle_config.highlight_color = BlurColor(c),
+            cx,
+        );
+        let outline_colors = render_color_row(
+            "sub-oc",
+            "Outline",
+            SUBTITLE_BOX_COLORS,
+            cfg.outline_color.0,
+            |this, c| this.subtitle_config.outline_color = BlurColor(c),
+            cx,
+        );
+        let box_colors = render_color_row(
+            "sub-bc",
+            "Box Color",
+            SUBTITLE_BOX_COLORS,
+            cfg.box_color.0,
+            |this, c| {
+                this.subtitle_config.box_color = BlurColor(c);
+                if this.subtitle_config.box_opacity < 0.04 {
+                    this.subtitle_config.box_opacity = 0.70;
+                    this.subtitle_box = true;
+                }
+            },
+            cx,
+        );
+
+        let chunk_label = if cfg.chunk_words == 0 {
+            "Chunks: Off".to_string()
+        } else {
+            format!("Chunks: {}w", cfg.chunk_words)
+        };
+
         div()
             .flex()
             .flex_col()
-            // 1. Export file format
+            // 1. Subtitle File Export & Soft CC Track
             .child(
                 div()
                     .px(px(12.0))
@@ -1334,7 +1621,7 @@ impl StudioApp {
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    .child(inspector_section_label("SUBTITLE FILE", p))
+                    .child(inspector_section_label("SUBTITLE FILE & TRACKS", p))
                     .child(
                         div()
                             .w_full()
@@ -1344,7 +1631,7 @@ impl StudioApp {
                             .border_1()
                             .border_color(p.border)
                             .grid()
-                            .grid_cols(3)
+                            .grid_cols(4)
                             .gap(px(2.0))
                             .child(
                                 studio_segment_item(
@@ -1390,11 +1677,38 @@ impl StudioApp {
                                         cx.notify();
                                     }
                                 })),
+                            )
+                            .child(
+                                studio_segment_item(
+                                    "sub-fmt-ass",
+                                    ".ASS",
+                                    self.subtitle_format == "ass",
+                                    self.running,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if !this.running {
+                                        this.subtitle_format = "ass".into();
+                                        cx.notify();
+                                    }
+                                })),
                             ),
                     )
                     .child(inspector_toggle_row(
+                        "Soft CC Track (MP4)",
+                        "Toggleable captions, zero re-encode",
+                        studio_toggle("sub-soft-cc", self.soft_subtitles, self.running, p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.running {
+                                    this.soft_subtitles = !this.soft_subtitles;
+                                    cx.notify();
+                                }
+                            })),
+                        p,
+                    ))
+                    .child(inspector_toggle_row(
                         "Dual Language",
-                        "Include source text alongside Khmer",
+                        "Show Khmer + original source text",
                         studio_toggle("sub-dual-btn", self.dual_subtitles, self.running, p)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if !this.running {
@@ -1403,17 +1717,65 @@ impl StudioApp {
                                 }
                             })),
                         p,
-                    )),
+                    ))
+                    .when(self.dual_subtitles, |d| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .p(px(2.0))
+                                .rounded(px(7.0))
+                                .bg(p.bg_segmented)
+                                .border_1()
+                                .border_color(p.border)
+                                .grid()
+                                .grid_cols(2)
+                                .gap(px(2.0))
+                                .child(
+                                    studio_segment_item(
+                                        "sub-dual-km-top",
+                                        "Khmer Top",
+                                        cfg.dual_order == DualSubtitleOrder::KmTop,
+                                        self.running,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.running {
+                                            this.subtitle_config.dual_order =
+                                                DualSubtitleOrder::KmTop;
+                                            cx.notify();
+                                        }
+                                    })),
+                                )
+                                .child(
+                                    studio_segment_item(
+                                        "sub-dual-src-top",
+                                        "Source Top",
+                                        cfg.dual_order == DualSubtitleOrder::SrcTop,
+                                        self.running,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.running {
+                                            this.subtitle_config.dual_order =
+                                                DualSubtitleOrder::SrcTop;
+                                            cx.notify();
+                                        }
+                                    })),
+                                ),
+                        )
+                    }),
             )
-            // 2. Burn-in Styling
+            // 2. Burn-In Styling, Presets, Typography, Colors & Placement
             .child(
                 div()
                     .px(px(12.0))
                     .py(px(10.0))
+                    .border_b_1()
+                    .border_color(p.border)
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    .child(inspector_section_label("BURN-IN OVERLAY", p))
+                    .child(inspector_section_label("BURN-IN & STYLING", p))
                     .child(inspector_toggle_row(
                         "Burn into Video",
                         "Hardcode styled Khmer captions on export",
@@ -1427,27 +1789,173 @@ impl StudioApp {
                         ),
                         p,
                     ))
-                    .when(self.burn_subtitles, |d| {
-                        let presets = [
-                            ("Cinema", 20u32, 28u32, SubtitlePosition::Bottom, false, SubtitleStyle::Classic),
-                            ("Mask", 20, 28, SubtitlePosition::Bottom, true, SubtitleStyle::Classic),
-                            ("Top", 20, 16, SubtitlePosition::Top, true, SubtitleStyle::Classic),
-                            ("CapCut", 24, 36, SubtitlePosition::Bottom, false, SubtitleStyle::Capcut),
-                            ("Karaoke", 24, 36, SubtitlePosition::Bottom, true, SubtitleStyle::Karaoke),
-                        ];
-                        let mut prow = div().flex().flex_wrap().gap(px(4.0));
-                        for (lbl, sz, mg, pos, bx, st) in presets {
-                            let active = self.subtitle_style == st
-                                && (st != SubtitleStyle::Classic
-                                    || (self.subtitle_font_size == sz
-                                        && self.subtitle_margin_v == mg
-                                        && self.subtitle_position == pos
-                                        && self.subtitle_box == bx));
-                            prow = prow.child(
+                    // Quick Burn-Only & Export .ASS buttons
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                studio_btn_icon(
+                                    "sub-quick-burn-btn",
+                                    if self.burning_subtitles_only {
+                                        IconName::LoaderCircle
+                                    } else {
+                                        IconName::Download
+                                    },
+                                    if self.burning_subtitles_only {
+                                        "Burning…"
+                                    } else {
+                                        "Quick Burn Video"
+                                    },
+                                    PillVariant::PrimaryGhost,
+                                    self.running
+                                        || self.burning_subtitles_only
+                                        || !has_segs
+                                        || !has_video,
+                                    p,
+                                )
+                                .flex_1()
+                                .h(px(24.0))
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.quick_burn_subtitles_now(cx);
+                                })),
+                            )
+                            .child(
                                 studio_btn(
-                                    SharedString::from(format!("sub-pre-{lbl}")),
-                                    lbl,
-                                    if active {
+                                    "sub-exp-ass-btn",
+                                    "Export .ASS",
+                                    PillVariant::Default,
+                                    self.running || !has_segs,
+                                    p,
+                                )
+                                .h(px(24.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.export_subtitles_now("ass", cx);
+                                })),
+                            ),
+                    )
+                    // 8 Built-in Templates + Custom Saved Presets
+                    .child(templates_grid)
+                    .child(saved_presets_row)
+                    // Placement (Bottom | Middle | Top | Custom) & Alignment (Left | Center | Right)
+                    .child({
+                        let mut pos_row = div()
+                            .w_full()
+                            .p(px(2.0))
+                            .rounded(px(7.0))
+                            .bg(p.bg_segmented)
+                            .border_1()
+                            .border_color(p.border)
+                            .grid()
+                            .grid_cols(4)
+                            .gap(px(2.0));
+                        for pos_opt in SubtitlePosition::ALL {
+                            pos_row = pos_row.child(
+                                studio_segment_item(
+                                    SharedString::from(format!("sub-pos-{}", pos_opt.as_str())),
+                                    pos_opt.label(),
+                                    self.subtitle_position == pos_opt,
+                                    self.running,
+                                    p,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.running {
+                                        this.subtitle_position = pos_opt;
+                                        cx.notify();
+                                    }
+                                })),
+                            );
+                        }
+                        pos_row
+                    })
+                    .child({
+                        let mut align_row = div()
+                            .w_full()
+                            .p(px(2.0))
+                            .rounded(px(7.0))
+                            .bg(p.bg_segmented)
+                            .border_1()
+                            .border_color(p.border)
+                            .grid()
+                            .grid_cols(3)
+                            .gap(px(2.0));
+                        for al in SubtitleAlign::ALL {
+                            align_row = align_row.child(
+                                studio_segment_item(
+                                    SharedString::from(format!("sub-al-{}", al.as_str())),
+                                    al.label(),
+                                    cfg.align == al,
+                                    self.running,
+                                    p,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.running {
+                                        this.subtitle_config.align = al;
+                                        cx.notify();
+                                    }
+                                })),
+                            );
+                        }
+                        align_row
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(p.text_dim)
+                                    .child("Drag caption on video to place anywhere"),
+                            )
+                            .child(
+                                studio_btn(
+                                    "sub-safe-toggle",
+                                    "Safe Zones",
+                                    if self.show_safe_zones {
+                                        PillVariant::PrimaryGhost
+                                    } else {
+                                        PillVariant::Subtle
+                                    },
+                                    false,
+                                    p,
+                                )
+                                .h(px(20.0))
+                                .text_size(px(10.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_safe_zones = !this.show_safe_zones;
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    // Font + Bold / Italic + Animation + Viral Chunks
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                studio_select(
+                                    "sub-font-btn",
+                                    cfg.font_name.clone(),
+                                    self.active_menu == Some(ActiveMenu::SubFont),
+                                    self.running,
+                                    p,
+                                )
+                                .flex_1()
+                                .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                                    this.toggle_menu_at(ActiveMenu::SubFont, ev.position(), cx);
+                                })),
+                            )
+                            .child(
+                                studio_btn(
+                                    "sub-bold-btn",
+                                    "B",
+                                    if cfg.bold {
                                         PillVariant::PrimaryGhost
                                     } else {
                                         PillVariant::Default
@@ -1455,138 +1963,978 @@ impl StudioApp {
                                     self.running,
                                     p,
                                 )
-                                .h(px(23.0))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .h(px(24.0))
+                                .w(px(26.0))
+                                .justify_center()
+                                .font_weight(FontWeight::BOLD)
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     if !this.running {
-                                        this.subtitle_font_size = sz;
-                                        this.subtitle_margin_v = mg;
-                                        this.subtitle_position = pos;
-                                        this.subtitle_box = bx;
-                                        this.subtitle_style = st;
+                                        this.subtitle_config.bold = !this.subtitle_config.bold;
                                         cx.notify();
                                     }
                                 })),
-                            );
-                        }
-                        d.child(prow)
+                            )
+                            .child(
+                                studio_btn(
+                                    "sub-italic-btn",
+                                    "I",
+                                    if cfg.italic {
+                                        PillVariant::PrimaryGhost
+                                    } else {
+                                        PillVariant::Default
+                                    },
+                                    self.running,
+                                    p,
+                                )
+                                .h(px(24.0))
+                                .w(px(26.0))
+                                .justify_center()
+                                .italic()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if !this.running {
+                                        this.subtitle_config.italic = !this.subtitle_config.italic;
+                                        cx.notify();
+                                    }
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                studio_select(
+                                    "sub-anim-btn",
+                                    format!("Anim: {}", cfg.animation.label()),
+                                    self.active_menu == Some(ActiveMenu::SubAnimation),
+                                    self.running,
+                                    p,
+                                )
+                                .flex_1()
+                                .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                                    this.toggle_menu_at(
+                                        ActiveMenu::SubAnimation,
+                                        ev.position(),
+                                        cx,
+                                    );
+                                })),
+                            )
+                            .child(with_tooltip(
+                                studio_btn(
+                                    "sub-chunk-btn",
+                                    chunk_label,
+                                    if cfg.chunk_words > 0 {
+                                        PillVariant::PrimaryGhost
+                                    } else {
+                                        PillVariant::Default
+                                    },
+                                    self.running,
+                                    p,
+                                )
+                                .h(px(24.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if !this.running {
+                                        this.subtitle_config.chunk_words =
+                                            match this.subtitle_config.chunk_words {
+                                                0 => 2,
+                                                2 => 3,
+                                                3 => 4,
+                                                _ => 0,
+                                            };
+                                        cx.notify();
+                                    }
+                                })),
+                                "Viral short-form auto-chunking (2–4 words per cue)",
+                            )),
+                    )
+                    // Color Palettes
+                    .child(
+                        div()
+                            .p(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(p.bg_elevated)
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(text_colors)
+                            .when(show_highlight, |d| d.child(highlight_colors))
+                            .child(outline_colors)
+                            .child(box_colors),
+                    )
+                    // Sliders Card (Size, Box Opacity, Outline, Shadow, Margin, Max Chars)
+                    .child(
+                        div()
+                            .p(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(p.bg_elevated)
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.0))
+                            // Font Size slider
                             .child(
                                 div()
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(p.text_muted)
+                                                    .child("Font Size"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(MONO_FONT_FAMILY)
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text_main)
+                                                    .child(format!("{} px", self.subtitle_font_size)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("sub-size-slider")
+                                            .h(px(15.0))
+                                            .w_full()
+                                            .px(px(6.0))
+                                            .flex()
+                                            .items_center()
+                                            .when(!self.running, |d| d.cursor_pointer())
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                                    if this.running {
+                                                        return;
+                                                    }
+                                                    let b = this.sub_size_slider_bounds;
+                                                    let w = f32::from(b.size.width).max(1.0);
+                                                    let rel = ((f32::from(
+                                                        ev.position.x - b.origin.x,
+                                                    )) / w)
+                                                        .clamp(0.0, 1.0)
+                                                        as f64;
+                                                    this.subtitle_font_size = (12.0 + rel * 52.0)
+                                                        .round()
+                                                        .clamp(12.0, 64.0)
+                                                        as u32;
+                                                    this.timeline_drag =
+                                                        Some(TimelineDragKind::SubtitleSizeSlider);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .relative()
+                                                    .w_full()
+                                                    .h(px(4.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(p.border_bright)
+                                                    .child(
+                                                        div()
+                                                            .h_full()
+                                                            .w(relative(sz_pct))
+                                                            .rounded(px(999.0))
+                                                            .bg(p.primary),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .top(px(-4.0))
+                                                            .left(relative(sz_pct))
+                                                            .ml(px(-5.5))
+                                                            .size(px(11.0))
+                                                            .rounded(px(999.0))
+                                                            .bg(p.text_main)
+                                                            .border_1()
+                                                            .border_color(p.bg_root),
+                                                    )
+                                                    .child(
+                                                        canvas(
+                                                            {
+                                                                let entity =
+                                                                    cx.entity().downgrade();
+                                                                move |bounds, _window, cx| {
+                                                                    if let Some(app) =
+                                                                        entity.upgrade()
+                                                                    {
+                                                                        app.update(cx, |this, _| {
+                                                                            this.sub_size_slider_bounds = bounds;
+                                                                        });
+                                                                    }
+                                                                }
+                                                            },
+                                                            |_, _, _, _| {},
+                                                        )
+                                                        .absolute()
+                                                        .inset_0(),
+                                                    ),
+                                            ),
+                                    ),
+                            )
+                            // Box Opacity slider
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(p.text_muted)
+                                                    .child("Box Opacity"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(MONO_FONT_FAMILY)
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if effective_box_op >= 0.04 {
+                                                        p.primary
+                                                    } else {
+                                                        p.text_dim
+                                                    })
+                                                    .child(if effective_box_op < 0.04 {
+                                                        "Off".to_string()
+                                                    } else {
+                                                        format!(
+                                                            "{}%",
+                                                            (effective_box_op * 100.0).round()
+                                                                as u32
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("sub-boxop-slider")
+                                            .h(px(15.0))
+                                            .w_full()
+                                            .px(px(6.0))
+                                            .flex()
+                                            .items_center()
+                                            .when(!self.running, |d| d.cursor_pointer())
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                                    if this.running {
+                                                        return;
+                                                    }
+                                                    let b = this.sub_box_opacity_slider_bounds;
+                                                    let w = f32::from(b.size.width).max(1.0);
+                                                    let rel = ((f32::from(
+                                                        ev.position.x - b.origin.x,
+                                                    )) / w)
+                                                        .clamp(0.0, 1.0)
+                                                        as f64;
+                                                    let next =
+                                                        (rel * 100.0).round().clamp(0.0, 100.0)
+                                                            / 100.0;
+                                                    this.subtitle_config.box_opacity = next;
+                                                    this.subtitle_box = next >= 0.04;
+                                                    this.timeline_drag = Some(
+                                                        TimelineDragKind::SubtitleBoxOpacitySlider,
+                                                    );
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .relative()
+                                                    .w_full()
+                                                    .h(px(4.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(p.border_bright)
+                                                    .child(
+                                                        div()
+                                                            .h_full()
+                                                            .w(relative(effective_box_op))
+                                                            .rounded(px(999.0))
+                                                            .bg(p.primary),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .top(px(-4.0))
+                                                            .left(relative(effective_box_op))
+                                                            .ml(px(-5.5))
+                                                            .size(px(11.0))
+                                                            .rounded(px(999.0))
+                                                            .bg(p.text_main)
+                                                            .border_1()
+                                                            .border_color(p.bg_root),
+                                                    )
+                                                    .child(
+                                                        canvas(
+                                                            {
+                                                                let entity =
+                                                                    cx.entity().downgrade();
+                                                                move |bounds, _window, cx| {
+                                                                    if let Some(app) =
+                                                                        entity.upgrade()
+                                                                    {
+                                                                        app.update(cx, |this, _| {
+                                                                            this.sub_box_opacity_slider_bounds = bounds;
+                                                                        });
+                                                                    }
+                                                                }
+                                                            },
+                                                            |_, _, _, _| {},
+                                                        )
+                                                        .absolute()
+                                                        .inset_0(),
+                                                    ),
+                                            ),
+                                    ),
+                            )
+                            // Outline Width + Shadow Depth side-by-side compact sliders
+                            .child(
+                                div()
+                                    .grid()
+                                    .grid_cols(2)
                                     .gap(px(8.0))
                                     .child(
                                         div()
                                             .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
+                                            .flex_col()
+                                            .gap(px(3.0))
                                             .child(
                                                 div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(p.text_muted)
-                                                    .child("Size"),
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .text_color(p.text_muted)
+                                                            .child("Outline"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family(MONO_FONT_FAMILY)
+                                                            .text_size(px(10.0))
+                                                            .text_color(p.text_main)
+                                                            .child(format!(
+                                                                "{}px",
+                                                                cfg.outline_width
+                                                            )),
+                                                    ),
                                             )
                                             .child(
-                                                studio_select(
-                                                    "sub-sz-btn",
-                                                    format!("{} px", self.subtitle_font_size),
-                                                    self.active_menu == Some(ActiveMenu::SubFontSize),
-                                                    self.running,
-                                                    p,
-                                                )
-                                                .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
-                                                    this.toggle_menu_at(
-                                                        ActiveMenu::SubFontSize,
-                                                        ev.position(),
-                                                        cx,
-                                                    );
-                                                })),
+                                                div()
+                                                    .id("sub-out-slider")
+                                                    .h(px(14.0))
+                                                    .w_full()
+                                                    .px(px(5.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .when(!self.running, |d| d.cursor_pointer())
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(
+                                                            |this, ev: &MouseDownEvent, _, cx| {
+                                                                if this.running {
+                                                                    return;
+                                                                }
+                                                                let b =
+                                                                    this.sub_outline_slider_bounds;
+                                                                let w = f32::from(b.size.width)
+                                                                    .max(1.0);
+                                                                let rel = ((f32::from(
+                                                                    ev.position.x - b.origin.x,
+                                                                )) / w)
+                                                                    .clamp(0.0, 1.0)
+                                                                    as f64;
+                                                                this.subtitle_config
+                                                                    .outline_width =
+                                                                    (rel * 8.0)
+                                                                        .round()
+                                                                        .clamp(0.0, 8.0)
+                                                                        as u32;
+                                                                this.timeline_drag = Some(
+                                                                    TimelineDragKind::SubtitleOutlineSlider,
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .relative()
+                                                            .w_full()
+                                                            .h(px(3.5))
+                                                            .rounded(px(999.0))
+                                                            .bg(p.border_bright)
+                                                            .child(
+                                                                div()
+                                                                    .h_full()
+                                                                    .w(relative(out_pct))
+                                                                    .rounded(px(999.0))
+                                                                    .bg(p.primary),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .absolute()
+                                                                    .top(px(-3.5))
+                                                                    .left(relative(out_pct))
+                                                                    .ml(px(-5.0))
+                                                                    .size(px(10.0))
+                                                                    .rounded(px(999.0))
+                                                                    .bg(p.text_main)
+                                                                    .border_1()
+                                                                    .border_color(p.bg_root),
+                                                            )
+                                                            .child(
+                                                                canvas(
+                                                                    {
+                                                                        let entity =
+                                                                            cx.entity().downgrade();
+                                                                        move |bounds, _window, cx| {
+                                                                            if let Some(app) =
+                                                                                entity.upgrade()
+                                                                            {
+                                                                                app.update(
+                                                                                    cx,
+                                                                                    |this, _| {
+                                                                                        this.sub_outline_slider_bounds = bounds;
+                                                                                    },
+                                                                                );
+                                                                            }
+                                                                        }
+                                                                    },
+                                                                    |_, _, _, _| {},
+                                                                )
+                                                                .absolute()
+                                                                .inset_0(),
+                                                            ),
+                                                    ),
                                             ),
                                     )
                                     .child(
                                         div()
                                             .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
+                                            .flex_col()
+                                            .gap(px(3.0))
                                             .child(
                                                 div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(p.text_muted)
-                                                    .child("Margin"),
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .text_color(p.text_muted)
+                                                            .child("Shadow"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family(MONO_FONT_FAMILY)
+                                                            .text_size(px(10.0))
+                                                            .text_color(p.text_main)
+                                                            .child(format!(
+                                                                "{}px",
+                                                                cfg.shadow_depth
+                                                            )),
+                                                    ),
                                             )
                                             .child(
-                                                studio_select(
-                                                    "sub-mg-btn",
-                                                    format!("{} px", self.subtitle_margin_v),
-                                                    self.active_menu == Some(ActiveMenu::SubMargin),
-                                                    self.running,
-                                                    p,
-                                                )
-                                                .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
-                                                    this.toggle_menu_at(
-                                                        ActiveMenu::SubMargin,
-                                                        ev.position(),
-                                                        cx,
-                                                    );
-                                                })),
+                                                div()
+                                                    .id("sub-shd-slider")
+                                                    .h(px(14.0))
+                                                    .w_full()
+                                                    .px(px(5.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .when(!self.running, |d| d.cursor_pointer())
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(
+                                                            |this, ev: &MouseDownEvent, _, cx| {
+                                                                if this.running {
+                                                                    return;
+                                                                }
+                                                                let b =
+                                                                    this.sub_shadow_slider_bounds;
+                                                                let w = f32::from(b.size.width)
+                                                                    .max(1.0);
+                                                                let rel = ((f32::from(
+                                                                    ev.position.x - b.origin.x,
+                                                                )) / w)
+                                                                    .clamp(0.0, 1.0)
+                                                                    as f64;
+                                                                this.subtitle_config.shadow_depth =
+                                                                    (rel * 6.0)
+                                                                        .round()
+                                                                        .clamp(0.0, 6.0)
+                                                                        as u32;
+                                                                this.timeline_drag = Some(
+                                                                    TimelineDragKind::SubtitleShadowSlider,
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .relative()
+                                                            .w_full()
+                                                            .h(px(3.5))
+                                                            .rounded(px(999.0))
+                                                            .bg(p.border_bright)
+                                                            .child(
+                                                                div()
+                                                                    .h_full()
+                                                                    .w(relative(shd_pct))
+                                                                    .rounded(px(999.0))
+                                                                    .bg(p.primary),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .absolute()
+                                                                    .top(px(-3.5))
+                                                                    .left(relative(shd_pct))
+                                                                    .ml(px(-5.0))
+                                                                    .size(px(10.0))
+                                                                    .rounded(px(999.0))
+                                                                    .bg(p.text_main)
+                                                                    .border_1()
+                                                                    .border_color(p.bg_root),
+                                                            )
+                                                            .child(
+                                                                canvas(
+                                                                    {
+                                                                        let entity =
+                                                                            cx.entity().downgrade();
+                                                                        move |bounds, _window, cx| {
+                                                                            if let Some(app) =
+                                                                                entity.upgrade()
+                                                                            {
+                                                                                app.update(
+                                                                                    cx,
+                                                                                    |this, _| {
+                                                                                        this.sub_shadow_slider_bounds = bounds;
+                                                                                    },
+                                                                                );
+                                                                            }
+                                                                        }
+                                                                    },
+                                                                    |_, _, _, _| {},
+                                                                )
+                                                                .absolute()
+                                                                .inset_0(),
+                                                            ),
+                                                    ),
                                             ),
                                     ),
                             )
+                            // Margin V + Max Line Width side-by-side compact sliders
                             .child(
                                 div()
-                                    .w_full()
-                                    .p(px(2.0))
-                                    .rounded(px(7.0))
-                                    .bg(p.bg_segmented)
-                                    .border_1()
-                                    .border_color(p.border)
                                     .grid()
                                     .grid_cols(2)
-                                    .gap(px(2.0))
+                                    .gap(px(8.0))
                                     .child(
-                                        studio_segment_item(
-                                            "sub-pos-bottom",
-                                            "Bottom",
-                                            self.subtitle_position == SubtitlePosition::Bottom,
-                                            self.running,
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .text_color(p.text_muted)
+                                                            .child("Margin"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family(MONO_FONT_FAMILY)
+                                                            .text_size(px(10.0))
+                                                            .text_color(p.text_main)
+                                                            .child(format!(
+                                                                "{}px",
+                                                                self.subtitle_margin_v
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("sub-mg-slider")
+                                                    .h(px(14.0))
+                                                    .w_full()
+                                                    .px(px(5.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .when(!self.running, |d| d.cursor_pointer())
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(
+                                                            |this, ev: &MouseDownEvent, _, cx| {
+                                                                if this.running {
+                                                                    return;
+                                                                }
+                                                                let b =
+                                                                    this.sub_margin_slider_bounds;
+                                                                let w = f32::from(b.size.width)
+                                                                    .max(1.0);
+                                                                let rel = ((f32::from(
+                                                                    ev.position.x - b.origin.x,
+                                                                )) / w)
+                                                                    .clamp(0.0, 1.0)
+                                                                    as f64;
+                                                                this.subtitle_margin_v =
+                                                                    (4.0 + rel * 156.0)
+                                                                        .round()
+                                                                        .clamp(4.0, 160.0)
+                                                                        as u32;
+                                                                this.timeline_drag = Some(
+                                                                    TimelineDragKind::SubtitleMarginSlider,
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .relative()
+                                                            .w_full()
+                                                            .h(px(3.5))
+                                                            .rounded(px(999.0))
+                                                            .bg(p.border_bright)
+                                                            .child(
+                                                                div()
+                                                                    .h_full()
+                                                                    .w(relative(mg_pct))
+                                                                    .rounded(px(999.0))
+                                                                    .bg(p.primary),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .absolute()
+                                                                    .top(px(-3.5))
+                                                                    .left(relative(mg_pct))
+                                                                    .ml(px(-5.0))
+                                                                    .size(px(10.0))
+                                                                    .rounded(px(999.0))
+                                                                    .bg(p.text_main)
+                                                                    .border_1()
+                                                                    .border_color(p.bg_root),
+                                                            )
+                                                            .child(
+                                                                canvas(
+                                                                    {
+                                                                        let entity =
+                                                                            cx.entity().downgrade();
+                                                                        move |bounds, _window, cx| {
+                                                                            if let Some(app) =
+                                                                                entity.upgrade()
+                                                                            {
+                                                                                app.update(
+                                                                                    cx,
+                                                                                    |this, _| {
+                                                                                        this.sub_margin_slider_bounds = bounds;
+                                                                                    },
+                                                                                );
+                                                                            }
+                                                                        }
+                                                                    },
+                                                                    |_, _, _, _| {},
+                                                                )
+                                                                .absolute()
+                                                                .inset_0(),
+                                                            ),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .text_color(p.text_muted)
+                                                            .child("Wrap"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family(MONO_FONT_FAMILY)
+                                                            .text_size(px(10.0))
+                                                            .text_color(p.text_main)
+                                                            .child(
+                                                                if cfg.max_chars_per_line == 0 {
+                                                                    "Auto".to_string()
+                                                                } else {
+                                                                    format!(
+                                                                        "{}ch",
+                                                                        cfg.max_chars_per_line
+                                                                    )
+                                                                },
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("sub-wrap-slider")
+                                                    .h(px(14.0))
+                                                    .w_full()
+                                                    .px(px(5.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .when(!self.running, |d| d.cursor_pointer())
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(
+                                                            |this, ev: &MouseDownEvent, _, cx| {
+                                                                if this.running {
+                                                                    return;
+                                                                }
+                                                                let b = this
+                                                                    .sub_max_chars_slider_bounds;
+                                                                let w = f32::from(b.size.width)
+                                                                    .max(1.0);
+                                                                let rel = ((f32::from(
+                                                                    ev.position.x - b.origin.x,
+                                                                )) / w)
+                                                                    .clamp(0.0, 1.0)
+                                                                    as f64;
+                                                                let raw = (rel * 60.0).round()
+                                                                    as u32;
+                                                                this.subtitle_config
+                                                                    .max_chars_per_line =
+                                                                    if raw < 16 {
+                                                                        0
+                                                                    } else {
+                                                                        raw.min(60)
+                                                                    };
+                                                                this.timeline_drag = Some(
+                                                                    TimelineDragKind::SubtitleMaxCharsSlider,
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .relative()
+                                                            .w_full()
+                                                            .h(px(3.5))
+                                                            .rounded(px(999.0))
+                                                            .bg(p.border_bright)
+                                                            .child(
+                                                                div()
+                                                                    .h_full()
+                                                                    .w(relative(wrap_pct))
+                                                                    .rounded(px(999.0))
+                                                                    .bg(p.primary),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .absolute()
+                                                                    .top(px(-3.5))
+                                                                    .left(relative(wrap_pct))
+                                                                    .ml(px(-5.0))
+                                                                    .size(px(10.0))
+                                                                    .rounded(px(999.0))
+                                                                    .bg(p.text_main)
+                                                                    .border_1()
+                                                                    .border_color(p.bg_root),
+                                                            )
+                                                            .child(
+                                                                canvas(
+                                                                    {
+                                                                        let entity =
+                                                                            cx.entity().downgrade();
+                                                                        move |bounds, _window, cx| {
+                                                                            if let Some(app) =
+                                                                                entity.upgrade()
+                                                                            {
+                                                                                app.update(
+                                                                                    cx,
+                                                                                    |this, _| {
+                                                                                        this.sub_max_chars_slider_bounds = bounds;
+                                                                                    },
+                                                                                );
+                                                                            }
+                                                                        }
+                                                                    },
+                                                                    |_, _, _, _| {},
+                                                                )
+                                                                .absolute()
+                                                                .inset_0(),
+                                                            ),
+                                                    ),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(inspector_toggle_row(
+                        "Per-Speaker Colors",
+                        "Distinct caption color per speaker",
+                        studio_toggle(
+                            "sub-spk-colors",
+                            cfg.per_speaker_colors,
+                            self.running,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.running {
+                                this.subtitle_config.per_speaker_colors =
+                                    !this.subtitle_config.per_speaker_colors;
+                                cx.notify();
+                            }
+                        })),
+                        p,
+                    )),
+            )
+            // 3. Pro Timing & Cleanup Tools (Undoable)
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(inspector_section_label("TIMING & CLEANUP TOOLS", p))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_muted)
+                                    .child("Shift All Subtitles (Sync Offset)"),
+                            )
+                            .child(
+                                div()
+                                    .grid()
+                                    .grid_cols(4)
+                                    .gap(px(4.0))
+                                    .child(
+                                        studio_btn(
+                                            "sub-shift-m500",
+                                            "-0.5s",
+                                            PillVariant::Default,
+                                            self.running || !has_segs,
                                             p,
                                         )
+                                        .h(px(23.0))
+                                        .justify_center()
+                                        .font_family(MONO_FONT_FAMILY)
+                                        .text_size(px(10.0))
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            if !this.running {
-                                                this.subtitle_position = SubtitlePosition::Bottom;
-                                                cx.notify();
-                                            }
+                                            this.shift_all_subtitles(-0.5, cx);
                                         })),
                                     )
                                     .child(
-                                        studio_segment_item(
-                                            "sub-pos-top",
-                                            "Top",
-                                            self.subtitle_position == SubtitlePosition::Top,
-                                            self.running,
+                                        studio_btn(
+                                            "sub-shift-m100",
+                                            "-0.1s",
+                                            PillVariant::Default,
+                                            self.running || !has_segs,
                                             p,
                                         )
+                                        .h(px(23.0))
+                                        .justify_center()
+                                        .font_family(MONO_FONT_FAMILY)
+                                        .text_size(px(10.0))
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            if !this.running {
-                                                this.subtitle_position = SubtitlePosition::Top;
-                                                cx.notify();
-                                            }
+                                            this.shift_all_subtitles(-0.1, cx);
+                                        })),
+                                    )
+                                    .child(
+                                        studio_btn(
+                                            "sub-shift-p100",
+                                            "+0.1s",
+                                            PillVariant::Default,
+                                            self.running || !has_segs,
+                                            p,
+                                        )
+                                        .h(px(23.0))
+                                        .justify_center()
+                                        .font_family(MONO_FONT_FAMILY)
+                                        .text_size(px(10.0))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.shift_all_subtitles(0.1, cx);
+                                        })),
+                                    )
+                                    .child(
+                                        studio_btn(
+                                            "sub-shift-p500",
+                                            "+0.5s",
+                                            PillVariant::Default,
+                                            self.running || !has_segs,
+                                            p,
+                                        )
+                                        .h(px(23.0))
+                                        .justify_center()
+                                        .font_family(MONO_FONT_FAMILY)
+                                        .text_size(px(10.0))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.shift_all_subtitles(0.5, cx);
                                         })),
                                     ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(2)
+                            .gap(px(5.0))
+                            .child(
+                                studio_btn(
+                                    "sub-close-gaps",
+                                    "Close Gaps (<0.25s)",
+                                    PillVariant::Default,
+                                    self.running || !has_segs,
+                                    p,
+                                )
+                                .h(px(24.0))
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_all_subtitle_gaps(cx);
+                                })),
                             )
-                            .child(inspector_toggle_row(
-                                "Opaque Backdrop",
-                                "Dark box behind caption text",
-                                studio_toggle("sub-box-btn", self.subtitle_box, self.running, p)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if !this.running {
-                                            this.subtitle_box = !this.subtitle_box;
-                                            cx.notify();
-                                        }
-                                    })),
-                                p,
-                            ))
-                    }),
+                            .child(
+                                studio_btn(
+                                    "sub-auto-fmt",
+                                    "Auto-Format Lines",
+                                    PillVariant::Default,
+                                    self.running || !has_segs,
+                                    p,
+                                )
+                                .h(px(24.0))
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.auto_format_all_subtitles(cx);
+                                })),
+                            ),
+                    ),
             )
     }
 

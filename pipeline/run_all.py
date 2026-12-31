@@ -248,6 +248,8 @@ def _run_render(
     subtitle_box: bool = False,
     subtitle_position: str = "bottom",
     subtitle_style: str = "classic",
+    subtitle_config: dict[str, Any] | None = None,
+    soft_subtitles: bool = False,
     blur_region: dict[str, Any] | list[dict[str, Any]] | None = None,
     match_delivery: bool = True,
 ) -> Path:
@@ -310,11 +312,13 @@ def _run_render(
             margin_v=subtitle_margin_v,
             position=subtitle_position,
             box=subtitle_box,
+            subtitle_config=subtitle_config,
         )
 
     burn_sub_path = exported_sub_path
+    use_ass_burn = subtitle_config is not None or normalized_sub_style != "classic"
     if burn_subtitles:
-        if normalized_sub_style in {"capcut", "karaoke"} and (
+        if use_ass_burn and (
             burn_sub_path is None or burn_sub_path.suffix.lower() != ".ass"
         ):
             burn_sub_path = export_subtitles(
@@ -327,6 +331,7 @@ def _run_render(
                 margin_v=subtitle_margin_v,
                 position=subtitle_position,
                 box=subtitle_box,
+                subtitle_config=subtitle_config,
             )
         elif burn_sub_path is None:
             burn_sub_path = export_subtitles(
@@ -334,6 +339,20 @@ def _run_render(
                 output_path=staging_dir / "burn.srt",
                 fmt="srt",
                 dual=dual_subtitles,
+                subtitle_config=subtitle_config,
+            )
+
+    soft_sub_path: Path | None = None
+    if soft_subtitles:
+        if exported_sub_path is not None and exported_sub_path.suffix.lower() == ".srt":
+            soft_sub_path = exported_sub_path
+        else:
+            soft_sub_path = export_subtitles(
+                translated_json_path=translated_json,
+                output_path=staging_dir / "soft_cc.srt",
+                fmt="srt",
+                dual=dual_subtitles,
+                subtitle_config=subtitle_config,
             )
 
     _emit_event(
@@ -363,6 +382,7 @@ def _run_render(
         subtitle_box=subtitle_box,
         subtitle_position=subtitle_position,
         blur_region=blur_region,
+        soft_subtitle_path=soft_sub_path,
     )
     done_extra: dict[str, object] = {}
     try:
@@ -455,6 +475,8 @@ def run_pipeline(
     subtitle_box: bool = False,
     subtitle_position: str = "bottom",
     subtitle_style: str = "classic",
+    subtitle_config: dict[str, Any] | None = None,
+    soft_subtitles: bool = False,
     blur_region: dict[str, Any] | list[dict[str, Any]] | None = None,
     progress_json: bool = False,
     match_delivery: bool = True,
@@ -624,6 +646,8 @@ def run_pipeline(
                 subtitle_box=subtitle_box,
                 subtitle_position=subtitle_position,
                 subtitle_style=subtitle_style,
+                subtitle_config=subtitle_config,
+                soft_subtitles=soft_subtitles,
                 blur_region=blur_region,
                 match_delivery=match_delivery,
             )
@@ -695,6 +719,8 @@ def run_pipeline(
             subtitle_box=subtitle_box,
             subtitle_position=subtitle_position,
             subtitle_style=subtitle_style,
+            subtitle_config=subtitle_config,
+            soft_subtitles=soft_subtitles,
             blur_region=blur_region,
             match_delivery=match_delivery,
         )
@@ -860,14 +886,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--subtitle-position",
         default="bottom",
-        choices=["bottom", "top"],
-        help="Placement for burned subtitles (bottom or top). Default: bottom.",
+        choices=["bottom", "middle", "top", "custom"],
+        help="Placement for burned subtitles (bottom, middle, top, or custom). Default: bottom.",
     )
     parser.add_argument(
         "--subtitle-style",
         default="classic",
-        choices=["classic", "capcut", "karaoke"],
-        help="Subtitle style (classic, capcut animated pop-in, or karaoke pill). Default: classic.",
+        choices=["classic", "softbox", "capcut", "karaoke", "bounce", "neon", "minimal", "news"],
+        help="Subtitle style preset. Default: classic.",
+    )
+    parser.add_argument(
+        "--subtitle-config",
+        default=None,
+        help="Optional JSON SubtitleConfig for full colors/fonts/animations/position.",
+    )
+    parser.add_argument(
+        "--soft-subtitles",
+        action="store_true",
+        help="Embed toggleable soft CC subtitle track (mov_text) inside output MP4.",
     )
     parser.add_argument(
         "--blur-region",
@@ -912,6 +948,9 @@ def main(argv: list[str] | None = None) -> int:
         blur_region = json.loads(args.blur_region) if args.blur_region else None
         if blur_region is not None and not isinstance(blur_region, (dict, list)):
             raise ValueError("--blur-region must be a JSON object or array of objects.")
+        subtitle_config = json.loads(args.subtitle_config) if args.subtitle_config else None
+        if subtitle_config is not None and not isinstance(subtitle_config, dict):
+            raise ValueError("--subtitle-config must be a JSON object.")
         run_pipeline(
             video_path=args.video,
             output_path=args.output,
@@ -948,6 +987,8 @@ def main(argv: list[str] | None = None) -> int:
             subtitle_box=args.subtitle_box,
             subtitle_position=args.subtitle_position,
             subtitle_style=args.subtitle_style,
+            subtitle_config=subtitle_config,
+            soft_subtitles=args.soft_subtitles,
             blur_region=blur_region,
             progress_json=args.progress_json,
             no_asr_cache=args.no_asr_cache,

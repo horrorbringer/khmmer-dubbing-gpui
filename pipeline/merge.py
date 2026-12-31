@@ -638,6 +638,7 @@ def build_merge_cmd(
     subtitle_position: str = "bottom",
     blur_region: dict[str, Any] | list[dict[str, Any]] | None = None,
     loudnorm_stats: dict[str, str] | None = None,
+    soft_subtitle_path: Path | None = None,
 ) -> list[str]:
     """Build the FFmpeg command to mux or mix dubbed audio into the source video."""
     if not 0.0 <= bg_volume <= 2.0:
@@ -659,8 +660,25 @@ def build_merge_cmd(
         "-i",
         str(dubbed_audio_path),
     ]
+    next_input_idx = 2
     if use_external_bg:
         base.extend(["-i", str(bg_audio_path)])
+        next_input_idx += 1
+
+    soft_sub_args: list[str] = []
+    if soft_subtitle_path is not None:
+        base.extend(["-i", str(soft_subtitle_path)])
+        sub_codec = "srt" if output_video_path.suffix.lower() == ".mkv" else "mov_text"
+        soft_sub_args = [
+            "-map",
+            f"{next_input_idx}:0",
+            "-c:s",
+            sub_codec,
+            "-metadata:s:s:0",
+            "language=khm",
+            "-metadata:s:s:0",
+            "title=Khmer",
+        ]
 
     sub_filter: str | None = None
     if burn_subtitles and subtitle_path is not None:
@@ -739,6 +757,7 @@ def build_merge_cmd(
                 *audio_filter_args,
                 *reencode_video_args,
                 *aac_audio_args,
+                *soft_sub_args,
                 "-avoid_negative_ts",
                 "make_zero",
                 "-movflags",
@@ -760,6 +779,7 @@ def build_merge_cmd(
             "[aout]",
             *reencode_video_args,
             *aac_audio_args,
+            *soft_sub_args,
             "-avoid_negative_ts",
             "make_zero",
             "-movflags",
@@ -783,6 +803,7 @@ def build_merge_cmd(
             *audio_filter_args,
             *video_args,
             *aac_audio_args,
+            *soft_sub_args,
             "-avoid_negative_ts",
             "make_zero",
             "-movflags",
@@ -805,6 +826,7 @@ def build_merge_cmd(
         "[aout]",
         *video_args,
         *aac_audio_args,
+        *soft_sub_args,
         "-avoid_negative_ts",
         "make_zero",
         "-movflags",
@@ -830,6 +852,7 @@ def merge_dubbed_audio(
     subtitle_box: bool = False,
     subtitle_position: str = "bottom",
     blur_region: dict[str, Any] | list[dict[str, Any]] | None = None,
+    soft_subtitle_path: Path | None = None,
 ) -> Path:
     """Mux or mix dubbed Khmer audio into a video file and return output path."""
     if not video_path.is_file():
@@ -843,6 +866,8 @@ def merge_dubbed_audio(
             raise ValueError("subtitle_path is required when burn_subtitles=True.")
         if not subtitle_path.is_file():
             raise FileNotFoundError(f"Subtitle file not found: {subtitle_path}")
+    if soft_subtitle_path is not None and not soft_subtitle_path.is_file():
+        raise FileNotFoundError(f"Soft subtitle file not found: {soft_subtitle_path}")
 
     video_has_audio = has_audio_stream(video_path) if bg_volume > 0.0 else False
     loudnorm_stats = (
@@ -868,6 +893,7 @@ def merge_dubbed_audio(
         subtitle_position=subtitle_position,
         blur_region=blur_region,
         loudnorm_stats=loudnorm_stats,
+        soft_subtitle_path=soft_subtitle_path,
     )
     run_ffmpeg(cmd, f"merging '{dubbed_audio_path.name}' into '{video_path.name}'")
 
@@ -876,6 +902,77 @@ def merge_dubbed_audio(
             f"FFmpeg finished without producing a valid video at: {output_video_path}"
         )
     return output_video_path
+
+
+def burn_subtitles_only(
+    video_path: Path,
+    output_video_path: Path,
+    subtitle_path: Path,
+    blur_region: dict[str, Any] | list[dict[str, Any]] | None = None,
+    soft_subtitle_path: Path | None = None,
+) -> Path:
+    """Fast subtitle (+ optional blur) burn-in copying audio directly without re-running TTS."""
+    resolved_video = video_path.resolve()
+    resolved_sub = subtitle_path.resolve()
+    resolved_out = output_video_path.resolve()
+    if not resolved_video.is_file():
+        raise FileNotFoundError(f"Input video not found: {resolved_video}")
+    if not resolved_sub.is_file():
+        raise FileNotFoundError(f"Subtitle file not found: {resolved_sub}")
+    resolved_out.parent.mkdir(parents=True, exist_ok=True)
+
+    sub_filter = f"subtitles='{escape_subtitles_filter_path(resolved_sub)}'"
+    if (BUNDLED_SUBTITLE_FONTS_DIR / "KantumruyPro.ttf").is_file():
+        sub_filter += f":fontsdir='{escape_subtitles_filter_path(BUNDLED_SUBTITLE_FONTS_DIR)}'"
+
+    cmd = ["ffmpeg", "-y", "-i", str(resolved_video)]
+    soft_args: list[str] = []
+    if soft_subtitle_path is not None and soft_subtitle_path.is_file():
+        cmd.extend(["-i", str(soft_subtitle_path.resolve())])
+        sub_codec = "srt" if resolved_out.suffix.lower() == ".mkv" else "mov_text"
+        soft_args = [
+            "-map",
+            "1:0",
+            "-c:s",
+            sub_codec,
+            "-metadata:s:s:0",
+            "language=khm",
+            "-metadata:s:s:0",
+            "title=Khmer",
+        ]
+
+    normalized_blurs = normalize_blur_regions(blur_region)
+    if normalized_blurs:
+        v_nodes = build_blur_regions_filter_nodes("[0:v:0]", "[vmasked]", normalized_blurs)
+        v_nodes.append(f"[vmasked]{sub_filter}[vout]")
+        cmd.extend(["-filter_complex", ";".join(v_nodes), "-map", "[vout]"])
+    else:
+        cmd.extend(["-vf", sub_filter, "-map", "0:v:0"])
+
+    cmd.extend(
+        [
+            "-map",
+            "0:a?",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "20",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "copy",
+            *soft_args,
+            "-movflags",
+            "+faststart",
+            str(resolved_out),
+        ]
+    )
+    run_ffmpeg(cmd, f"burning subtitles into '{resolved_out.name}'")
+    if not resolved_out.is_file() or resolved_out.stat().st_size == 0:
+        raise RuntimeError(f"FFmpeg finished without producing video at: {resolved_out}")
+    return resolved_out
 
 
 def mix_dub_audio_preview(

@@ -27,6 +27,7 @@ def run_m4(
     subtitle_box: bool = False,
     subtitle_position: str = "bottom",
     blur_region: dict[str, Any] | list[dict[str, Any]] | None = None,
+    soft_subtitle_path: Path | None = None,
 ) -> Path:
     """Merge dubbed audio into a video and write the output MP4."""
     resolved_video = video_path.resolve()
@@ -59,6 +60,7 @@ def run_m4(
         subtitle_box=subtitle_box,
         subtitle_position=subtitle_position,
         blur_region=blur_region,
+        soft_subtitle_path=soft_subtitle_path.resolve() if soft_subtitle_path is not None else None,
     )
 
 

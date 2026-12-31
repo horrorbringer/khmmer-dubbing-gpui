@@ -16,10 +16,10 @@
   #define MyAppURL "https://github.com/horrorbringer/khmmer-dubbing-gpui"
 #endif
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.15"
+  #define MyAppVersion "0.3.16"
 #endif
 #ifndef MyAppNumericVersion
-  #define MyAppNumericVersion "0.3.15.0"
+  #define MyAppNumericVersion "0.3.16.0"
 #endif
 #ifndef MyAppArch
   #define MyAppArch "x64compatible"

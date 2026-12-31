@@ -13,9 +13,9 @@ from pipeline.audio import run_ffmpeg
 from pipeline.merge import (
     BUNDLED_SUBTITLE_FONTS_DIR,
     DEFAULT_SUBTITLE_FONT_NAME,
-    build_blur_region_filter_nodes,
+    build_blur_regions_filter_nodes,
     escape_subtitles_filter_path,
-    normalize_blur_region,
+    normalize_blur_regions,
 )
 from pipeline.subtitles import export_subtitles
 
@@ -27,7 +27,7 @@ def build_vertical_short_cmd(
     subtitle_font_size: int = 24,
     subtitle_margin_v: int = 64,
     subtitle_box: bool = True,
-    blur_region: dict[str, Any] | None = None,
+    blur_region: dict[str, Any] | list[dict[str, Any]] | None = None,
     width: int = 1080,
     height: int = 1920,
 ) -> list[str]:
@@ -36,8 +36,8 @@ def build_vertical_short_cmd(
         raise ValueError(f"width and height must be positive, got {width}x{height}.")
 
     # Background: fill 9:16 canvas, center-crop, blur & slightly dim.
-    # Foreground: optional blur/cover mask over hardcoded subs/logo, then fit cleanly inside width.
-    normalized_blur = normalize_blur_region(blur_region)
+    # Foreground: optional blur/cover mask(s) over hardcoded subs/logo, then fit cleanly inside width.
+    normalized_blurs = normalize_blur_regions(blur_region)
     filter_parts = [
         "[0:v]split=2[vbg][vfg]",
         (
@@ -45,9 +45,9 @@ def build_vertical_short_cmd(
             f"crop={width}:{height},boxblur=24:4,eq=brightness=-0.08[bg]"
         ),
     ]
-    if normalized_blur is not None:
+    if normalized_blurs:
         filter_parts.extend(
-            build_blur_region_filter_nodes("[vfg]", "[vfg_masked]", normalized_blur, prefix="smask")
+            build_blur_regions_filter_nodes("[vfg]", "[vfg_masked]", normalized_blurs, prefix="smask")
         )
         fg_src = "[vfg_masked]"
     else:
@@ -121,7 +121,7 @@ def export_vertical_short(
     subtitle_margin_v: int = 64,
     subtitle_box: bool = True,
     subtitle_style: str = "capcut",
-    blur_region: dict[str, Any] | None = None,
+    blur_region: dict[str, Any] | list[dict[str, Any]] | None = None,
     width: int = 1080,
     height: int = 1920,
 ) -> Path:

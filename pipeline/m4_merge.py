@@ -26,7 +26,7 @@ def run_m4(
     subtitle_outline: int = 2,
     subtitle_box: bool = False,
     subtitle_position: str = "bottom",
-    blur_region: dict[str, Any] | None = None,
+    blur_region: dict[str, Any] | list[dict[str, Any]] | None = None,
 ) -> Path:
     """Merge dubbed audio into a video and write the output MP4."""
     resolved_video = video_path.resolve()

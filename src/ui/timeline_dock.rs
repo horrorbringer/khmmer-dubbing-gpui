@@ -223,6 +223,171 @@ impl StudioApp {
                     cx.notify();
                 }
             }
+            TimelineDragKind::BlurMove {
+                idx,
+                origin_x,
+                origin_y,
+                initial_x,
+                initial_y,
+            } => {
+                let (_vx, _vy, vw, vh) = self.video_content_rect();
+                if vw <= 1.0 || vh <= 1.0 {
+                    return;
+                }
+                let Some(region) = self.blur_regions.get_mut(idx) else {
+                    return;
+                };
+                let dx_n = ((f32::from(ev.position.x) - origin_x) / vw) as f64;
+                let dy_n = ((f32::from(ev.position.y) - origin_y) / vh) as f64;
+                let mut cx_n = initial_x + dx_n + region.w * 0.5;
+                let mut cy_n = initial_y + dy_n + region.h * 0.5;
+                let mut snap_x = false;
+                let mut snap_y = false;
+
+                if !alt_bypass {
+                    if (cx_n - 0.5).abs() <= 0.015 {
+                        cx_n = 0.5;
+                        snap_x = true;
+                    }
+                    if (cy_n - 0.5).abs() <= 0.015 {
+                        cy_n = 0.5;
+                        snap_y = true;
+                    }
+                    if region.angle.abs() < 0.05 {
+                        let left = cx_n - region.w * 0.5;
+                        let right = cx_n + region.w * 0.5;
+                        let top = cy_n - region.h * 0.5;
+                        let bottom = cy_n + region.h * 0.5;
+                        if left.abs() <= 0.012 {
+                            cx_n = region.w * 0.5;
+                        } else if (1.0 - right).abs() <= 0.012 {
+                            cx_n = 1.0 - region.w * 0.5;
+                        }
+                        if top.abs() <= 0.012 {
+                            cy_n = region.h * 0.5;
+                        } else if (1.0 - bottom).abs() <= 0.012 {
+                            cy_n = 1.0 - region.h * 0.5;
+                        }
+                    }
+                }
+
+                if region.angle.abs() < 0.05 {
+                    let x = (cx_n - region.w * 0.5).clamp(0.0, (1.0 - region.w).max(0.0));
+                    let y = (cy_n - region.h * 0.5).clamp(0.0, (1.0 - region.h).max(0.0));
+                    region.x = (x * 10000.0).round() / 10000.0;
+                    region.y = (y * 10000.0).round() / 10000.0;
+                } else {
+                    cx_n = cx_n.clamp(0.02, 0.98);
+                    cy_n = cy_n.clamp(0.02, 0.98);
+                    region.x = ((cx_n - region.w * 0.5) * 10000.0).round() / 10000.0;
+                    region.y = ((cy_n - region.h * 0.5) * 10000.0).round() / 10000.0;
+                }
+                self.blur_center_snap = (snap_x, snap_y);
+                cx.notify();
+            }
+            TimelineDragKind::BlurResize {
+                idx,
+                handle,
+                anchor_px,
+                initial,
+            } => {
+                let (vx, vy, vw, vh) = self.video_content_rect();
+                if vw <= 1.0 || vh <= 1.0 {
+                    return;
+                }
+                let next = resize_blur_region_rotated(
+                    initial,
+                    handle,
+                    anchor_px,
+                    (f32::from(ev.position.x), f32::from(ev.position.y)),
+                    vx,
+                    vy,
+                    vw,
+                    vh,
+                    ev.modifiers.shift,
+                );
+                if let Some(region) = self.blur_regions.get_mut(idx) {
+                    *region = next;
+                    cx.notify();
+                }
+            }
+            TimelineDragKind::BlurRotate {
+                idx,
+                center_px,
+                start_mouse_rad,
+                initial_angle,
+            } => {
+                let dy = (f32::from(ev.position.y) - center_px.1) as f64;
+                let dx = (f32::from(ev.position.x) - center_px.0) as f64;
+                if dx.hypot(dy) < 4.0 {
+                    return;
+                }
+                let cur_rad = dy.atan2(dx);
+                let delta_deg = (cur_rad - start_mouse_rad).to_degrees();
+                let next_angle = snap_blur_angle(initial_angle + delta_deg, ev.modifiers.shift, alt_bypass);
+                if let Some(region) = self.blur_regions.get_mut(idx) {
+                    if (region.angle - next_angle).abs() > 0.01 {
+                        region.angle = next_angle;
+                        cx.notify();
+                    }
+                }
+            }
+            TimelineDragKind::BlurDraw { idx, origin_norm } => {
+                let (vx, vy, vw, vh) = self.video_content_rect();
+                if vw <= 1.0 || vh <= 1.0 {
+                    return;
+                }
+                let cur_x = (((f32::from(ev.position.x) - vx) / vw).clamp(0.0, 1.0)) as f64;
+                let cur_y = (((f32::from(ev.position.y) - vy) / vh).clamp(0.0, 1.0)) as f64;
+                let mut dx = cur_x - origin_norm.0;
+                let mut dy = cur_y - origin_norm.1;
+                if ev.modifiers.shift {
+                    // Square in pixel space
+                    let side_px = (dx.abs() * vw as f64).max(dy.abs() * vh as f64);
+                    let sx = if dx >= 0.0 { 1.0 } else { -1.0 };
+                    let sy = if dy >= 0.0 { 1.0 } else { -1.0 };
+                    dx = sx * (side_px / vw as f64).min(if sx > 0.0 { 1.0 - origin_norm.0 } else { origin_norm.0 });
+                    dy = sy * (side_px / vh as f64).min(if sy > 0.0 { 1.0 - origin_norm.1 } else { origin_norm.1 });
+                }
+                let end_x = (origin_norm.0 + dx).clamp(0.0, 1.0);
+                let end_y = (origin_norm.1 + dy).clamp(0.0, 1.0);
+                let x = origin_norm.0.min(end_x);
+                let y = origin_norm.1.min(end_y);
+                let w = (end_x - origin_norm.0).abs().max(0.005);
+                let h = (end_y - origin_norm.1).abs().max(0.005);
+                if let Some(region) = self.blur_regions.get_mut(idx) {
+                    region.x = (x * 10000.0).round() / 10000.0;
+                    region.y = (y * 10000.0).round() / 10000.0;
+                    region.w = (w * 10000.0).round() / 10000.0;
+                    region.h = (h * 10000.0).round() / 10000.0;
+                    cx.notify();
+                }
+            }
+            TimelineDragKind::BlurStrengthSlider { idx } => {
+                let b = self.blur_strength_slider_bounds;
+                let w = f32::from(b.size.width).max(1.0);
+                let rel = ((f32::from(ev.position.x - b.origin.x)) / w).clamp(0.0, 1.0) as f64;
+                let next = (4.0 + rel * 32.0).round().clamp(4.0, 36.0) as u32;
+                if let Some(region) = self.blur_regions.get_mut(idx) {
+                    if region.strength != next {
+                        region.strength = next;
+                        cx.notify();
+                    }
+                }
+            }
+            TimelineDragKind::BlurAngleSlider { idx } => {
+                let b = self.blur_angle_slider_bounds;
+                let w = f32::from(b.size.width).max(1.0);
+                let rel = ((f32::from(ev.position.x - b.origin.x)) / w).clamp(0.0, 1.0) as f64;
+                let raw = -180.0 + rel * 360.0;
+                let next = snap_blur_angle(raw, ev.modifiers.shift, alt_bypass);
+                if let Some(region) = self.blur_regions.get_mut(idx) {
+                    if (region.angle - next).abs() > 0.01 {
+                        region.angle = next;
+                        cx.notify();
+                    }
+                }
+            }
         }
     }
 
@@ -363,7 +528,8 @@ impl StudioApp {
     ) -> impl IntoElement {
         let subs_active =
             self.subtitle_format != "none" || self.dual_subtitles || self.burn_subtitles;
-        let video_active = !self.cut_ranges.is_empty() || self.blur_region.enabled;
+        let video_active =
+            !self.cut_ranges.is_empty() || self.blur_regions.iter().any(|r| r.enabled);
 
         div()
             .size_full()
@@ -1580,28 +1746,325 @@ impl StudioApp {
                         )
                     }),
             )
-            // 2. Blur / Cover Mask
-            .child(
-                div()
+            // 2. Interactive Blur & Cover Masks (multi-mask, drag/resize/rotate)
+            .child({
+                let mask_count = self.blur_regions.len();
+                let enabled_count = self.blur_regions.iter().filter(|r| r.enabled).count();
+                let active_idx = self
+                    .selected_blur_idx
+                    .filter(|&i| i < mask_count)
+                    .or_else(|| (mask_count > 0).then_some(0));
+
+                let mut section = div()
                     .px(px(12.0))
                     .py(px(10.0))
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    .child(inspector_section_label("COVER MASK", p))
-                    .child(inspector_toggle_row(
-                        "Hide Subtitles / Logo",
-                        "Mask baked-in captions or watermark",
-                        studio_toggle("tog-blur", self.blur_region.enabled, self.running, p)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                    // Header + Insert / Draw / Clear actions
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(inspector_section_label("BLUR & COVER MASKS", p))
+                                    .when(enabled_count > 0, |d| {
+                                        d.child(studio_tag(
+                                            format!("{enabled_count}"),
+                                            p.primary,
+                                            p.primary_bg,
+                                            p.primary_border,
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        studio_btn_icon(
+                                            "blur-add-btn",
+                                            IconName::Plus,
+                                            "Blur",
+                                            PillVariant::PrimaryGhost,
+                                            self.running,
+                                            p,
+                                        )
+                                        .h(px(22.0))
+                                        .px(px(7.0))
+                                        .text_size(px(10.5))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.running {
+                                                this.insert_blur_region(None, cx);
+                                            }
+                                        })),
+                                    )
+                                    .child(with_tooltip(
+                                        studio_icon_btn_svg(
+                                            "blur-draw-btn",
+                                            IconName::Crosshair,
+                                            if self.blur_draw_mode {
+                                                PillVariant::Primary
+                                            } else {
+                                                PillVariant::Default
+                                            },
+                                            self.running,
+                                            p,
+                                        )
+                                        .h(px(22.0))
+                                        .min_w(px(22.0))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.running {
+                                                this.blur_draw_mode = !this.blur_draw_mode;
+                                                if this.blur_draw_mode
+                                                    && this.monitor_mode
+                                                        != crate::ui::MonitorMode::Original
+                                                {
+                                                    this.set_monitor_mode(
+                                                        crate::ui::MonitorMode::Original,
+                                                        cx,
+                                                    );
+                                                }
+                                                cx.notify();
+                                            }
+                                        })),
+                                        "Draw blur box directly on video",
+                                    ))
+                                    .when(mask_count > 0, |d| {
+                                        d.child(with_tooltip(
+                                            studio_icon_btn_svg(
+                                                "blur-clear-all",
+                                                IconName::Trash,
+                                                PillVariant::Subtle,
+                                                self.running,
+                                                p,
+                                            )
+                                            .h(px(22.0))
+                                            .min_w(px(22.0))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if !this.running {
+                                                    this.clear_all_blur_regions(cx);
+                                                }
+                                            })),
+                                            "Remove all blur masks",
+                                        ))
+                                    }),
+                            ),
+                    );
+
+                if mask_count == 0 {
+                    let mut quick_grid = div().grid().grid_cols(2).gap(px(4.0));
+                    for pre in BLUR_REGION_PRESETS {
+                        let (x, y, w, h) = (pre.x, pre.y, pre.w, pre.h);
+                        quick_grid = quick_grid.child(
+                            studio_btn_icon(
+                                SharedString::from(format!("blur-quick-{}", pre.key)),
+                                IconName::Plus,
+                                pre.label,
+                                PillVariant::Default,
+                                self.running,
+                                p,
+                            )
+                            .h(px(24.0))
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 if !this.running {
-                                    this.blur_region.enabled = !this.blur_region.enabled;
-                                    cx.notify();
+                                    this.insert_blur_region(
+                                        Some(BlurRegion {
+                                            enabled: true,
+                                            x,
+                                            y,
+                                            w,
+                                            h,
+                                            angle: 0.0,
+                                            mode: BlurMode::Blur,
+                                            strength: 16,
+                                        }),
+                                        cx,
+                                    );
                                 }
                             })),
-                        p,
-                    ))
-                    .when(self.blur_region.enabled, |d| {
+                        );
+                    }
+                    section = section
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(p.text_dim)
+                                .child("Insert a mask or draw directly on the video — drag to move, resize 8 handles, and rotate 360°."),
+                        )
+                        .child(quick_grid);
+                } else {
+                    // Compact mask layer list
+                    let mut list = div().flex().flex_col().gap(px(4.0));
+                    for (idx, r) in self.blur_regions.iter().copied().enumerate() {
+                        let is_sel = active_idx == Some(idx);
+                        let mode_lbl = match r.mode {
+                            BlurMode::Blur => format!("Blur {}", r.strength),
+                            BlurMode::Solid => "Solid".to_string(),
+                        };
+                        let angle_lbl = if r.angle.abs() >= 0.05 {
+                            format!(" · {:+.0}°", r.angle)
+                        } else {
+                            String::new()
+                        };
+                        let size_lbl = format!("{:.0}×{:.0}%", r.w * 100.0, r.h * 100.0);
+
+                        list = list.child(
+                            div()
+                                .id(SharedString::from(format!("blur-row-{idx}")))
+                                .px(px(7.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .bg(if is_sel {
+                                    p.primary_bg
+                                } else {
+                                    p.bg_elevated
+                                })
+                                .border_1()
+                                .border_color(if is_sel {
+                                    p.primary_border
+                                } else {
+                                    p.border
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.selected_blur_idx = Some(idx);
+                                    if this.monitor_mode != crate::ui::MonitorMode::Original {
+                                        this.set_monitor_mode(
+                                            crate::ui::MonitorMode::Original,
+                                            cx,
+                                        );
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        // Enable/disable dot toggle
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("blur-en-{idx}")))
+                                                .size(px(14.0))
+                                                .rounded(px(999.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(p.bg_hover))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if !this.running {
+                                                        if let Some(m) =
+                                                            this.blur_regions.get_mut(idx)
+                                                        {
+                                                            m.enabled = !m.enabled;
+                                                            cx.notify();
+                                                        }
+                                                    }
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .size(px(7.0))
+                                                        .rounded(px(999.0))
+                                                        .bg(if r.enabled {
+                                                            p.primary
+                                                        } else {
+                                                            p.border_bright
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .font_weight(if is_sel {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(if r.enabled {
+                                                    p.text_main
+                                                } else {
+                                                    p.text_dim
+                                                })
+                                                .whitespace_nowrap()
+                                                .child(format!("#{} {}{}", idx + 1, mode_lbl, angle_lbl)),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(MONO_FONT_FAMILY)
+                                                .text_size(px(9.5))
+                                                .text_color(p.text_dim)
+                                                .whitespace_nowrap()
+                                                .child(size_lbl),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(2.0))
+                                        .child(with_tooltip(
+                                            studio_icon_btn_svg(
+                                                SharedString::from(format!("blur-dup-{idx}")),
+                                                IconName::Layers,
+                                                PillVariant::Subtle,
+                                                self.running,
+                                                p,
+                                            )
+                                            .h(px(20.0))
+                                            .min_w(px(20.0))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if !this.running {
+                                                    this.duplicate_blur_region(idx, cx);
+                                                }
+                                            })),
+                                            "Duplicate mask",
+                                        ))
+                                        .child(with_tooltip(
+                                            studio_icon_btn_svg(
+                                                SharedString::from(format!("blur-del-{idx}")),
+                                                IconName::Trash,
+                                                PillVariant::Subtle,
+                                                self.running,
+                                                p,
+                                            )
+                                            .h(px(20.0))
+                                            .min_w(px(20.0))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if !this.running {
+                                                    this.delete_blur_region(idx, cx);
+                                                }
+                                            })),
+                                            "Delete mask",
+                                        )),
+                                ),
+                        );
+                    }
+                    section = section.child(list);
+
+                    // Selected mask detail editor
+                    if let Some(sel_idx) = active_idx {
+                        let r = self.blur_regions[sel_idx];
+
+                        // Presets row (4 columns)
                         let mut presets_row = div()
                             .w_full()
                             .p(px(2.0))
@@ -1610,14 +2073,15 @@ impl StudioApp {
                             .border_1()
                             .border_color(p.border)
                             .grid()
-                            .grid_cols(3)
+                            .grid_cols(2)
                             .gap(px(2.0));
                         for pre in BLUR_REGION_PRESETS {
                             let (x, y, w, h) = (pre.x, pre.y, pre.w, pre.h);
-                            let active = (self.blur_region.x - x).abs() < 0.02
-                                && (self.blur_region.y - y).abs() < 0.02
-                                && (self.blur_region.w - w).abs() < 0.02
-                                && (self.blur_region.h - h).abs() < 0.02;
+                            let active = (r.x - x).abs() < 0.02
+                                && (r.y - y).abs() < 0.02
+                                && (r.w - w).abs() < 0.02
+                                && (r.h - h).abs() < 0.02
+                                && r.angle.abs() < 0.5;
                             presets_row = presets_row.child(
                                 studio_segment_item(
                                     SharedString::from(format!("blur-pre-{}", pre.key)),
@@ -1628,59 +2092,457 @@ impl StudioApp {
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if !this.running {
-                                        this.blur_region.x = x;
-                                        this.blur_region.y = y;
-                                        this.blur_region.w = w;
-                                        this.blur_region.h = h;
-                                        cx.notify();
+                                        if let Some(m) = this.blur_regions.get_mut(sel_idx) {
+                                            m.x = x;
+                                            m.y = y;
+                                            m.w = w;
+                                            m.h = h;
+                                            m.angle = 0.0;
+                                            m.enabled = true;
+                                            this.selected_blur_idx = Some(sel_idx);
+                                            cx.notify();
+                                        }
                                     }
                                 })),
                             );
                         }
-                        d.child(presets_row).child(
-                            div()
-                                .w_full()
-                                .p(px(2.0))
-                                .rounded(px(7.0))
-                                .bg(p.bg_segmented)
-                                .border_1()
-                                .border_color(p.border)
-                                .grid()
-                                .grid_cols(2)
-                                .gap(px(2.0))
-                                .child(
-                                    studio_segment_item(
-                                        "blur-mode-blur",
-                                        "Gaussian Blur",
-                                        self.blur_region.mode == BlurMode::Blur,
-                                        self.running,
-                                        p,
+
+                        let strength_pct =
+                            ((r.strength.clamp(4, 36) - 4) as f32 / 32.0).clamp(0.0, 1.0);
+                        let angle_pct =
+                            (((r.angle.clamp(-180.0, 180.0) + 180.0) / 360.0) as f32)
+                                .clamp(0.0, 1.0);
+
+                        let mut detail = div()
+                            .p(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(p.bg_elevated)
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            // Mode toggle (Gaussian Blur | Solid Bar)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .p(px(2.0))
+                                    .rounded(px(7.0))
+                                    .bg(p.bg_segmented)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .grid()
+                                    .grid_cols(2)
+                                    .gap(px(2.0))
+                                    .child(
+                                        studio_segment_item(
+                                            "blur-mode-blur",
+                                            "Gaussian Blur",
+                                            r.mode == BlurMode::Blur,
+                                            self.running,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.running {
+                                                if let Some(m) = this.blur_regions.get_mut(sel_idx)
+                                                {
+                                                    m.mode = BlurMode::Blur;
+                                                    cx.notify();
+                                                }
+                                            }
+                                        })),
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if !this.running {
-                                            this.blur_region.mode = BlurMode::Blur;
-                                            cx.notify();
-                                        }
-                                    })),
-                                )
-                                .child(
-                                    studio_segment_item(
-                                        "blur-mode-solid",
-                                        "Solid Bar",
-                                        self.blur_region.mode == BlurMode::Solid,
-                                        self.running,
-                                        p,
+                                    .child(
+                                        studio_segment_item(
+                                            "blur-mode-solid",
+                                            "Solid Bar",
+                                            r.mode == BlurMode::Solid,
+                                            self.running,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.running {
+                                                if let Some(m) = this.blur_regions.get_mut(sel_idx)
+                                                {
+                                                    m.mode = BlurMode::Solid;
+                                                    cx.notify();
+                                                }
+                                            }
+                                        })),
+                                    ),
+                            )
+                            // Presets
+                            .child(presets_row);
+
+                        // Blur Strength slider (Blur mode only)
+                        if r.mode == BlurMode::Blur {
+                            detail = detail.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(p.text_muted)
+                                                    .child("Blur Strength"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(MONO_FONT_FAMILY)
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text_main)
+                                                    .child(format!("{} px", r.strength)),
+                                            ),
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if !this.running {
-                                            this.blur_region.mode = BlurMode::Solid;
-                                            cx.notify();
-                                        }
-                                    })),
-                                ),
-                        )
-                    }),
-            )
+                                    .child(
+                                        div()
+                                            .id("blur-strength-slider")
+                                            .h(px(16.0))
+                                            .w_full()
+                                            .px(px(6.0))
+                                            .flex()
+                                            .items_center()
+                                            .when(!self.running, |d| d.cursor_pointer())
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                    if this.running {
+                                                        return;
+                                                    }
+                                                    let b = this.blur_strength_slider_bounds;
+                                                    let w = f32::from(b.size.width).max(1.0);
+                                                    let rel = ((f32::from(
+                                                        ev.position.x - b.origin.x,
+                                                    )) / w)
+                                                        .clamp(0.0, 1.0)
+                                                        as f64;
+                                                    let next = (4.0 + rel * 32.0)
+                                                        .round()
+                                                        .clamp(4.0, 36.0)
+                                                        as u32;
+                                                    if let Some(m) =
+                                                        this.blur_regions.get_mut(sel_idx)
+                                                    {
+                                                        m.strength = next;
+                                                    }
+                                                    this.timeline_drag = Some(
+                                                        TimelineDragKind::BlurStrengthSlider {
+                                                            idx: sel_idx,
+                                                        },
+                                                    );
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .relative()
+                                                    .w_full()
+                                                    .h(px(4.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(p.border_bright)
+                                                    .child(
+                                                        div()
+                                                            .h_full()
+                                                            .w(relative(strength_pct))
+                                                            .rounded(px(999.0))
+                                                            .bg(p.primary),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .top(px(-4.0))
+                                                            .left(relative(strength_pct))
+                                                            .ml(px(-6.0))
+                                                            .size(px(12.0))
+                                                            .rounded(px(999.0))
+                                                            .bg(p.text_main)
+                                                            .border_1()
+                                                            .border_color(p.bg_root),
+                                                    )
+                                                    .child(
+                                                        canvas(
+                                                            {
+                                                                let entity =
+                                                                    cx.entity().downgrade();
+                                                                move |bounds, _window, cx| {
+                                                                    if let Some(app) =
+                                                                        entity.upgrade()
+                                                                    {
+                                                                        app.update(cx, |this, _| {
+                                                                            this.blur_strength_slider_bounds = bounds;
+                                                                        });
+                                                                    }
+                                                                }
+                                                            },
+                                                            |_, _, _, _| {},
+                                                        )
+                                                        .absolute()
+                                                        .inset_0(),
+                                                    ),
+                                            ),
+                                    ),
+                            );
+                        }
+
+                        // Rotation slider (-180°..+180°) + quick step buttons
+                        detail = detail
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(p.text_muted)
+                                                    .child("Rotation"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(MONO_FONT_FAMILY)
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if r.angle.abs() >= 0.05 {
+                                                        p.primary
+                                                    } else {
+                                                        p.text_main
+                                                    })
+                                                    .child(format!("{:+.1}°", r.angle)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("blur-angle-slider")
+                                            .h(px(16.0))
+                                            .w_full()
+                                            .px(px(6.0))
+                                            .flex()
+                                            .items_center()
+                                            .when(!self.running, |d| d.cursor_pointer())
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                    if this.running {
+                                                        return;
+                                                    }
+                                                    let b = this.blur_angle_slider_bounds;
+                                                    let w = f32::from(b.size.width).max(1.0);
+                                                    let rel = ((f32::from(
+                                                        ev.position.x - b.origin.x,
+                                                    )) / w)
+                                                        .clamp(0.0, 1.0)
+                                                        as f64;
+                                                    let raw = -180.0 + rel * 360.0;
+                                                    let next = snap_blur_angle(
+                                                        raw,
+                                                        ev.modifiers.shift,
+                                                        ev.modifiers.alt,
+                                                    );
+                                                    if let Some(m) =
+                                                        this.blur_regions.get_mut(sel_idx)
+                                                    {
+                                                        m.angle = next;
+                                                    }
+                                                    this.timeline_drag = Some(
+                                                        TimelineDragKind::BlurAngleSlider {
+                                                            idx: sel_idx,
+                                                        },
+                                                    );
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .relative()
+                                                    .w_full()
+                                                    .h(px(4.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(p.border_bright)
+                                                    // 0° center reference tick
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .top(px(-2.0))
+                                                            .left(relative(0.5))
+                                                            .w(px(1.5))
+                                                            .h(px(8.0))
+                                                            .bg(p.text_dim),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .top(px(-4.0))
+                                                            .left(relative(angle_pct))
+                                                            .ml(px(-6.0))
+                                                            .size(px(12.0))
+                                                            .rounded(px(999.0))
+                                                            .bg(p.primary)
+                                                            .border_1()
+                                                            .border_color(p.text_main),
+                                                    )
+                                                    .child(
+                                                        canvas(
+                                                            {
+                                                                let entity =
+                                                                    cx.entity().downgrade();
+                                                                move |bounds, _window, cx| {
+                                                                    if let Some(app) =
+                                                                        entity.upgrade()
+                                                                    {
+                                                                        app.update(cx, |this, _| {
+                                                                            this.blur_angle_slider_bounds = bounds;
+                                                                        });
+                                                                    }
+                                                                }
+                                                            },
+                                                            |_, _, _, _| {},
+                                                        )
+                                                        .absolute()
+                                                        .inset_0(),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .grid()
+                                            .grid_cols(5)
+                                            .gap(px(3.0))
+                                            .child(
+                                                studio_btn(
+                                                    "blur-rot-m45",
+                                                    "-45°",
+                                                    PillVariant::Subtle,
+                                                    self.running,
+                                                    p,
+                                                )
+                                                .h(px(21.0))
+                                                .justify_center()
+                                                .font_family(MONO_FONT_FAMILY)
+                                                .text_size(px(10.0))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(m) =
+                                                        this.blur_regions.get_mut(sel_idx)
+                                                    {
+                                                        m.angle = wrap_blur_angle(m.angle - 45.0);
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                            )
+                                            .child(
+                                                studio_btn(
+                                                    "blur-rot-m15",
+                                                    "-15°",
+                                                    PillVariant::Subtle,
+                                                    self.running,
+                                                    p,
+                                                )
+                                                .h(px(21.0))
+                                                .justify_center()
+                                                .font_family(MONO_FONT_FAMILY)
+                                                .text_size(px(10.0))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(m) =
+                                                        this.blur_regions.get_mut(sel_idx)
+                                                    {
+                                                        m.angle = wrap_blur_angle(m.angle - 15.0);
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                            )
+                                            .child(
+                                                studio_btn(
+                                                    "blur-rot-zero",
+                                                    "0°",
+                                                    if r.angle.abs() < 0.05 {
+                                                        PillVariant::PrimaryGhost
+                                                    } else {
+                                                        PillVariant::Default
+                                                    },
+                                                    self.running,
+                                                    p,
+                                                )
+                                                .h(px(21.0))
+                                                .justify_center()
+                                                .font_family(MONO_FONT_FAMILY)
+                                                .text_size(px(10.0))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(m) =
+                                                        this.blur_regions.get_mut(sel_idx)
+                                                    {
+                                                        m.angle = 0.0;
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                            )
+                                            .child(
+                                                studio_btn(
+                                                    "blur-rot-p15",
+                                                    "+15°",
+                                                    PillVariant::Subtle,
+                                                    self.running,
+                                                    p,
+                                                )
+                                                .h(px(21.0))
+                                                .justify_center()
+                                                .font_family(MONO_FONT_FAMILY)
+                                                .text_size(px(10.0))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(m) =
+                                                        this.blur_regions.get_mut(sel_idx)
+                                                    {
+                                                        m.angle = wrap_blur_angle(m.angle + 15.0);
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                            )
+                                            .child(
+                                                studio_btn(
+                                                    "blur-rot-p45",
+                                                    "+45°",
+                                                    PillVariant::Subtle,
+                                                    self.running,
+                                                    p,
+                                                )
+                                                .h(px(21.0))
+                                                .justify_center()
+                                                .font_family(MONO_FONT_FAMILY)
+                                                .text_size(px(10.0))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(m) =
+                                                        this.blur_regions.get_mut(sel_idx)
+                                                    {
+                                                        m.angle = wrap_blur_angle(m.angle + 45.0);
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(p.text_dim)
+                                    .child("Drag mask on video to move · corners/edges resize (Shift: aspect) · top knob rotates (Shift: 15°, Alt: free)."),
+                            );
+
+                        section = section.child(detail);
+                    }
+                }
+
+                section
+            })
     }
 
     fn render_timeline_panel(

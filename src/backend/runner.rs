@@ -195,11 +195,14 @@ pub fn build_pipeline_args(options: &DubbingOptions) -> Vec<String> {
         }
     }
     if let Some(ref region) = options.blur_region {
-        let enabled = region
-            .get("enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if enabled {
+        let active = match region {
+            serde_json::Value::Array(arr) => !arr.is_empty(),
+            _ => region
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+        };
+        if active {
             if let Ok(serialized) = serde_json::to_string(region) {
                 args.push("--blur-region".to_string());
                 args.push(serialized);
@@ -569,11 +572,14 @@ pub fn export_vertical_short(
         }
     }
     if let Some(region) = blur_region {
-        let enabled = region
-            .get("enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if enabled {
+        let active = match region {
+            serde_json::Value::Array(arr) => !arr.is_empty(),
+            _ => region
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+        };
+        if active {
             if let Ok(serialized) = serde_json::to_string(region) {
                 args.push("--blur-region".to_string());
                 args.push(serialized);

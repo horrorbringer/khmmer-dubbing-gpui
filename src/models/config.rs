@@ -495,15 +495,69 @@ impl Default for BlurMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlurResizeHandle {
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+}
+
+impl BlurResizeHandle {
+    pub const ALL: [Self; 8] = [
+        Self::TopLeft,
+        Self::Top,
+        Self::TopRight,
+        Self::Right,
+        Self::BottomRight,
+        Self::Bottom,
+        Self::BottomLeft,
+        Self::Left,
+    ];
+
+    /// Signed local coordinates `(sx, sy)` in `{-1, 0, +1}`.
+    pub fn local_signs(self) -> (i8, i8) {
+        match self {
+            Self::TopLeft => (-1, -1),
+            Self::Top => (0, -1),
+            Self::TopRight => (1, -1),
+            Self::Right => (1, 0),
+            Self::BottomRight => (1, 1),
+            Self::Bottom => (0, 1),
+            Self::BottomLeft => (-1, 1),
+            Self::Left => (-1, 0),
+        }
+    }
+
+    pub fn is_corner(self) -> bool {
+        let (sx, sy) = self.local_signs();
+        sx != 0 && sy != 0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BlurRegion {
+    #[serde(default = "default_true")]
     pub enabled: bool,
     pub x: f64,
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    /// Rotation angle in degrees clockwise (`-180.0..=180.0`).
+    #[serde(default)]
+    pub angle: f64,
+    #[serde(default)]
     pub mode: BlurMode,
+    #[serde(default = "default_blur_strength")]
     pub strength: u32,
+}
+
+fn default_blur_strength() -> u32 {
+    16
 }
 
 impl Default for BlurRegion {
@@ -514,9 +568,289 @@ impl Default for BlurRegion {
             y: 0.8,
             w: 1.0,
             h: 0.16,
+            angle: 0.0,
             mode: BlurMode::Blur,
             strength: 16,
         }
+    }
+}
+
+impl BlurRegion {
+    /// Ready-to-edit centered blur mask inserted when the user clicks "+ Blur".
+    pub fn centered_default() -> Self {
+        Self {
+            enabled: true,
+            x: 0.28,
+            y: 0.40,
+            w: 0.44,
+            h: 0.18,
+            angle: 0.0,
+            mode: BlurMode::Blur,
+            strength: 16,
+        }
+    }
+
+    pub fn center(&self) -> (f64, f64) {
+        (self.x + self.w * 0.5, self.y + self.h * 0.5)
+    }
+
+    pub fn rotated_axes(&self) -> ((f32, f32), (f32, f32)) {
+        let rad = (self.angle as f32).to_radians();
+        let (sin_a, cos_a) = rad.sin_cos();
+        ((cos_a, sin_a), (-sin_a, cos_a))
+    }
+}
+
+/// Exact `ObjectFit::Contain` content rectangle `(x, y, w, h)` of the video inside `stage`.
+pub fn compute_video_content_rect(
+    stage_x: f32,
+    stage_y: f32,
+    stage_w: f32,
+    stage_h: f32,
+    nat_w: u32,
+    nat_h: u32,
+) -> (f32, f32, f32, f32) {
+    if stage_w <= 1.0 || stage_h <= 1.0 || nat_w == 0 || nat_h == 0 {
+        return (stage_x, stage_y, stage_w.max(1.0), stage_h.max(1.0));
+    }
+    let stage_aspect = stage_w / stage_h;
+    let vid_aspect = (nat_w as f32) / (nat_h as f32);
+    if vid_aspect > stage_aspect {
+        // Letterboxed (bars top & bottom)
+        let w = stage_w;
+        let h = (stage_w / vid_aspect).min(stage_h);
+        (stage_x, stage_y + (stage_h - h) * 0.5, w, h)
+    } else {
+        // Pillarboxed (bars left & right)
+        let h = stage_h;
+        let w = (stage_h * vid_aspect).min(stage_w);
+        (stage_x + (stage_w - w) * 0.5, stage_y, w, h)
+    }
+}
+
+/// Compute the 4 rotated corner points `[TL, TR, BR, BL]` in screen pixels.
+pub fn blur_region_corners_px(
+    r: &BlurRegion,
+    vx: f32,
+    vy: f32,
+    vw: f32,
+    vh: f32,
+) -> [(f32, f32); 4] {
+    let (cx_n, cy_n) = r.center();
+    let cx = vx + (cx_n as f32) * vw;
+    let cy = vy + (cy_n as f32) * vh;
+    let hw = (r.w as f32) * vw * 0.5;
+    let hh = (r.h as f32) * vh * 0.5;
+    let (ux, uy) = r.rotated_axes();
+    let pt = |sx: f32, sy: f32| -> (f32, f32) {
+        (
+            cx + sx * hw * ux.0 + sy * hh * uy.0,
+            cy + sx * hw * ux.1 + sy * hh * uy.1,
+        )
+    };
+    [
+        pt(-1.0, -1.0), // TL
+        pt(1.0, -1.0),  // TR
+        pt(1.0, 1.0),   // BR
+        pt(-1.0, 1.0),  // BL
+    ]
+}
+
+/// Compute the 8 resize handle positions plus `(stem_anchor_px, rotate_knob_px)` in screen pixels.
+/// Automatically flips the rotate knob to the bottom edge if the top knob would clip past `stage_top`.
+pub fn blur_region_handles_px(
+    r: &BlurRegion,
+    vx: f32,
+    vy: f32,
+    vw: f32,
+    vh: f32,
+    stage_top: f32,
+) -> ([(BlurResizeHandle, f32, f32); 8], (f32, f32), (f32, f32)) {
+    let (cx_n, cy_n) = r.center();
+    let cx = vx + (cx_n as f32) * vw;
+    let cy = vy + (cy_n as f32) * vh;
+    let hw = (r.w as f32) * vw * 0.5;
+    let hh = (r.h as f32) * vh * 0.5;
+    let (ux, uy) = r.rotated_axes();
+    let mut handles = [(BlurResizeHandle::TopLeft, 0.0_f32, 0.0_f32); 8];
+    for (i, h) in BlurResizeHandle::ALL.iter().enumerate() {
+        let (sx, sy) = h.local_signs();
+        let px = cx + (sx as f32) * hw * ux.0 + (sy as f32) * hh * uy.0;
+        let py = cy + (sx as f32) * hw * ux.1 + (sy as f32) * hh * uy.1;
+        handles[i] = (*h, px, py);
+    }
+
+    const ROT_STEM_PX: f32 = 22.0;
+    let top_mid = (cx - hh * uy.0, cy - hh * uy.1);
+    let top_knob = (top_mid.0 - ROT_STEM_PX * uy.0, top_mid.1 - ROT_STEM_PX * uy.1);
+    if top_knob.1 < stage_top + 10.0 {
+        let bot_mid = (cx + hh * uy.0, cy + hh * uy.1);
+        let bot_knob = (bot_mid.0 + ROT_STEM_PX * uy.0, bot_mid.1 + ROT_STEM_PX * uy.1);
+        (handles, bot_mid, bot_knob)
+    } else {
+        (handles, top_mid, top_knob)
+    }
+}
+
+/// Exact opposite anchor point in screen pixels kept stationary while dragging `handle`.
+pub fn blur_region_opposite_anchor_px(
+    r: &BlurRegion,
+    handle: BlurResizeHandle,
+    vx: f32,
+    vy: f32,
+    vw: f32,
+    vh: f32,
+) -> (f32, f32) {
+    let (cx_n, cy_n) = r.center();
+    let cx = vx + (cx_n as f32) * vw;
+    let cy = vy + (cy_n as f32) * vh;
+    let hw = (r.w as f32) * vw * 0.5;
+    let hh = (r.h as f32) * vh * 0.5;
+    let (ux, uy) = r.rotated_axes();
+    let (sx, sy) = handle.local_signs();
+    (
+        cx - (sx as f32) * hw * ux.0 - (sy as f32) * hh * uy.0,
+        cy - (sx as f32) * hw * ux.1 - (sy as f32) * hh * uy.1,
+    )
+}
+
+/// Exact point-in-rotated-rectangle test in screen pixel space.
+pub fn point_in_blur_region(
+    px: f32,
+    py: f32,
+    r: &BlurRegion,
+    vx: f32,
+    vy: f32,
+    vw: f32,
+    vh: f32,
+) -> bool {
+    if vw <= 1.0 || vh <= 1.0 {
+        return false;
+    }
+    let (cx_n, cy_n) = r.center();
+    let cx = vx + (cx_n as f32) * vw;
+    let cy = vy + (cy_n as f32) * vh;
+    let hw = (r.w as f32) * vw * 0.5;
+    let hh = (r.h as f32) * vh * 0.5;
+    let (ux, uy) = r.rotated_axes();
+    let dx = px - cx;
+    let dy = py - cy;
+    let lx = dx * ux.0 + dy * ux.1;
+    let ly = dx * uy.0 + dy * uy.1;
+    lx.abs() <= hw && ly.abs() <= hh
+}
+
+/// Wrap any angle in degrees into `[-180.0, 180.0]`.
+pub fn wrap_blur_angle(deg: f64) -> f64 {
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    let mut a = (deg + 180.0).rem_euclid(360.0) - 180.0;
+    if (a + 180.0).abs() < 1e-6 {
+        a = 180.0;
+    }
+    (a * 10.0).round() / 10.0
+}
+
+/// Snap a raw rotation angle:
+/// - `alt_bypass`: no snap (0.1° precision).
+/// - `shift_15`: hard snap every 15°.
+/// - default: magnetic soft-snap within ±3.5° of 0°, ±45°, ±90°, ±135°, ±180°.
+pub fn snap_blur_angle(raw_deg: f64, shift_15: bool, alt_bypass: bool) -> f64 {
+    let wrapped = wrap_blur_angle(raw_deg);
+    if alt_bypass {
+        return wrapped;
+    }
+    if shift_15 {
+        return wrap_blur_angle((wrapped / 15.0).round() * 15.0);
+    }
+    const CARDINALS: [f64; 9] = [-180.0, -135.0, -90.0, -45.0, 0.0, 45.0, 90.0, 135.0, 180.0];
+    for target in CARDINALS {
+        if (wrapped - target).abs() <= 3.5 {
+            return if target == -180.0 { 180.0 } else { target };
+        }
+    }
+    wrapped
+}
+
+/// True opposite-anchor rotated resize. Keeps `anchor_px` fixed in screen space while dragging
+/// `handle` to `mouse_px`. Holding `preserve_aspect` locks aspect ratio on corner handles.
+pub fn resize_blur_region_rotated(
+    initial: BlurRegion,
+    handle: BlurResizeHandle,
+    anchor_px: (f32, f32),
+    mouse_px: (f32, f32),
+    vx: f32,
+    vy: f32,
+    vw: f32,
+    vh: f32,
+    preserve_aspect: bool,
+) -> BlurRegion {
+    if vw <= 1.0 || vh <= 1.0 {
+        return initial;
+    }
+    let (sx, sy) = handle.local_signs();
+    let (ux, uy) = initial.rotated_axes();
+    let dx = mouse_px.0 - anchor_px.0;
+    let dy = mouse_px.1 - anchor_px.1;
+    let proj_x = dx * ux.0 + dy * ux.1;
+    let proj_y = dx * uy.0 + dy * uy.1;
+
+    let init_w_px = (initial.w as f32) * vw;
+    let init_h_px = (initial.h as f32) * vh;
+    let min_w_px = (0.03 * vw).max(12.0).min(vw);
+    let min_h_px = (0.03 * vh).max(12.0).min(vh);
+
+    let mut new_w_px = if sx != 0 {
+        ((sx as f32) * proj_x).clamp(min_w_px, vw)
+    } else {
+        init_w_px
+    };
+    let mut new_h_px = if sy != 0 {
+        ((sy as f32) * proj_y).clamp(min_h_px, vh)
+    } else {
+        init_h_px
+    };
+
+    if preserve_aspect && handle.is_corner() && init_h_px > 1.0 && init_w_px > 1.0 {
+        let aspect = init_w_px / init_h_px;
+        let rw = new_w_px / init_w_px;
+        let rh = new_h_px / init_h_px;
+        if rw >= rh {
+            new_h_px = (new_w_px / aspect).clamp(min_h_px, vh);
+            new_w_px = (new_h_px * aspect).clamp(min_w_px, vw);
+        } else {
+            new_w_px = (new_h_px * aspect).clamp(min_w_px, vw);
+            new_h_px = (new_w_px / aspect).clamp(min_h_px, vh);
+        }
+    }
+
+    let new_cx_px = anchor_px.0
+        + 0.5 * (sx as f32) * new_w_px * ux.0
+        + 0.5 * (sy as f32) * new_h_px * uy.0;
+    let new_cy_px = anchor_px.1
+        + 0.5 * (sx as f32) * new_w_px * ux.1
+        + 0.5 * (sy as f32) * new_h_px * uy.1;
+
+    let new_w = ((new_w_px / vw) as f64).clamp(0.03, 1.0);
+    let new_h = ((new_h_px / vh) as f64).clamp(0.03, 1.0);
+    let new_cx = (((new_cx_px - vx) / vw) as f64).clamp(0.02, 0.98);
+    let new_cy = (((new_cy_px - vy) / vh) as f64).clamp(0.02, 0.98);
+
+    let (x, y) = if initial.angle.abs() < 0.05 {
+        let cx_clamped = new_cx.clamp(new_w * 0.5, 1.0 - new_w * 0.5);
+        let cy_clamped = new_cy.clamp(new_h * 0.5, 1.0 - new_h * 0.5);
+        (cx_clamped - new_w * 0.5, cy_clamped - new_h * 0.5)
+    } else {
+        (new_cx - new_w * 0.5, new_cy - new_h * 0.5)
+    };
+
+    BlurRegion {
+        x: (x * 10000.0).round() / 10000.0,
+        y: (y * 10000.0).round() / 10000.0,
+        w: (new_w * 10000.0).round() / 10000.0,
+        h: (new_h * 10000.0).round() / 10000.0,
+        ..initial
     }
 }
 
@@ -553,6 +887,14 @@ pub const BLUR_REGION_PRESETS: &[BlurRegionPreset] = &[
         y: 0.02,
         w: 0.24,
         h: 0.1,
+    },
+    BlurRegionPreset {
+        key: "center",
+        label: "Center",
+        x: 0.28,
+        y: 0.40,
+        w: 0.44,
+        h: 0.18,
     },
 ];
 
@@ -826,5 +1168,91 @@ mod tests {
         assert_eq!(fallbacks.len(), 2);
         assert_eq!(fallbacks[0]["provider"], "openai");
         assert_eq!(fallbacks[1]["provider"], "ollama");
+    }
+
+    #[test]
+    fn compute_video_content_rect_handles_letterbox_and_pillarbox() {
+        // 16:9 video inside 400x400 square stage -> letterboxed 400x225 centered at y=87.5
+        let (x, y, w, h) = compute_video_content_rect(10.0, 20.0, 400.0, 400.0, 1920, 1080);
+        assert!((x - 10.0).abs() < 0.01);
+        assert!((y - 107.5).abs() < 0.01);
+        assert!((w - 400.0).abs() < 0.01);
+        assert!((h - 225.0).abs() < 0.01);
+
+        // 9:16 portrait video inside 800x400 wide stage -> pillarboxed 225x400 centered at x=287.5
+        let (px, py, pw, ph) = compute_video_content_rect(0.0, 0.0, 800.0, 400.0, 1080, 1920);
+        assert!((px - 287.5).abs() < 0.01);
+        assert!((py - 0.0).abs() < 0.01);
+        assert!((pw - 225.0).abs() < 0.01);
+        assert!((ph - 400.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn rotated_blur_hit_test_and_opposite_anchor_resize() {
+        // 1000x1000 video rect, 200x100 box centered at (500, 500) rotated 90° clockwise ->
+        // visually becomes 100 wide x 200 tall!
+        let r = BlurRegion {
+            enabled: true,
+            x: 0.4,
+            y: 0.45,
+            w: 0.2,
+            h: 0.1,
+            angle: 90.0,
+            mode: BlurMode::Blur,
+            strength: 16,
+        };
+        // Point (500, 590) is 90px below center -> inside rotated 200px tall box!
+        assert!(point_in_blur_region(500.0, 590.0, &r, 0.0, 0.0, 1000.0, 1000.0));
+        // Point (590, 500) is 90px right of center -> outside rotated 100px wide box!
+        assert!(!point_in_blur_region(590.0, 500.0, &r, 0.0, 0.0, 1000.0, 1000.0));
+
+        // Dragging local Right handle (which points DOWN at 90° CW) down by +100px
+        // should keep local Left midpoint (500, 400) pinned and grow w from 0.2 -> 0.3!
+        let anchor = blur_region_opposite_anchor_px(
+            &r,
+            BlurResizeHandle::Right,
+            0.0,
+            0.0,
+            1000.0,
+            1000.0,
+        );
+        assert!((anchor.0 - 500.0).abs() < 0.1);
+        assert!((anchor.1 - 400.0).abs() < 0.1);
+
+        let resized = resize_blur_region_rotated(
+            r,
+            BlurResizeHandle::Right,
+            anchor,
+            (500.0, 700.0),
+            0.0,
+            0.0,
+            1000.0,
+            1000.0,
+            false,
+        );
+        assert!((resized.w - 0.3).abs() < 0.002);
+        assert!((resized.h - 0.1).abs() < 0.002);
+        let new_anchor = blur_region_opposite_anchor_px(
+            &resized,
+            BlurResizeHandle::Right,
+            0.0,
+            0.0,
+            1000.0,
+            1000.0,
+        );
+        assert!((new_anchor.0 - anchor.0).abs() < 0.5);
+        assert!((new_anchor.1 - anchor.1).abs() < 0.5);
+    }
+
+    #[test]
+    fn snap_blur_angle_snaps_cardinals_and_shift_15() {
+        assert_eq!(snap_blur_angle(2.5, false, false), 0.0);
+        assert_eq!(snap_blur_angle(-88.0, false, false), -90.0);
+        assert_eq!(snap_blur_angle(43.0, false, false), 45.0);
+        assert_eq!(snap_blur_angle(22.0, false, false), 22.0);
+        assert_eq!(snap_blur_angle(22.0, true, false), 15.0);
+        assert_eq!(snap_blur_angle(23.0, true, false), 30.0);
+        assert_eq!(snap_blur_angle(2.5, false, true), 2.5);
+        assert_eq!(snap_blur_angle(195.0, false, true), -165.0);
     }
 }

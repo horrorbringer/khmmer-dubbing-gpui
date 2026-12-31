@@ -317,18 +317,37 @@ def build_audio_mix_cmd(
 
 
 def normalize_blur_region(blur_region: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Validate and normalize a relative blur/solid mask region (0.0-1.0 coords)."""
+    """Validate and normalize a relative blur/solid mask region (0.0-1.0 coords + angle)."""
     if not isinstance(blur_region, dict):
         return None
     if blur_region.get("enabled") is False:
         return None
     try:
-        x = max(0.0, min(0.98, float(blur_region.get("x", 0.0))))
-        y = max(0.0, min(0.98, float(blur_region.get("y", 0.80))))
-        w = max(0.02, min(1.0 - x, float(blur_region.get("w", 1.0))))
-        h = max(0.02, min(1.0 - y, float(blur_region.get("h", 0.16))))
+        raw_x = float(blur_region.get("x", 0.0))
+        raw_y = float(blur_region.get("y", 0.80))
+        w = max(0.02, min(1.0, float(blur_region.get("w", 1.0))))
+        h = max(0.02, min(1.0, float(blur_region.get("h", 0.16))))
+        raw_angle = float(blur_region.get("angle", 0.0) or 0.0)
     except (TypeError, ValueError):
         return None
+    # Wrap rotation angle cleanly into [-180, 180] degrees.
+    angle = ((raw_angle + 180.0) % 360.0) - 180.0
+    if abs(angle) < 0.05 or abs(abs(angle) - 180.0) < 0.05:
+        angle = 0.0
+    if angle == 0.0:
+        x0 = max(0.0, min(0.98, raw_x))
+        x1 = max(x0 + 0.02, min(1.0, raw_x + w))
+        y0 = max(0.0, min(0.98, raw_y))
+        y1 = max(y0 + 0.02, min(1.0, raw_y + h))
+        x = x0
+        y = y0
+        w = max(0.02, min(1.0 - x, x1 - x0))
+        h = max(0.02, min(1.0 - y, y1 - y0))
+    else:
+        cx = max(0.0, min(1.0, raw_x + w * 0.5))
+        cy = max(0.0, min(1.0, raw_y + h * 0.5))
+        x = cx - w * 0.5
+        y = cy - h * 0.5
     mode = str(blur_region.get("mode") or "blur").strip().lower()
     if mode not in {"blur", "solid"}:
         mode = "blur"
@@ -341,9 +360,31 @@ def normalize_blur_region(blur_region: dict[str, Any] | None) -> dict[str, Any] 
         "y": round(y, 4),
         "w": round(w, 4),
         "h": round(h, 4),
+        "angle": round(angle, 2),
         "mode": mode,
         "strength": strength,
     }
+
+
+def normalize_blur_regions(
+    blur_region: dict[str, Any] | list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Normalize either a single blur-region dict or a list of blur-region dicts."""
+    if blur_region is None:
+        return []
+    raw_items: list[Any]
+    if isinstance(blur_region, list):
+        raw_items = blur_region
+    elif isinstance(blur_region, dict):
+        raw_items = [blur_region]
+    else:
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw_items:
+        norm = normalize_blur_region(item)
+        if norm is not None:
+            out.append(norm)
+    return out
 
 
 def build_blur_region_filter_nodes(
@@ -352,13 +393,62 @@ def build_blur_region_filter_nodes(
     region: dict[str, Any],
     prefix: str = "mask",
 ) -> list[str]:
-    """Build FFmpeg filter_complex nodes that blur or cover a relative rectangle."""
+    """Build FFmpeg filter_complex nodes that blur or cover a relative rectangle (with optional rotation)."""
     x = float(region["x"])
     y = float(region["y"])
     w = float(region["w"])
     h = float(region["h"])
+    angle = float(region.get("angle", 0.0) or 0.0)
     mode = str(region.get("mode") or "blur")
     strength = int(region.get("strength") or 16)
+
+    if abs(angle) >= 0.05:
+        cx = x + w * 0.5
+        cy = y + h * 0.5
+        ang_expr = f"{angle:.4f}*PI/180"
+        if mode == "solid":
+            main_lbl = f"[{prefix}_main]"
+            box_lbl = f"[{prefix}_boxsrc]"
+            rot_lbl = f"[{prefix}_rot]"
+            return [
+                f"{input_label}split=2{main_lbl}{box_lbl}",
+                (
+                    f"{box_lbl}crop="
+                    f"w=max(2\\,trunc(iw*{w:.4f}/2)*2):"
+                    f"h=max(2\\,trunc(ih*{h:.4f}/2)*2):"
+                    "x=0:y=0,format=rgba,"
+                    "drawbox=x=0:y=0:w=iw:h=ih:color=black@0.92:t=fill,"
+                    f"rotate={ang_expr}:ow=rotw({ang_expr}):oh=roth({ang_expr}):c=black@0{rot_lbl}"
+                ),
+                f"{main_lbl}{rot_lbl}overlay=x=W*{cx:.4f}-w/2:y=H*{cy:.4f}-h/2{output_label}",
+            ]
+
+        sigma = max(2.0, min(24.0, strength * 0.75))
+        main_lbl = f"[{prefix}_main]"
+        bsrc_lbl = f"[{prefix}_bsrc]"
+        csrc_lbl = f"[{prefix}_csrc]"
+        box_lbl = f"[{prefix}_boxsrc]"
+        blur_lbl = f"[{prefix}_blur]"
+        black_lbl = f"[{prefix}_black]"
+        rot_lbl = f"[{prefix}_rot]"
+        mask_lbl = f"[{prefix}_mask]"
+        fg_lbl = f"[{prefix}_fg]"
+        return [
+            f"{input_label}split=4{main_lbl}{bsrc_lbl}{csrc_lbl}{box_lbl}",
+            f"{bsrc_lbl}gblur=sigma={sigma:.1f},format=rgba{blur_lbl}",
+            f"{csrc_lbl}drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill,format=rgba{black_lbl}",
+            (
+                f"{box_lbl}crop="
+                f"w=max(2\\,trunc(iw*{w:.4f}/2)*2):"
+                f"h=max(2\\,trunc(ih*{h:.4f}/2)*2):"
+                "x=0:y=0,"
+                "drawbox=x=0:y=0:w=iw:h=ih:color=white@1:t=fill,format=rgba,"
+                f"rotate={ang_expr}:ow=rotw({ang_expr}):oh=roth({ang_expr}):c=black@0{rot_lbl}"
+            ),
+            f"{black_lbl}{rot_lbl}overlay=x=W*{cx:.4f}-w/2:y=H*{cy:.4f}-h/2,format=gray{mask_lbl}",
+            f"{blur_lbl}{mask_lbl}alphamerge{fg_lbl}",
+            f"{main_lbl}{fg_lbl}overlay=0:0{output_label}",
+        ]
 
     if mode == "solid":
         return [
@@ -388,6 +478,32 @@ def build_blur_region_filter_nodes(
     ]
 
 
+def build_blur_regions_filter_nodes(
+    input_label: str,
+    output_label: str,
+    regions: list[dict[str, Any]],
+    prefix: str = "mask",
+) -> list[str]:
+    """Chain one or more blur/solid mask regions in order."""
+    if not regions:
+        return []
+    if len(regions) == 1:
+        return build_blur_region_filter_nodes(
+            input_label, output_label, regions[0], prefix=prefix
+        )
+    nodes: list[str] = []
+    cur_in = input_label
+    for idx, region in enumerate(regions):
+        cur_out = output_label if idx + 1 == len(regions) else f"[{prefix}_step{idx}]"
+        nodes.extend(
+            build_blur_region_filter_nodes(
+                cur_in, cur_out, region, prefix=f"{prefix}{idx}"
+            )
+        )
+        cur_in = cur_out
+    return nodes
+
+
 def build_merge_cmd(
     video_path: Path,
     dubbed_audio_path: Path,
@@ -405,7 +521,7 @@ def build_merge_cmd(
     subtitle_outline: int = 2,
     subtitle_box: bool = False,
     subtitle_position: str = "bottom",
-    blur_region: dict[str, Any] | None = None,
+    blur_region: dict[str, Any] | list[dict[str, Any]] | None = None,
     loudnorm_stats: dict[str, str] | None = None,
 ) -> list[str]:
     """Build the FFmpeg command to mux or mix dubbed audio into the source video."""
@@ -461,7 +577,7 @@ def build_merge_cmd(
             style = ",".join(style_parts)
             sub_filter += f":force_style='{style}'"
 
-    normalized_blur = normalize_blur_region(blur_region)
+    normalized_blurs = normalize_blur_regions(blur_region)
     reencode_video_args = [
         "-c:v",
         "libx264",
@@ -487,8 +603,8 @@ def build_merge_cmd(
         "alimiter=limit=0.95:attack=5:release=50",
     ]
 
-    if normalized_blur is not None:
-        v_nodes = build_blur_region_filter_nodes("[0:v:0]", "[vmasked]", normalized_blur)
+    if normalized_blurs:
+        v_nodes = build_blur_regions_filter_nodes("[0:v:0]", "[vmasked]", normalized_blurs)
         if sub_filter is not None:
             v_nodes.append(f"[vmasked]{sub_filter}[vout]")
             v_map = "[vout]"
@@ -598,7 +714,7 @@ def merge_dubbed_audio(
     subtitle_outline: int = 2,
     subtitle_box: bool = False,
     subtitle_position: str = "bottom",
-    blur_region: dict[str, Any] | None = None,
+    blur_region: dict[str, Any] | list[dict[str, Any]] | None = None,
 ) -> Path:
     """Mux or mix dubbed Khmer audio into a video file and return output path."""
     if not video_path.is_file():

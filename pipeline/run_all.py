@@ -248,7 +248,7 @@ def _run_render(
     subtitle_box: bool = False,
     subtitle_position: str = "bottom",
     subtitle_style: str = "classic",
-    blur_region: dict[str, Any] | None = None,
+    blur_region: dict[str, Any] | list[dict[str, Any]] | None = None,
     match_delivery: bool = True,
 ) -> Path:
     dubbed_wav = staging_dir / "dubbed_audio.wav"
@@ -455,7 +455,7 @@ def run_pipeline(
     subtitle_box: bool = False,
     subtitle_position: str = "bottom",
     subtitle_style: str = "classic",
-    blur_region: dict[str, Any] | None = None,
+    blur_region: dict[str, Any] | list[dict[str, Any]] | None = None,
     progress_json: bool = False,
     match_delivery: bool = True,
     no_asr_cache: bool = False,
@@ -910,8 +910,8 @@ def main(argv: list[str] | None = None) -> int:
         if llm_config is not None and not isinstance(llm_config, dict):
             raise ValueError("--llm-config must be a JSON object.")
         blur_region = json.loads(args.blur_region) if args.blur_region else None
-        if blur_region is not None and not isinstance(blur_region, dict):
-            raise ValueError("--blur-region must be a JSON object.")
+        if blur_region is not None and not isinstance(blur_region, (dict, list)):
+            raise ValueError("--blur-region must be a JSON object or array of objects.")
         run_pipeline(
             video_path=args.video,
             output_path=args.output,

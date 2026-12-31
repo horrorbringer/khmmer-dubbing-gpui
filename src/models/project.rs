@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use crate::models::config::{AsrBackend, SubtitlePosition, SubtitleStyle};
+use crate::models::config::{AsrBackend, BlurRegion, SubtitlePosition, SubtitleStyle};
 use crate::models::segment::Segment;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +91,8 @@ pub struct KhmerDubProjectFile {
     pub diarize: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub num_speakers: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blur_regions: Vec<BlurRegion>,
 }
 
 fn default_project_format() -> String {
@@ -193,6 +195,7 @@ impl KhmerDubProjectFile {
             subtitle_position: None,
             diarize: None,
             num_speakers: None,
+            blur_regions: Vec::new(),
         });
         parsed.segments = segments;
         Ok(parsed)

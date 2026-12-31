@@ -4,14 +4,16 @@ use gpui_kit::*;
 
 use crate::backend;
 use crate::models::{
-    format_timecode_padded, BlurMode, SubtitlePosition, SubtitleStyle,
+    blur_region_corners_px, blur_region_handles_px, blur_region_opposite_anchor_px,
+    compute_video_content_rect, format_timecode_padded, point_in_blur_region, BlurMode, BlurRegion,
+    SubtitlePosition, SubtitleStyle,
 };
 use crate::theme::{
     color_with_alpha, neutral_overlay, StudioPalette, StudioTokens, MONO_FONT_FAMILY,
 };
 use crate::ui::widgets::{
-    panel_tab_btn, studio_bar, studio_icon_btn, studio_icon_btn_svg, studio_svg, studio_tag,
-    with_action_tooltip, with_tooltip, PillVariant,
+    panel_tab_btn, studio_bar, studio_btn_icon, studio_icon_btn, studio_icon_btn_svg, studio_svg,
+    studio_tag, with_action_tooltip, with_tooltip, PillVariant,
 };
 use crate::ui::{MonitorMode, PlayPause, SeekBack, SeekForward, StudioApp, TimelineDragKind};
 
@@ -100,6 +102,72 @@ impl StudioApp {
                                             self.video_natural_size.0, self.video_natural_size.1
                                         )),
                                 )
+                            })
+                            .when(has_video, |d| {
+                                let enabled_blurs =
+                                    self.blur_regions.iter().filter(|r| r.enabled).count();
+                                let blur_label = if enabled_blurs > 0 {
+                                    format!("Blur ({enabled_blurs})")
+                                } else {
+                                    "Blur".to_string()
+                                };
+                                d.child(with_tooltip(
+                                    studio_btn_icon(
+                                        "mon-add-blur",
+                                        IconName::Plus,
+                                        blur_label,
+                                        if enabled_blurs > 0 {
+                                            PillVariant::PrimaryGhost
+                                        } else {
+                                            PillVariant::Subtle
+                                        },
+                                        self.running,
+                                        p,
+                                    )
+                                    .h(px(23.0))
+                                    .px(px(7.0))
+                                    .text_size(px(10.5))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.running {
+                                            this.insert_blur_region(None, cx);
+                                        }
+                                    })),
+                                    "Insert draggable, resizable, rotatable blur mask on video",
+                                ))
+                                .child(with_tooltip(
+                                    studio_icon_btn_svg(
+                                        "mon-draw-blur",
+                                        IconName::Crosshair,
+                                        if self.blur_draw_mode {
+                                            PillVariant::Primary
+                                        } else {
+                                            PillVariant::Subtle
+                                        },
+                                        self.running,
+                                        p,
+                                    )
+                                    .h(px(23.0))
+                                    .min_w(px(23.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.running {
+                                            this.blur_draw_mode = !this.blur_draw_mode;
+                                            if this.blur_draw_mode
+                                                && this.monitor_mode != MonitorMode::Original
+                                            {
+                                                this.set_monitor_mode(MonitorMode::Original, cx);
+                                            }
+                                            if this.blur_draw_mode {
+                                                this.tools_tab = crate::ui::ToolsTab::Video;
+                                            }
+                                            cx.notify();
+                                        }
+                                    })),
+                                    if self.blur_draw_mode {
+                                        "Cancel blur draw mode (Esc)"
+                                    } else {
+                                        "Draw blur box directly on video (click & drag)"
+                                    },
+                                ))
                             })
                             .child(with_tooltip(
                                 studio_icon_btn_svg(
@@ -545,10 +613,152 @@ impl StudioApp {
             .items_center()
             .justify_center()
             .overflow_hidden()
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.toggle_play_pause(cx);
-            }));
+            .when(self.blur_draw_mode && self.monitor_mode == MonitorMode::Original, |d| {
+                d.cursor_crosshair()
+            })
+            .when(!(self.blur_draw_mode && self.monitor_mode == MonitorMode::Original), |d| {
+                d.cursor_pointer()
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    if this.monitor_mode != MonitorMode::Original || this.running {
+                        this.toggle_play_pause(cx);
+                        return;
+                    }
+                    let mx = f32::from(ev.position.x);
+                    let my = f32::from(ev.position.y);
+                    let (vx, vy, vw, vh) = this.video_content_rect();
+                    let stage_top = f32::from(this.video_stage_bounds.origin.y);
+
+                    // 1. Draw mode: click-and-drag directly on video to create a new blur mask
+                    if this.blur_draw_mode && vw > 1.0 && vh > 1.0 {
+                        let nx = ((mx - vx) / vw).clamp(0.0, 1.0) as f64;
+                        let ny = ((my - vy) / vh).clamp(0.0, 1.0) as f64;
+                        let region = BlurRegion {
+                            enabled: true,
+                            x: nx,
+                            y: ny,
+                            w: 0.01,
+                            h: 0.01,
+                            angle: 0.0,
+                            mode: BlurMode::Blur,
+                            strength: 16,
+                        };
+                        this.blur_regions.push(region);
+                        let idx = this.blur_regions.len() - 1;
+                        this.selected_blur_idx = Some(idx);
+                        this.tools_tab = crate::ui::ToolsTab::Video;
+                        this.timeline_drag = Some(TimelineDragKind::BlurDraw {
+                            idx,
+                            origin_norm: (nx, ny),
+                        });
+                        cx.notify();
+                        return;
+                    }
+
+                    // 2. Selected mask transform handles (Rotate knob, then 8 Resize handles)
+                    if let Some(sel_idx) = this.selected_blur_idx {
+                        if let Some(sel_region) =
+                            this.blur_regions.get(sel_idx).copied().filter(|r| r.enabled)
+                        {
+                            let (handles, _stem, rot_knob) =
+                                blur_region_handles_px(&sel_region, vx, vy, vw, vh, stage_top);
+
+                            // Check rotate knob first (generous 14px radius; double-click resets to 0°)
+                            let rdx = mx - rot_knob.0;
+                            let rdy = my - rot_knob.1;
+                            if rdx * rdx + rdy * rdy <= 14.0 * 14.0 {
+                                if ev.click_count >= 2 {
+                                    if let Some(m) = this.blur_regions.get_mut(sel_idx) {
+                                        m.angle = 0.0;
+                                    }
+                                    cx.notify();
+                                    return;
+                                }
+                                let (cx_n, cy_n) = sel_region.center();
+                                let center_px = (vx + (cx_n as f32) * vw, vy + (cy_n as f32) * vh);
+                                let start_mouse_rad =
+                                    ((my - center_px.1) as f64).atan2((mx - center_px.0) as f64);
+                                this.timeline_drag = Some(TimelineDragKind::BlurRotate {
+                                    idx: sel_idx,
+                                    center_px,
+                                    start_mouse_rad,
+                                    initial_angle: sel_region.angle,
+                                });
+                                cx.notify();
+                                return;
+                            }
+
+                            // Check corner handles first, then edge handles (11px hit radius)
+                            let mut hit_handle = None;
+                            let mut best_dist_sq = 11.5_f32 * 11.5_f32;
+                            for &(h, hx, hy) in handles.iter().filter(|(h, _, _)| h.is_corner()) {
+                                let d2 = (mx - hx).powi(2) + (my - hy).powi(2);
+                                if d2 <= best_dist_sq {
+                                    best_dist_sq = d2;
+                                    hit_handle = Some(h);
+                                }
+                            }
+                            if hit_handle.is_none() {
+                                for &(h, hx, hy) in
+                                    handles.iter().filter(|(h, _, _)| !h.is_corner())
+                                {
+                                    let d2 = (mx - hx).powi(2) + (my - hy).powi(2);
+                                    if d2 <= best_dist_sq {
+                                        best_dist_sq = d2;
+                                        hit_handle = Some(h);
+                                    }
+                                }
+                            }
+                            if let Some(handle) = hit_handle {
+                                let anchor_px = blur_region_opposite_anchor_px(
+                                    &sel_region,
+                                    handle,
+                                    vx,
+                                    vy,
+                                    vw,
+                                    vh,
+                                );
+                                this.timeline_drag = Some(TimelineDragKind::BlurResize {
+                                    idx: sel_idx,
+                                    handle,
+                                    anchor_px,
+                                    initial: sel_region,
+                                });
+                                cx.notify();
+                                return;
+                            }
+                        }
+                    }
+
+                    // 3. Hit-test inside any enabled blur mask (topmost first) -> select & drag move
+                    for idx in (0..this.blur_regions.len()).rev() {
+                        let r = this.blur_regions[idx];
+                        if r.enabled && point_in_blur_region(mx, my, &r, vx, vy, vw, vh) {
+                            this.selected_blur_idx = Some(idx);
+                            this.tools_tab = crate::ui::ToolsTab::Video;
+                            this.timeline_drag = Some(TimelineDragKind::BlurMove {
+                                idx,
+                                origin_x: mx,
+                                origin_y: my,
+                                initial_x: r.x,
+                                initial_y: r.y,
+                            });
+                            cx.notify();
+                            return;
+                        }
+                    }
+
+                    // 4. Clicked empty video area: deselect active mask or toggle play/pause
+                    if this.selected_blur_idx.is_some() {
+                        this.selected_blur_idx = None;
+                        cx.notify();
+                    } else {
+                        this.toggle_play_pause(cx);
+                    }
+                }),
+            );
 
         if let Some(frame) = &self.current_frame {
             stage = stage.child(
@@ -565,42 +775,7 @@ impl StudioApp {
             );
         }
 
-        // WYSIWYG Blur / Solid Mask Overlay
-        if self.blur_region.enabled && self.monitor_mode == MonitorMode::Original {
-            let r = self.blur_region;
-            let mask_bg = match r.mode {
-                BlurMode::Blur => neutral_overlay(0.45),
-                BlurMode::Solid => neutral_overlay(0.92),
-            };
-            let badge = match r.mode {
-                BlurMode::Blur => format!("BLUR ({})", r.strength),
-                BlurMode::Solid => "SOLID MASK".to_string(),
-            };
-            stage = stage.child(
-                div()
-                    .absolute()
-                    .left(relative(r.x as f32))
-                    .top(relative(r.y as f32))
-                    .w(relative(r.w as f32))
-                    .h(relative(r.h as f32))
-                    .bg(mask_bg)
-                    .border_1()
-                    .border_dashed()
-                    .border_color(color_with_alpha(0xfab283, 0.85))
-                    .rounded(px(3.0))
-                    .child(
-                        div()
-                            .px(px(4.0))
-                            .py(px(1.0))
-                            .bg(neutral_overlay(0.75))
-                            .text_size(px(9.0))
-                            .text_color(rgb(0xfab283))
-                            .child(badge),
-                    ),
-            );
-        }
-
-        // Live WYSIWYG Khmer & Dual Subtitle Overlay
+        // Live WYSIWYG Khmer & Dual Subtitle Overlay (below blur transform gizmo)
         if let Some(seg) = overlay_seg {
             let margin_px = ((self.subtitle_margin_v as f32) * 0.45).clamp(6.0, 64.0);
             let km_font = ((self.subtitle_font_size as f32) * 0.65).clamp(11.0, 26.0);
@@ -681,6 +856,360 @@ impl StudioApp {
             }
 
             stage = stage.child(sub_wrap);
+        }
+
+        // Interactive GPU Blur / Cover Masks Canvas + Stage Bounds Measurer
+        let show_masks = self.monitor_mode == MonitorMode::Original;
+        let blur_regions_snap = self.blur_regions.clone();
+        let selected_blur_idx = self.selected_blur_idx;
+        let nat_size = self.video_natural_size;
+        let center_snap = self.blur_center_snap;
+        let draw_mode_active = self.blur_draw_mode;
+        let primary_color = p.primary;
+
+        stage = stage.child(
+            canvas(
+                {
+                    let entity = cx.entity().downgrade();
+                    move |bounds, _window, cx| {
+                        if let Some(app) = entity.upgrade() {
+                            app.update(cx, |this, _| {
+                                this.video_stage_bounds = bounds;
+                            });
+                        }
+                    }
+                },
+                move |bounds, _, window, _cx| {
+                    if !show_masks {
+                        return;
+                    }
+                    let sx = f32::from(bounds.origin.x);
+                    let sy = f32::from(bounds.origin.y);
+                    let sw = f32::from(bounds.size.width);
+                    let sh = f32::from(bounds.size.height);
+                    let (vx, vy, vw, vh) =
+                        compute_video_content_rect(sx, sy, sw, sh, nat_size.0, nat_size.1);
+
+                    // Draw subtle Cobalt video frame border while Draw Mode is active
+                    if draw_mode_active && vw > 4.0 && vh > 4.0 {
+                        let mut frame_path = PathBuilder::stroke(px(1.5))
+                            .dash_array(&[px(6.0), px(4.0)]);
+                        frame_path.add_polygon(
+                            &[
+                                point(px(vx + 1.0), px(vy + 1.0)),
+                                point(px(vx + vw - 1.0), px(vy + 1.0)),
+                                point(px(vx + vw - 1.0), px(vy + vh - 1.0)),
+                                point(px(vx + 1.0), px(vy + vh - 1.0)),
+                            ],
+                            true,
+                        );
+                        if let Ok(path) = frame_path.build() {
+                            window.paint_path(path, color_with_alpha(0x3b82f6, 0.75));
+                        }
+                    }
+
+                    // Center alignment snap guide hairlines while dragging
+                    if center_snap.0 && vw > 4.0 && vh > 4.0 {
+                        let cx_line = vx + vw * 0.5;
+                        let mut pb = PathBuilder::stroke(px(1.0)).dash_array(&[px(4.0), px(3.0)]);
+                        pb.move_to(point(px(cx_line), px(vy)));
+                        pb.line_to(point(px(cx_line), px(vy + vh)));
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, color_with_alpha(0x38bdf8, 0.90));
+                        }
+                    }
+                    if center_snap.1 && vw > 4.0 && vh > 4.0 {
+                        let cy_line = vy + vh * 0.5;
+                        let mut pb = PathBuilder::stroke(px(1.0)).dash_array(&[px(4.0), px(3.0)]);
+                        pb.move_to(point(px(vx), px(cy_line)));
+                        pb.line_to(point(px(vx + vw), px(cy_line)));
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, color_with_alpha(0x38bdf8, 0.90));
+                        }
+                    }
+
+                    // Paint each enabled blur mask (unselected first, selected last so gizmo stays on top)
+                    let mut draw_order: Vec<usize> = (0..blur_regions_snap.len())
+                        .filter(|&i| blur_regions_snap[i].enabled && Some(i) != selected_blur_idx)
+                        .collect();
+                    if let Some(si) = selected_blur_idx {
+                        if blur_regions_snap.get(si).map(|r| r.enabled).unwrap_or(false) {
+                            draw_order.push(si);
+                        }
+                    }
+
+                    for idx in draw_order {
+                        let r = blur_regions_snap[idx];
+                        let is_selected = Some(idx) == selected_blur_idx;
+                        let corners = blur_region_corners_px(&r, vx, vy, vw, vh);
+                        let pts = [
+                            point(px(corners[0].0), px(corners[0].1)),
+                            point(px(corners[1].0), px(corners[1].1)),
+                            point(px(corners[2].0), px(corners[2].1)),
+                            point(px(corners[3].0), px(corners[3].1)),
+                        ];
+
+                        // 1. Mask interior fill
+                        let mut fill_pb = PathBuilder::fill();
+                        fill_pb.add_polygon(&pts, true);
+                        if let Ok(path) = fill_pb.build() {
+                            let fill_col = match r.mode {
+                                BlurMode::Blur => color_with_alpha(0x0b1220, 0.44),
+                                BlurMode::Solid => color_with_alpha(0x000000, 0.92),
+                            };
+                            window.paint_path(path, fill_col);
+                        }
+
+                        // 2. Frosted diagonal sheen + clipped lattice inside Blur mode
+                        if r.mode == BlurMode::Blur {
+                            let mut sheen_pb = PathBuilder::fill();
+                            sheen_pb.add_polygon(&pts, true);
+                            if let Ok(path) = sheen_pb.build() {
+                                window.paint_path(path, color_with_alpha(0xffffff, 0.12));
+                            }
+
+                            let (cx_n, cy_n) = r.center();
+                            let cx_p = vx + (cx_n as f32) * vw;
+                            let cy_p = vy + (cy_n as f32) * vh;
+                            let hw = (r.w as f32) * vw * 0.5;
+                            let hh = (r.h as f32) * vh * 0.5;
+                            let (ux, uy) = r.rotated_axes();
+                            let span = hw + hh;
+                            if hw > 6.0 && hh > 6.0 && span > 12.0 {
+                                let step = (span / 10.0).clamp(10.0, 22.0);
+                                let mut hatch = PathBuilder::stroke(px(1.0));
+                                let mut c = -span + step;
+                                let mut drew_any = false;
+                                while c < span - 1.0 {
+                                    let lx0 = (-hw).max(c - hh);
+                                    let lx1 = hw.min(c + hh);
+                                    if lx1 > lx0 + 1.5 {
+                                        let ly0 = c - lx0;
+                                        let ly1 = c - lx1;
+                                        let ax = cx_p + lx0 * ux.0 + ly0 * uy.0;
+                                        let ay = cy_p + lx0 * ux.1 + ly0 * uy.1;
+                                        let bx = cx_p + lx1 * ux.0 + ly1 * uy.0;
+                                        let by = cy_p + lx1 * ux.1 + ly1 * uy.1;
+                                        hatch.move_to(point(px(ax), px(ay)));
+                                        hatch.line_to(point(px(bx), px(by)));
+                                        drew_any = true;
+                                    }
+                                    c += step;
+                                }
+                                if drew_any {
+                                    if let Ok(path) = hatch.build() {
+                                        window.paint_path(path, color_with_alpha(0xffffff, 0.14));
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3. Outer contrast halo + crisp polygon border
+                        let mut halo_pb = PathBuilder::stroke(px(if is_selected { 3.0 } else { 2.2 }));
+                        halo_pb.add_polygon(&pts, true);
+                        if let Ok(path) = halo_pb.build() {
+                            window.paint_path(path, color_with_alpha(0x000000, 0.55));
+                        }
+
+                        let mut border_pb = if is_selected {
+                            PathBuilder::stroke(px(1.75))
+                        } else {
+                            PathBuilder::stroke(px(1.4)).dash_array(&[px(5.0), px(3.0)])
+                        };
+                        border_pb.add_polygon(&pts, true);
+                        if let Ok(path) = border_pb.build() {
+                            let border_col = if is_selected {
+                                primary_color
+                            } else {
+                                color_with_alpha(0xfab283, 0.90)
+                            };
+                            window.paint_path(path, border_col);
+                        }
+
+                        // 4. Selected transform gizmo: rotation stem + knob + 8 resize handles
+                        if is_selected {
+                            let (handles, stem_base, rot_knob) =
+                                blur_region_handles_px(&r, vx, vy, vw, vh, sy);
+
+                            // Rotation stem line (dark shadow + primary stroke)
+                            let mut stem_shadow = PathBuilder::stroke(px(3.0));
+                            stem_shadow.move_to(point(px(stem_base.0), px(stem_base.1)));
+                            stem_shadow.line_to(point(px(rot_knob.0), px(rot_knob.1)));
+                            if let Ok(path) = stem_shadow.build() {
+                                window.paint_path(path, color_with_alpha(0x000000, 0.5));
+                            }
+                            let mut stem_pb = PathBuilder::stroke(px(1.5));
+                            stem_pb.move_to(point(px(stem_base.0), px(stem_base.1)));
+                            stem_pb.line_to(point(px(rot_knob.0), px(rot_knob.1)));
+                            if let Ok(path) = stem_pb.build() {
+                                window.paint_path(path, primary_color);
+                            }
+
+                            // Rotation knob (13px circular Cobalt knob with crisp white border + center dot)
+                            let r_rad = 6.5_f32;
+                            window.paint_quad(PaintQuad {
+                                bounds: Bounds::new(
+                                    point(px(rot_knob.0 - r_rad), px(rot_knob.1 - r_rad)),
+                                    size(px(r_rad * 2.0), px(r_rad * 2.0)),
+                                ),
+                                corner_radii: Corners::all(px(999.0)),
+                                background: primary_color.into(),
+                                border_widths: Edges::all(px(1.75)),
+                                border_color: rgb(0xffffff).into(),
+                                border_style: BorderStyle::Solid,
+                            });
+                            window.paint_quad(PaintQuad {
+                                bounds: Bounds::new(
+                                    point(px(rot_knob.0 - 1.5), px(rot_knob.1 - 1.5)),
+                                    size(px(3.0), px(3.0)),
+                                ),
+                                corner_radii: Corners::all(px(999.0)),
+                                background: rgb(0xffffff).into(),
+                                border_widths: Edges::all(px(0.0)),
+                                border_color: transparent_black(),
+                                border_style: BorderStyle::Solid,
+                            });
+
+                            // 8 Resize handles: corners = 9px white rounded-square, edges = 7.5px white circle
+                            for (h, hx, hy) in handles {
+                                let (half, radius, bw) = if h.is_corner() {
+                                    (4.5_f32, 2.0_f32, 1.75_f32)
+                                } else {
+                                    (3.75_f32, 999.0_f32, 1.5_f32)
+                                };
+                                window.paint_quad(PaintQuad {
+                                    bounds: Bounds::new(
+                                        point(px(hx - half), px(hy - half)),
+                                        size(px(half * 2.0), px(half * 2.0)),
+                                    ),
+                                    corner_radii: Corners::all(px(radius)),
+                                    background: rgb(0xffffff).into(),
+                                    border_widths: Edges::all(px(bw)),
+                                    border_color: primary_color.into(),
+                                    border_style: BorderStyle::Solid,
+                                });
+                            }
+                        }
+                    }
+                },
+            )
+            .absolute()
+            .inset_0(),
+        );
+
+        // Live floating HUD pill near the selected blur mask (shows mode, strength, live angle & size)
+        if show_masks {
+            if let Some(sel_idx) = self.selected_blur_idx {
+                if let Some(r) = self.blur_regions.get(sel_idx).copied().filter(|r| r.enabled) {
+                    let sx = f32::from(self.video_stage_bounds.origin.x);
+                    let sy = f32::from(self.video_stage_bounds.origin.y);
+                    let sw = f32::from(self.video_stage_bounds.size.width);
+                    let sh = f32::from(self.video_stage_bounds.size.height);
+                    if sw > 20.0 && sh > 20.0 {
+                        let (vx, vy, vw, vh) =
+                            compute_video_content_rect(sx, sy, sw, sh, nat_size.0, nat_size.1);
+                        let corners = blur_region_corners_px(&r, vx, vy, vw, vh);
+                        let min_x = corners.iter().map(|c| c.0).fold(f32::INFINITY, f32::min);
+                        let max_y = corners.iter().map(|c| c.1).fold(f32::NEG_INFINITY, f32::max);
+                        let min_y = corners.iter().map(|c| c.1).fold(f32::INFINITY, f32::min);
+
+                        let local_x = (min_x - sx).clamp(6.0, (sw - 170.0).max(6.0));
+                        let prefer_below = max_y - sy + 8.0;
+                        let local_y = if prefer_below + 22.0 < sh {
+                            prefer_below
+                        } else {
+                            (min_y - sy - 26.0).clamp(6.0, (sh - 24.0).max(6.0))
+                        };
+
+                        let hud_text = match &self.timeline_drag {
+                            Some(TimelineDragKind::BlurRotate { .. }) => {
+                                format!("{:+.1}°  (Shift: 15° snap)", r.angle)
+                            }
+                            Some(TimelineDragKind::BlurResize { .. })
+                            | Some(TimelineDragKind::BlurDraw { .. }) => {
+                                if nat_size.0 > 0 && nat_size.1 > 0 {
+                                    let pw = (r.w * nat_size.0 as f64).round() as u32;
+                                    let ph = (r.h * nat_size.1 as f64).round() as u32;
+                                    format!(
+                                        "{:.0}% × {:.0}%  ({}×{}px)",
+                                        r.w * 100.0,
+                                        r.h * 100.0,
+                                        pw,
+                                        ph
+                                    )
+                                } else {
+                                    format!("{:.0}% × {:.0}%", r.w * 100.0, r.h * 100.0)
+                                }
+                            }
+                            _ => {
+                                let kind = match r.mode {
+                                    BlurMode::Blur => format!("BLUR {}", r.strength),
+                                    BlurMode::Solid => "SOLID".to_string(),
+                                };
+                                if r.angle.abs() >= 0.05 {
+                                    format!("#{} · {} · {:+.1}°", sel_idx + 1, kind, r.angle)
+                                } else {
+                                    format!("#{} · {}", sel_idx + 1, kind)
+                                }
+                            }
+                        };
+
+                        stage = stage.child(
+                            div()
+                                .absolute()
+                                .left(px(local_x))
+                                .top(px(local_y))
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(neutral_overlay(0.84))
+                                .border_1()
+                                .border_color(color_with_alpha(0x3b82f6, 0.70))
+                                .font_family(MONO_FONT_FAMILY)
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xf8fafc))
+                                .whitespace_nowrap()
+                                .child(hud_text),
+                        );
+                    }
+                }
+            }
+
+            // Draw-mode helper banner at top center of video stage
+            if self.blur_draw_mode {
+                stage = stage.child(
+                    div()
+                        .absolute()
+                        .top(px(8.0))
+                        .left(px(0.0))
+                        .right(px(0.0))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(999.0))
+                                .bg(neutral_overlay(0.84))
+                                .border_1()
+                                .border_color(p.primary)
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    studio_svg(IconName::Crosshair, 12.0).text_color(p.primary),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(0xf8fafc))
+                                        .child("Drag on video to draw blur · Shift: square · Esc: cancel"),
+                                ),
+                        ),
+                );
+            }
         }
 
         stage.into_any_element()

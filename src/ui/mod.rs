@@ -120,6 +120,35 @@ pub enum TimelineDragKind {
     MonitorScrub,
     BgVolumeSlider,
     DubVolumeSlider,
+    BlurMove {
+        idx: usize,
+        origin_x: f32,
+        origin_y: f32,
+        initial_x: f64,
+        initial_y: f64,
+    },
+    BlurResize {
+        idx: usize,
+        handle: BlurResizeHandle,
+        anchor_px: (f32, f32),
+        initial: BlurRegion,
+    },
+    BlurRotate {
+        idx: usize,
+        center_px: (f32, f32),
+        start_mouse_rad: f64,
+        initial_angle: f64,
+    },
+    BlurDraw {
+        idx: usize,
+        origin_norm: (f64, f64),
+    },
+    BlurStrengthSlider {
+        idx: usize,
+    },
+    BlurAngleSlider {
+        idx: usize,
+    },
 }
 
 #[derive(Debug, Default, Clone)]
@@ -176,7 +205,10 @@ pub struct StudioApp {
     pub subtitle_box: bool,
     pub subtitle_position: SubtitlePosition,
     pub subtitle_style: SubtitleStyle,
-    pub blur_region: BlurRegion,
+    pub blur_regions: Vec<BlurRegion>,
+    pub selected_blur_idx: Option<usize>,
+    pub blur_draw_mode: bool,
+    pub blur_center_snap: (bool, bool),
     pub show_subtitle_overlay: bool,
     pub dock_collapsed: bool,
 
@@ -313,8 +345,11 @@ pub struct StudioApp {
     pub timeline_viewport_bounds: Bounds<Pixels>,
     pub timeline_minimap_bounds: Bounds<Pixels>,
     pub scrubber_bounds: Bounds<Pixels>,
+    pub video_stage_bounds: Bounds<Pixels>,
     pub bg_slider_bounds: Bounds<Pixels>,
     pub dub_slider_bounds: Bounds<Pixels>,
+    pub blur_strength_slider_bounds: Bounds<Pixels>,
+    pub blur_angle_slider_bounds: Bounds<Pixels>,
     pub timeline_scroll_handle: ScrollHandle,
 
     // Cached derived script metrics (avoids recomputing O(N) stats on 60 FPS video ticks)
@@ -575,7 +610,10 @@ impl StudioApp {
             subtitle_box: defaults.subtitle_box,
             subtitle_position: defaults.subtitle_position,
             subtitle_style: defaults.subtitle_style,
-            blur_region: BlurRegion::default(),
+            blur_regions: Vec::new(),
+            selected_blur_idx: None,
+            blur_draw_mode: false,
+            blur_center_snap: (false, false),
             show_subtitle_overlay: defaults.show_subtitle_overlay,
             dock_collapsed: defaults.dock_collapsed,
             segments: Vec::new(),
@@ -696,8 +734,11 @@ impl StudioApp {
             timeline_viewport_bounds: Bounds::default(),
             timeline_minimap_bounds: Bounds::default(),
             scrubber_bounds: Bounds::default(),
+            video_stage_bounds: Bounds::default(),
             bg_slider_bounds: Bounds::default(),
             dub_slider_bounds: Bounds::default(),
+            blur_strength_slider_bounds: Bounds::default(),
+            blur_angle_slider_bounds: Bounds::default(),
             timeline_scroll_handle: ScrollHandle::new(),
             script_rev: 1,
             script_cache: RefCell::new(None),
@@ -2243,6 +2284,95 @@ impl StudioApp {
         self.preview_meta.clear();
     }
 
+    pub fn video_content_rect(&self) -> (f32, f32, f32, f32) {
+        let b = self.video_stage_bounds;
+        compute_video_content_rect(
+            f32::from(b.origin.x),
+            f32::from(b.origin.y),
+            f32::from(b.size.width),
+            f32::from(b.size.height),
+            self.video_natural_size.0,
+            self.video_natural_size.1,
+        )
+    }
+
+    pub fn active_blur_payload(&self) -> Option<serde_json::Value> {
+        let enabled: Vec<BlurRegion> = self
+            .blur_regions
+            .iter()
+            .copied()
+            .filter(|r| r.enabled)
+            .collect();
+        match enabled.len() {
+            0 => None,
+            1 => serde_json::to_value(enabled[0]).ok(),
+            _ => serde_json::to_value(enabled).ok(),
+        }
+    }
+
+    pub fn insert_blur_region(&mut self, region: Option<BlurRegion>, cx: &mut Context<Self>) {
+        if self.monitor_mode != MonitorMode::Original {
+            self.set_monitor_mode(MonitorMode::Original, cx);
+        }
+        let mut next = region.unwrap_or_else(BlurRegion::centered_default);
+        next.enabled = true;
+        // Slightly cascade if another mask sits on the exact same spot
+        let mut attempts = 0;
+        while attempts < 6
+            && self
+                .blur_regions
+                .iter()
+                .any(|r| (r.x - next.x).abs() < 0.015 && (r.y - next.y).abs() < 0.015)
+        {
+            next.x = (next.x + 0.03).min((1.0 - next.w).max(0.0));
+            next.y = (next.y + 0.03).min((1.0 - next.h).max(0.0));
+            attempts += 1;
+        }
+        self.blur_regions.push(next);
+        self.selected_blur_idx = Some(self.blur_regions.len() - 1);
+        self.blur_draw_mode = false;
+        self.tools_tab = ToolsTab::Video;
+        cx.notify();
+    }
+
+    pub fn duplicate_blur_region(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(src) = self.blur_regions.get(idx).copied() else {
+            return;
+        };
+        let mut copy = src;
+        copy.x = (copy.x + 0.035).min((1.0 - copy.w).max(0.0));
+        copy.y = (copy.y + 0.035).min((1.0 - copy.h).max(0.0));
+        copy.enabled = true;
+        self.blur_regions.push(copy);
+        self.selected_blur_idx = Some(self.blur_regions.len() - 1);
+        self.blur_draw_mode = false;
+        cx.notify();
+    }
+
+    pub fn delete_blur_region(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx >= self.blur_regions.len() {
+            return;
+        }
+        self.blur_regions.remove(idx);
+        self.timeline_drag = None;
+        self.blur_center_snap = (false, false);
+        self.selected_blur_idx = if self.blur_regions.is_empty() {
+            None
+        } else {
+            Some(idx.min(self.blur_regions.len() - 1))
+        };
+        cx.notify();
+    }
+
+    pub fn clear_all_blur_regions(&mut self, cx: &mut Context<Self>) {
+        self.blur_regions.clear();
+        self.selected_blur_idx = None;
+        self.blur_draw_mode = false;
+        self.blur_center_snap = (false, false);
+        self.timeline_drag = None;
+        cx.notify();
+    }
+
     fn llm_json_value(&self) -> Option<serde_json::Value> {
         if self.translate_backend == "llm" {
             Some(self.llm_config.to_python_json())
@@ -2292,11 +2422,7 @@ impl StudioApp {
         } else {
             None
         };
-        let blur_region = if self.blur_region.enabled {
-            serde_json::to_value(self.blur_region).ok()
-        } else {
-            None
-        };
+        let blur_region = self.active_blur_payload();
         let video_path = video_override.unwrap_or_else(|| self.video_path.clone());
         let output_path = output_override.or_else(|| {
             if self.output_path.trim().is_empty() {
@@ -3176,11 +3302,7 @@ impl StudioApp {
         } else {
             self.subtitle_style.as_str().to_string()
         };
-        let blur = if self.blur_region.enabled {
-            serde_json::to_value(self.blur_region).ok()
-        } else {
-            None
-        };
+        let blur = self.active_blur_payload();
 
         let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
         cx.spawn(async move |this, cx| {
@@ -3253,6 +3375,7 @@ impl StudioApp {
             subtitle_position: Some(self.subtitle_position),
             diarize: Some(self.diarize),
             num_speakers: Some(self.num_speakers.clone()),
+            blur_regions: self.blur_regions.clone(),
         };
         let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
         cx.spawn(async move |this, cx| {
@@ -3334,6 +3457,10 @@ impl StudioApp {
                 }
                 if let Some(v) = proj.num_speakers {
                     self.num_speakers = v;
+                }
+                if !proj.blur_regions.is_empty() {
+                    self.blur_regions = proj.blur_regions;
+                    self.selected_blur_idx = Some(0);
                 }
                 self.speaker_filter = None;
                 self.preview_meta.clear();
@@ -4724,6 +4851,8 @@ impl Render for StudioApp {
             .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| {
                 this.close_menu();
                 this.tuning_row_idx = None;
+                this.blur_draw_mode = false;
+                this.selected_blur_idx = None;
                 this.show_settings_modal = false;
                 this.show_glossary_modal = false;
                 this.show_batch_drawer = false;
@@ -4744,9 +4873,23 @@ impl Render for StudioApp {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _ev: &MouseUpEvent, _, cx| {
-                    if this.timeline_drag.is_some() {
-                        this.timeline_drag = None;
+                    if let Some(drag) = this.timeline_drag.take() {
+                        if let TimelineDragKind::BlurDraw { idx, origin_norm } = drag {
+                            if let Some(r) = this.blur_regions.get_mut(idx) {
+                                if r.w < 0.03 && r.h < 0.03 {
+                                    // Single click in draw mode: drop a sensible default box around click
+                                    let dw = 0.30_f64;
+                                    let dh = 0.14_f64;
+                                    r.w = dw;
+                                    r.h = dh;
+                                    r.x = (origin_norm.0 - dw * 0.5).clamp(0.0, 1.0 - dw);
+                                    r.y = (origin_norm.1 - dh * 0.5).clamp(0.0, 1.0 - dh);
+                                }
+                            }
+                            this.blur_draw_mode = false;
+                        }
                         this.snap_guide_time = None;
+                        this.blur_center_snap = (false, false);
                         cx.notify();
                     }
                 }),

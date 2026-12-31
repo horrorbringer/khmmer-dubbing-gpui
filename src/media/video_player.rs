@@ -203,8 +203,17 @@ pub fn verify_gstreamer_runtime() -> Result<String, String> {
     ))
 }
 
+#[derive(Clone)]
+pub struct VideoFrameData {
+    pub image: Arc<RenderImage>,
+    pub bgra: Arc<Vec<u8>>,
+    pub width: u32,
+    pub height: u32,
+    pub generation: u64,
+}
+
 struct SharedFrameSlot {
-    latest: Mutex<Option<(Arc<RenderImage>, u32, u32)>>,
+    latest: Mutex<Option<VideoFrameData>>,
     generation: AtomicU64,
     eos_reached: AtomicBool,
 }
@@ -311,17 +320,17 @@ impl VideoPlayer {
             gst_app::AppSinkCallbacks::builder()
                 .new_sample(move |sink| {
                     let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                    if let Some(frame_data) = sample_to_render_image(&sample) {
+                    let frame_gen = slot_for_sample.generation.fetch_add(1, Ordering::AcqRel) + 1;
+                    if let Some(frame_data) = sample_to_render_image(&sample, frame_gen) {
                         *slot_for_sample.latest.lock() = Some(frame_data);
-                        slot_for_sample.generation.fetch_add(1, Ordering::Release);
                     }
                     Ok(gst::FlowSuccess::Ok)
                 })
                 .new_preroll(move |sink| {
                     let sample = sink.pull_preroll().map_err(|_| gst::FlowError::Eos)?;
-                    if let Some(frame_data) = sample_to_render_image(&sample) {
+                    let frame_gen = slot_for_preroll.generation.fetch_add(1, Ordering::AcqRel) + 1;
+                    if let Some(frame_data) = sample_to_render_image(&sample, frame_gen) {
                         *slot_for_preroll.latest.lock() = Some(frame_data);
-                        slot_for_preroll.generation.fetch_add(1, Ordering::Release);
                     }
                     Ok(gst::FlowSuccess::Ok)
                 })
@@ -471,7 +480,7 @@ impl VideoPlayer {
         }
     }
 
-    pub fn poll_state(&mut self) -> (f64, f64, Option<(Arc<RenderImage>, u32, u32)>) {
+    pub fn poll_state(&mut self) -> (f64, f64, Option<VideoFrameData>) {
         if let Some(pipe) = &self.pipeline {
             if self.slot.eos_reached.load(Ordering::Acquire) && self.playing {
                 let _ = pipe.set_state(gst::State::Paused);
@@ -487,8 +496,8 @@ impl VideoPlayer {
             }
         }
         let next_frame = self.slot.latest.lock().take();
-        if let Some((_, w, h)) = &next_frame {
-            self.natural_size = (*w, *h);
+        if let Some(f) = &next_frame {
+            self.natural_size = (f.width, f.height);
         }
         (self.last_position_sec, self.duration_sec, next_frame)
     }
@@ -523,7 +532,7 @@ impl Drop for VideoPlayer {
     }
 }
 
-fn sample_to_render_image(sample: &gst::Sample) -> Option<(Arc<RenderImage>, u32, u32)> {
+fn sample_to_render_image(sample: &gst::Sample, generation: u64) -> Option<VideoFrameData> {
     let caps = sample.caps()?;
     let info = gst_video::VideoInfo::from_caps(caps).ok()?;
     let width = info.width();
@@ -553,10 +562,17 @@ fn sample_to_render_image(sample: &gst::Sample) -> Option<(Arc<RenderImage>, u32
         out
     };
 
+    let bgra = Arc::new(pixels.clone());
     // GPUI RenderImage interprets image::Frame pixels directly as BGRA.
     let img = RgbaImage::from_raw(width, height, pixels)?;
     let render_image = RenderImage::new(smallvec![Frame::new(img)]);
-    Some((Arc::new(render_image), width, height))
+    Some(VideoFrameData {
+        image: Arc::new(render_image),
+        bgra,
+        width,
+        height,
+        generation,
+    })
 }
 
 fn encode_file_uri_from_str(raw: &str, is_windows: bool) -> String {

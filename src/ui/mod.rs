@@ -18,7 +18,9 @@ use gpui_kit::component::{h_resizable, resizable_panel, v_resizable, ResizableSt
 use gpui_kit::*;
 
 use crate::backend::{self, StudioStorage};
-use crate::media::{AudioPreviewPlayer, VideoPlayer};
+use crate::media::{
+    compute_blur_fingerprint, render_blurred_frame, AudioPreviewPlayer, VideoFrameData, VideoPlayer,
+};
 use crate::models::*;
 use crate::theme::{apply_studio_theme, StudioPalette, StudioTokens, KHMER_FONT_FAMILY};
 
@@ -328,6 +330,8 @@ pub struct StudioApp {
     pub video_player: VideoPlayer,
     pub audio_player: AudioPreviewPlayer,
     pub current_frame: Option<Arc<RenderImage>>,
+    pub current_frame_raw: Option<VideoFrameData>,
+    pub blurred_frame_cache: Option<(u64, Arc<RenderImage>)>,
     pub stale_frames: Vec<Arc<RenderImage>>,
     pub is_playing: bool,
     pub current_time: f64,
@@ -721,6 +725,8 @@ impl StudioApp {
             video_player: VideoPlayer::new(),
             audio_player: AudioPreviewPlayer::new(),
             current_frame: None,
+            current_frame_raw: None,
+            blurred_frame_cache: None,
             stale_frames: Vec::new(),
             is_playing: false,
             current_time: 0.0,
@@ -1113,13 +1119,14 @@ impl StudioApp {
 
                         // Poll GStreamer video frame & position
                         let (pos, dur, next_frame) = app.video_player.poll_state();
-                        if let Some((img, w, h)) = next_frame {
-                            if let Some(old) = app.current_frame.replace(img) {
+                        if let Some(frame_data) = next_frame {
+                            if let Some(old) = app.current_frame.replace(frame_data.image.clone()) {
                                 app.stale_frames.push(old);
                             }
-                            if (w, h) != app.video_natural_size {
-                                app.video_natural_size = (w, h);
+                            if (frame_data.width, frame_data.height) != app.video_natural_size {
+                                app.video_natural_size = (frame_data.width, frame_data.height);
                             }
+                            app.current_frame_raw = Some(frame_data);
                             changed = true;
                         }
                         if (pos - app.current_time).abs() > 0.02 {
@@ -1282,6 +1289,10 @@ impl StudioApp {
     pub fn load_monitor_media(&mut self, path: &str) {
         if let Some(old) = self.current_frame.take() {
             self.stale_frames.push(old);
+        }
+        self.current_frame_raw = None;
+        if let Some((_, old_blur)) = self.blurred_frame_cache.take() {
+            self.stale_frames.push(old_blur);
         }
         if path.trim().is_empty() {
             self.video_player.close();
@@ -1835,6 +1846,10 @@ impl StudioApp {
         if let Some(old) = self.current_frame.take() {
             self.stale_frames.push(old);
         }
+        self.current_frame_raw = None;
+        if let Some((_, old_blur)) = self.blurred_frame_cache.take() {
+            self.stale_frames.push(old_blur);
+        }
         self.video_path.clear();
         self.output_path.clear();
         self.translated_json_path.clear();
@@ -2304,6 +2319,54 @@ impl StudioApp {
             self.video_natural_size.0,
             self.video_natural_size.1,
         )
+    }
+
+    pub fn display_video_frame(&self) -> Option<&Arc<RenderImage>> {
+        if self.monitor_mode == MonitorMode::Original {
+            self.blurred_frame_cache
+                .as_ref()
+                .map(|(_, img)| img)
+                .or(self.current_frame.as_ref())
+        } else {
+            self.current_frame.as_ref()
+        }
+    }
+
+    fn sync_blurred_preview_frame(&mut self) {
+        if self.monitor_mode != MonitorMode::Original {
+            if let Some((_, old)) = self.blurred_frame_cache.take() {
+                self.stale_frames.push(old);
+            }
+            return;
+        }
+        let Some(raw) = &self.current_frame_raw else {
+            if let Some((_, old)) = self.blurred_frame_cache.take() {
+                self.stale_frames.push(old);
+            }
+            return;
+        };
+        let Some(fp) =
+            compute_blur_fingerprint(raw.generation, &self.blur_regions, self.current_time)
+        else {
+            if let Some((_, old)) = self.blurred_frame_cache.take() {
+                self.stale_frames.push(old);
+            }
+            return;
+        };
+        if self.blurred_frame_cache.as_ref().map(|(k, _)| *k) == Some(fp) {
+            return;
+        }
+        if let Some(blurred) = render_blurred_frame(
+            &raw.bgra,
+            raw.width,
+            raw.height,
+            &self.blur_regions,
+            self.current_time,
+        ) {
+            if let Some((_, old)) = self.blurred_frame_cache.replace((fp, blurred)) {
+                self.stale_frames.push(old);
+            }
+        }
     }
 
     pub fn active_blur_payload(&self) -> Option<serde_json::Value> {
@@ -4763,6 +4826,9 @@ impl Focusable for StudioApp {
 
 impl Render for StudioApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Recompute live real-pixel blur preview only when video frame or blur settings changed
+        self.sync_blurred_preview_frame();
+
         // Drop replaced GPU video textures cleanly on render so VRAM stays constant
         for old_img in self.stale_frames.drain(..) {
             let _ = window.drop_image(old_img);

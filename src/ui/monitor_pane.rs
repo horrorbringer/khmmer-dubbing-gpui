@@ -753,7 +753,7 @@ impl StudioApp {
                 }),
             );
 
-        if let Some(frame) = &self.current_frame {
+        if let Some(frame) = self.display_video_frame() {
             stage = stage.child(
                 img(frame.clone())
                     .size_full()
@@ -940,9 +940,6 @@ impl StudioApp {
                             continue;
                         }
 
-                        let eff_op = (r.opacity as f32).clamp(0.05, 1.0)
-                            * if in_time { 1.0 } else { 0.24 };
-
                         let shape_pts_raw = blur_region_shape_points_px(&r, vx, vy, vw, vh, 0.0);
                         let shape_pts: Vec<Point<Pixels>> = shape_pts_raw
                             .iter()
@@ -956,225 +953,40 @@ impl StudioApp {
                             point(px(corners[3].0), px(corners[3].1)),
                         ];
 
-                        // Optional soft outer feather preview rings
-                        if r.feather > 0 && !r.invert {
-                            let feather_px = (r.feather as f32 * 0.65).min(24.0);
-                            for (scale, ring_alpha) in [(1.0_f32, 0.14_f32), (0.5_f32, 0.22_f32)] {
-                                let ring_pts: Vec<Point<Pixels>> = blur_region_shape_points_px(
-                                    &r,
-                                    vx,
-                                    vy,
-                                    vw,
-                                    vh,
-                                    feather_px * scale,
-                                )
-                                .into_iter()
-                                .map(|(x, y)| point(px(x), px(y)))
-                                .collect();
-                                let mut ring_pb = PathBuilder::fill();
-                                ring_pb.add_polygon(&ring_pts, true);
-                                if let Ok(path) = ring_pb.build() {
-                                    let tint = if r.mode == BlurMode::Solid {
-                                        r.color.0
-                                    } else {
-                                        0x0b1220
-                                    };
-                                    window.paint_path(
-                                        path,
-                                        color_with_alpha(tint, ring_alpha * eff_op),
-                                    );
-                                }
-                            }
-                        }
-
-                        if r.invert {
-                            // Inverted mask: highlight the video border (outside gets blurred) and keep inside clear
-                            let mut inv_frame = PathBuilder::stroke(px(3.0))
-                                .dash_array(&[px(8.0), px(4.0)]);
+                        // The video pixels underneath already render the real live blur/mosaic/box/solid/feather/opacity!
+                        // Draw only clean Adobe/CapCut selection outline & transform gizmo (zero stripes or fake tint).
+                        if is_selected && r.invert {
+                            let mut inv_frame = PathBuilder::stroke(px(1.5))
+                                .dash_array(&[px(6.0), px(4.0)]);
                             inv_frame.add_polygon(
                                 &[
-                                    point(px(vx + 2.0), px(vy + 2.0)),
-                                    point(px(vx + vw - 2.0), px(vy + 2.0)),
-                                    point(px(vx + vw - 2.0), px(vy + vh - 2.0)),
-                                    point(px(vx + 2.0), px(vy + vh - 2.0)),
+                                    point(px(vx + 1.5), px(vy + 1.5)),
+                                    point(px(vx + vw - 1.5), px(vy + 1.5)),
+                                    point(px(vx + vw - 1.5), px(vy + vh - 1.5)),
+                                    point(px(vx + 1.5), px(vy + vh - 1.5)),
                                 ],
                                 true,
                             );
                             if let Ok(path) = inv_frame.build() {
-                                window.paint_path(
-                                    path,
-                                    color_with_alpha(0x38bdf8, 0.55 * eff_op),
-                                );
-                            }
-                            let mut inner_tint = PathBuilder::fill();
-                            inner_tint.add_polygon(&shape_pts, true);
-                            if let Ok(path) = inner_tint.build() {
-                                window.paint_path(
-                                    path,
-                                    color_with_alpha(0x38bdf8, 0.08 * eff_op),
-                                );
-                            }
-                        } else {
-                            // 1. Interior fill scaled by live Opacity & Style
-                            let mut fill_pb = PathBuilder::fill();
-                            fill_pb.add_polygon(&shape_pts, true);
-                            if let Ok(path) = fill_pb.build() {
-                                let fill_col = match r.mode {
-                                    BlurMode::Blur => color_with_alpha(0x0b1220, 0.44 * eff_op),
-                                    BlurMode::Box => color_with_alpha(0x111827, 0.58 * eff_op),
-                                    BlurMode::Mosaic => color_with_alpha(0x0f172a, 0.36 * eff_op),
-                                    BlurMode::Solid => color_with_alpha(r.color.0, eff_op),
-                                };
-                                window.paint_path(path, fill_col);
-                            }
-
-                            // 2. Style-specific texture overlay inside the rotated shape
-                            let (cx_n, cy_n) = r.center();
-                            let cx_p = vx + (cx_n as f32) * vw;
-                            let cy_p = vy + (cy_n as f32) * vh;
-                            let hw = (r.w as f32) * vw * 0.5;
-                            let hh = (r.h as f32) * vh * 0.5;
-                            let (ux, uy) = r.rotated_axes();
-
-                            match r.mode {
-                                BlurMode::Blur | BlurMode::Box => {
-                                    let sheen_alpha = if r.mode == BlurMode::Box {
-                                        0.18 * eff_op
-                                    } else {
-                                        0.13 * eff_op
-                                    };
-                                    let mut sheen_pb = PathBuilder::fill();
-                                    sheen_pb.add_polygon(&shape_pts, true);
-                                    if let Ok(path) = sheen_pb.build() {
-                                        window.paint_path(
-                                            path,
-                                            color_with_alpha(0xffffff, sheen_alpha),
-                                        );
-                                    }
-
-                                    // Clipped diagonal frosted lines (cleanly clipped to Rect/Rounded/Ellipse)
-                                    let span = hw + hh;
-                                    if hw > 6.0 && hh > 6.0 && span > 12.0 {
-                                        let step = (span / 10.0).clamp(10.0, 22.0);
-                                        let mut hatch = PathBuilder::stroke(px(1.0));
-                                        let mut c = -span + step;
-                                        let mut drew_any = false;
-                                        while c < span - 1.0 {
-                                            let lx0 = (-hw).max(c - hh);
-                                            let lx1 = hw.min(c + hh);
-                                            if lx1 > lx0 + 1.5 {
-                                                // For Ellipse, solve exact intersection with (lx/hw)^2 + ((c-lx)/hh)^2 <= 1
-                                                let (s0, s1) = if r.shape == BlurShape::Ellipse {
-                                                    let a_q =
-                                                        1.0 / (hw * hw) + 1.0 / (hh * hh);
-                                                    let b_q = -2.0 * c / (hh * hh);
-                                                    let c_q = (c * c) / (hh * hh) - 1.0;
-                                                    let disc = b_q * b_q - 4.0 * a_q * c_q;
-                                                    if disc <= 0.0 {
-                                                        (0.0, 0.0)
-                                                    } else {
-                                                        let sq = disc.sqrt();
-                                                        (
-                                                            ((-b_q - sq) / (2.0 * a_q)).max(lx0),
-                                                            ((-b_q + sq) / (2.0 * a_q)).min(lx1),
-                                                        )
-                                                    }
-                                                } else {
-                                                    (lx0, lx1)
-                                                };
-                                                if s1 > s0 + 1.5 {
-                                                    let ly0 = c - s0;
-                                                    let ly1 = c - s1;
-                                                    let ax = cx_p + s0 * ux.0 + ly0 * uy.0;
-                                                    let ay = cy_p + s0 * ux.1 + ly0 * uy.1;
-                                                    let bx = cx_p + s1 * ux.0 + ly1 * uy.0;
-                                                    let by = cy_p + s1 * ux.1 + ly1 * uy.1;
-                                                    hatch.move_to(point(px(ax), px(ay)));
-                                                    hatch.line_to(point(px(bx), px(by)));
-                                                    drew_any = true;
-                                                }
-                                            }
-                                            c += step;
-                                        }
-                                        if drew_any {
-                                            if let Ok(path) = hatch.build() {
-                                                window.paint_path(
-                                                    path,
-                                                    color_with_alpha(0xffffff, 0.16 * eff_op),
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                BlurMode::Mosaic => {
-                                    // Crisp rotated mosaic pixel-block checkerboard preview
-                                    let min_cell = ((hw * 2.0).max(hh * 2.0) / 14.0).max(7.0);
-                                    let cell = (r.strength as f32 * 0.85).max(min_cell).min(30.0);
-                                    let cols = ((hw * 2.0) / cell).ceil() as i32;
-                                    let rows = ((hh * 2.0) / cell).ceil() as i32;
-                                    for gy in 0..rows.min(18) {
-                                        for gx in 0..cols.min(18) {
-                                            if (gx + gy) % 2 != 0 {
-                                                continue;
-                                            }
-                                            let x0 = -hw + (gx as f32) * cell;
-                                            let y0 = -hh + (gy as f32) * cell;
-                                            let x1 = (x0 + cell).min(hw);
-                                            let y1 = (y0 + cell).min(hh);
-                                            let mx_l = (x0 + x1) * 0.5;
-                                            let my_l = (y0 + y1) * 0.5;
-                                            let inside = match r.shape {
-                                                BlurShape::Rect => true,
-                                                BlurShape::Ellipse => {
-                                                    (mx_l / hw).powi(2) + (my_l / hh).powi(2)
-                                                        <= 0.96
-                                                }
-                                                BlurShape::Rounded => {
-                                                    let rad = hw.min(hh) * 0.44;
-                                                    let qx = (mx_l.abs() - (hw - rad)).max(0.0);
-                                                    let qy = (my_l.abs() - (hh - rad)).max(0.0);
-                                                    qx * qx + qy * qy <= rad * rad
-                                                }
-                                            };
-                                            if !inside {
-                                                continue;
-                                            }
-                                            let tp = |lx: f32, ly: f32| {
-                                                point(
-                                                    px(cx_p + lx * ux.0 + ly * uy.0),
-                                                    px(cy_p + lx * ux.1 + ly * uy.1),
-                                                )
-                                            };
-                                            let mut tile = PathBuilder::fill();
-                                            tile.add_polygon(
-                                                &[tp(x0, y0), tp(x1, y0), tp(x1, y1), tp(x0, y1)],
-                                                true,
-                                            );
-                                            if let Ok(path) = tile.build() {
-                                                window.paint_path(
-                                                    path,
-                                                    color_with_alpha(0xffffff, 0.22 * eff_op),
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                BlurMode::Solid => {}
+                                window.paint_path(path, color_with_alpha(0x38bdf8, 0.65));
                             }
                         }
 
-                        // 3. Outer contrast halo + crisp shape border
+                        // Outer subtle contrast halo + crisp shape outline
                         let mut halo_pb =
-                            PathBuilder::stroke(px(if is_selected { 3.0 } else { 2.2 }));
+                            PathBuilder::stroke(px(if is_selected { 2.8 } else { 1.8 }));
                         halo_pb.add_polygon(&shape_pts, true);
                         if let Ok(path) = halo_pb.build() {
-                            window.paint_path(path, color_with_alpha(0x000000, 0.55));
+                            window.paint_path(
+                                path,
+                                color_with_alpha(0x000000, if is_selected { 0.50 } else { 0.30 }),
+                            );
                         }
 
                         let mut border_pb = if is_selected && in_time {
-                            PathBuilder::stroke(px(1.75))
+                            PathBuilder::stroke(px(1.6))
                         } else {
-                            PathBuilder::stroke(px(1.4)).dash_array(&[px(5.0), px(3.0)])
+                            PathBuilder::stroke(px(1.15)).dash_array(&[px(5.0), px(4.0)])
                         };
                         border_pb.add_polygon(&shape_pts, true);
                         if let Ok(path) = border_pb.build() {
@@ -1185,7 +997,7 @@ impl StudioApp {
                                     color_with_alpha(0x94a3b8, 0.85)
                                 }
                             } else {
-                                color_with_alpha(0xfab283, 0.90)
+                                color_with_alpha(0xffffff, 0.52)
                             };
                             window.paint_path(path, border_col);
                         }
